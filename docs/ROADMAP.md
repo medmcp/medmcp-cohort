@@ -41,8 +41,9 @@ The complete "lesion volume ↔ EDSS, adjusted, with a Table 1 and a figure" sto
    between-group tests (t/Mann-Whitney/chi²). · Mendeley high vs low lesion load.
 
 ### v2 — regression
-9. `regress` — `statsmodels`: OLS, logistic, and **ordinal** (EDSS via
-   `OrderedModel`). · Mendeley/MSLesSeg, EDSS ~ volume + age + sex.
+9. `regress` — `statsmodels`: OLS, logistic, **ordinal** (EDSS via `OrderedModel`),
+   and `mixedlm` for longitudinal. **DONE** · validated on MSLesSeg (ordinal EDSS ~
+   volume + age + sex; Age p=0.002, volume p=0.004).
 
 ### v3 — longitudinal / survival (validate on gated benchmarks)
 10. `survival` — Kaplan-Meier + Cox PH (`lifelines` / ehrapy `tl.cox_ph`,

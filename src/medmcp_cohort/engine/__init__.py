@@ -18,6 +18,7 @@ from medmcp_cohort.engine.imaging import extract_lesion_volumes, lesion_volume_m
 from medmcp_cohort.engine.merge import MergeReport, merge_biomarker_table
 from medmcp_cohort.engine.plots import render_cohort_plot
 from medmcp_cohort.engine.qc import cohort_qc
+from medmcp_cohort.engine.regression import fit_regression
 from medmcp_cohort.engine.stats import CorrelationResult, correlate_variables
 from medmcp_cohort.engine.summarize import cohort_table_one
 
@@ -32,6 +33,7 @@ __all__ = [
     "dataframe_to_anndata",
     "extract_lesion_volumes",
     "filter_cohort",
+    "fit_regression",
     "lesion_volume_ml",
     "load_anndata",
     "merge_biomarker_table",

@@ -44,6 +44,7 @@ and tests associations — cross-sectional or longitudinal.
 | `extract_lesion_volume` | Voxel-spacing-aware lesion volume (mL) + lesion count from NIfTI masks; longitudinal via `session_pattern`. |
 | `merge_biomarkers` | Join a biomarker table onto the cohort by auto-resolved subject (and session) id; reports coverage + unmatched ids. |
 | `correlate` | (Partial) correlation between two variables with a non-binding method advisory and FDR-aware reporting. |
+| `regress` | Multivariable regression (OLS, logistic, **ordinal** for EDSS, mixed-effects for longitudinal) → coefficient table. |
 | `plot` | Render a statistical figure (scatter+regression, box/violin by group, histogram) to PNG for the viewer (seaborn). |
 
 ### Typical workflow

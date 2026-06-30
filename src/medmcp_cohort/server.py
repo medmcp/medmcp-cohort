@@ -14,6 +14,7 @@ from medmcp_cohort.tools.ingest import ingest_table
 from medmcp_cohort.tools.merge import merge_biomarkers
 from medmcp_cohort.tools.plots import plot
 from medmcp_cohort.tools.qc import qc_report
+from medmcp_cohort.tools.regression import regress
 from medmcp_cohort.tools.stats import correlate
 from medmcp_cohort.tools.summarize import summarize_cohort
 
@@ -27,6 +28,7 @@ mcp.add_tool(merge_biomarkers)
 mcp.add_tool(qc_report)
 mcp.add_tool(summarize_cohort)
 mcp.add_tool(correlate)
+mcp.add_tool(regress)
 mcp.add_tool(plot)
 
 
