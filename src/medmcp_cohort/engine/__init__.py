@@ -20,7 +20,11 @@ from medmcp_cohort.engine.merge import MergeReport, merge_biomarker_table
 from medmcp_cohort.engine.plots import render_cohort_plot
 from medmcp_cohort.engine.qc import cohort_qc
 from medmcp_cohort.engine.regression import fit_regression
-from medmcp_cohort.engine.stats import CorrelationResult, correlate_variables
+from medmcp_cohort.engine.stats import (
+    CorrelationResult,
+    correlate_variables,
+    screen_correlations,
+)
 from medmcp_cohort.engine.summarize import cohort_table_one
 from medmcp_cohort.engine.survival import fit_survival
 
@@ -48,4 +52,5 @@ __all__ = [
     "resolve_id_mapping",
     "save_anndata",
     "save_table",
+    "screen_correlations",
 ]

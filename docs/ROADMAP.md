@@ -53,8 +53,11 @@ The complete "lesion volume ↔ EDSS, adjusted, with a Table 1 and a figure" sto
 11. `mixedlm` — repeated-measures for multi-visit data. · iDPP longitudinal EDSS.
 
 ### Cross-cutting
+- `correlate_many` — screen many variables vs one outcome with Benjamini-Hochberg
+  FDR. **DONE**.
 - `report` — assemble results into `report.md` (fits the provenance pipeline).
-- multiple-comparison correction shared by `correlate`/`regress`/`compare_groups`.
+- still open polish: CONSORT flow figure for `define_cohort` (CohortTracker
+  `plot_flowchart`), `impute`/`encode` for missing data.
 
 ## Validation data map
 

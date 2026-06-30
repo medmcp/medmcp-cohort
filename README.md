@@ -43,7 +43,8 @@ and tests associations — cross-sectional or longitudinal.
 | `summarize_cohort` | Publication Table 1 via `tableone`, optionally stratified by a group. |
 | `extract_lesion_volume` | Voxel-spacing-aware lesion volume (mL) + lesion count from NIfTI masks; longitudinal via `session_pattern`. |
 | `merge_biomarkers` | Join a biomarker table onto the cohort by auto-resolved subject (and session) id; reports coverage + unmatched ids. |
-| `correlate` | (Partial) correlation between two variables with a non-binding method advisory and FDR-aware reporting. |
+| `correlate` | (Partial) correlation between two variables with a non-binding method advisory. |
+| `correlate_many` | Screen many variables against one outcome with Benjamini-Hochberg FDR correction. |
 | `regress` | Multivariable regression (OLS, logistic, **ordinal** for EDSS, mixed-effects for longitudinal) → coefficient table. |
 | `compare_groups` | Stratify by a biomarker (quantile bins) or category and compare an outcome across groups (Mann-Whitney/Kruskal/t/ANOVA/chi²). |
 | `survival` | Time-to-event: Kaplan-Meier (per group, log-rank) and Cox proportional hazards (lifelines). |

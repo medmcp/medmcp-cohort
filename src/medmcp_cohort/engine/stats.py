@@ -14,6 +14,7 @@ from typing import Literal, cast
 import anndata as ad
 import pandas as pd
 import pingouin as pg
+from statsmodels.stats.multitest import multipletests
 
 CorrelationMethod = Literal["pearson", "spearman", "kendall"]
 
@@ -121,3 +122,56 @@ def correlate_variables(
         covariates=covars,
         advisory=_build_advisory(obs, (x, y), method),
     )
+
+
+def screen_correlations(
+    adata: ad.AnnData,
+    *,
+    outcome: str,
+    variables: list[str],
+    method: CorrelationMethod = "spearman",
+    covariates: tuple[str, ...] | None = None,
+    alpha: float = 0.05,
+) -> pd.DataFrame:
+    """Correlate many variables against one outcome, with FDR correction.
+
+    Screens each of ``variables`` against ``outcome`` (optionally adjusting for
+    ``covariates``) and applies Benjamini-Hochberg FDR across the set, so multiple
+    testing is accounted for rather than ignored.
+
+    Args:
+        adata: The cohort.
+        outcome: The variable every candidate is correlated against.
+        variables: Candidate variables to screen.
+        method: Correlation method.
+        covariates: Variables to partial out.
+        alpha: FDR level for the ``significant`` flag.
+
+    Returns:
+        A table (variable, n, r, p_value, p_adjusted, significant), sorted by
+        p-value. Variables with too few observations get NaN and are excluded
+        from the correction.
+    """
+    rows: list[dict[str, object]] = []
+    for variable in variables:
+        try:
+            result = correlate_variables(
+                adata, x=variable, y=outcome, method=method, covariates=covariates
+            )
+            rows.append(
+                {"variable": variable, "n": result.n, "r": result.r, "p_value": result.p_value}
+            )
+        except ValueError:
+            rows.append({"variable": variable, "n": 0, "r": float("nan"), "p_value": float("nan")})
+
+    table = pd.DataFrame(rows)
+    table["p_adjusted"] = float("nan")
+    table["significant"] = False
+    valid = table["p_value"].notna()
+    if bool(valid.any()):
+        correction = multipletests(
+            table.loc[valid, "p_value"].to_numpy(), alpha=alpha, method="fdr_bh"
+        )
+        table.loc[valid, "p_adjusted"] = correction[1]
+        table.loc[valid, "significant"] = correction[0]
+    return table.sort_values("p_value", na_position="last").reset_index(drop=True)

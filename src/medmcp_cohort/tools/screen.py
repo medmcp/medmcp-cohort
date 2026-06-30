@@ -1,0 +1,98 @@
+"""Tool: screen many variables against an outcome with FDR correction."""
+
+from __future__ import annotations
+
+import math
+from pathlib import Path
+from typing import Literal, TypedDict
+
+from medmcp_cohort.engine import load_anndata, save_table, screen_correlations
+
+
+class ScreenResult(TypedDict):
+    """Result of a multi-variable correlation screen.
+
+    Attributes:
+        results_path: Absolute path to the results CSV.
+        outcome: The outcome screened against.
+        method: Correlation method used.
+        n_tested: Number of variables tested.
+        n_significant: Number significant after FDR.
+        results: Per-variable rows (variable, n, r, p_value, p_adjusted, significant).
+        _render: Mandatory display instructions for this result.
+    """
+
+    results_path: str
+    outcome: str
+    method: str
+    n_tested: int
+    n_significant: int
+    results: list[dict[str, object]]
+    _render: str
+
+
+def correlate_many(
+    anndata_path: Path,
+    output_dir: Path,
+    outcome: str,
+    variables: list[str],
+    method: Literal["pearson", "spearman", "kendall"] = "spearman",
+    covariates: list[str] | None = None,
+    alpha: float = 0.05,
+) -> ScreenResult:
+    """Correlate many variables against one outcome, corrected for multiple testing.
+
+    Screens each variable against ``outcome`` and applies Benjamini-Hochberg FDR
+    across the set — so testing many biomarkers does not inflate false positives.
+    Use this instead of running ``correlate`` repeatedly.
+
+    Args:
+        anndata_path: Absolute path to the cohort ``.h5ad``.
+        output_dir: Workspace directory for the results CSV. Writing outside it is
+            not permitted.
+        outcome: The variable every candidate is correlated against.
+        variables: Candidate variables to screen.
+        method: ``"spearman"`` (default), ``"pearson"``, or ``"kendall"``.
+        covariates: Optional variables to partial out of every correlation.
+        alpha: FDR level for the ``significant`` flag.
+
+    Returns:
+        A :class:`ScreenResult` sorted by raw p-value.
+    """
+    adata = load_anndata(anndata_path)
+    table = screen_correlations(
+        adata,
+        outcome=outcome,
+        variables=variables,
+        method=method,
+        covariates=tuple(covariates) if covariates else None,
+        alpha=alpha,
+    )
+    dest = save_table(table, Path(output_dir) / f"screen_{outcome}.csv")
+
+    records: list[dict[str, object]] = []
+    for record in table.to_dict("records"):
+        clean: dict[str, object] = {
+            str(key): (None if isinstance(value, float) and math.isnan(value) else value)
+            for key, value in record.items()
+        }
+        records.append(clean)
+    n_significant = int(table["significant"].sum())
+    return ScreenResult(
+        results_path=str(dest),
+        outcome=outcome,
+        method=method,
+        n_tested=int(table.shape[0]),
+        n_significant=n_significant,
+        results=records,
+        _render=(
+            "DISPLAY RULES — follow exactly:\n"
+            "Report n_tested and n_significant, then the table sorted by p_value with "
+            "BOTH the raw p_value and the FDR-adjusted p_adjusted. Call a result "
+            "significant only by p_adjusted (after correction), not the raw p.\n"
+            "Variables with n=0 had too few observations and were excluded from "
+            "correction. Report aggregate statistics only.\n"
+            "NEXT ACTION: offer to follow up a top hit with a scatter plot or an "
+            "adjusted (partial) correlation / regression."
+        ),
+    )
