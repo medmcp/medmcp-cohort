@@ -58,6 +58,22 @@ def read_table(table_path: str | Path, *, header_row: int = 0) -> pd.DataFrame:
     )
 
 
+def save_table(df: pd.DataFrame, path: str | Path) -> Path:
+    """Write a DataFrame to CSV, creating parent directories.
+
+    Args:
+        df: The table to write.
+        path: Destination ``.csv`` path.
+
+    Returns:
+        The resolved destination path.
+    """
+    dest = Path(path)
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    df.to_csv(dest, index=False)
+    return dest
+
+
 def dataframe_to_anndata(df: pd.DataFrame, *, index_col: str | None = None) -> ad.AnnData:
     """Build an AnnData cohort (patients = observations) from a table.
 
