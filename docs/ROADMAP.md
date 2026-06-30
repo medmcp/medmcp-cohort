@@ -25,9 +25,9 @@ The complete "lesion volume ↔ EDSS, adjusted, with a Table 1 and a figure" sto
    subject/session id; report rows in/out, unmatched ids (no silent drops).
    **NEXT** · Mendeley meta + lesion volumes from masks.
 3. `qc_report` — missingness, dtypes, ranges, distribution flags + advisories
-   (ordinal/skew). ehrapy `pp.qc_metrics`. · Mendeley/MSLesSeg real columns.
-4. `summarize_cohort` — Table 1 via `tableone`, grouped. · reproduce the
-   datasets' published cohort characteristics (N, age, sex, EDSS).
+   (ordinal/skew). ehrapy `pp.qc_metrics`. **DONE** · validated on Mendeley.
+4. `summarize_cohort` — Table 1 via `tableone`, grouped. **DONE** · reproduced the
+   Mendeley published cohort characteristics (n=60, age 32.6, EDSS 2.3, 46 F).
 5. `correlate` — (partial) correlation + advisory. **DONE**; add batch + FDR
    correction for many associations. · reproduce literature r≈0.3 on real data.
 6. `plot` — scatter+regression / distribution → PNG in workspace. · visual check.
