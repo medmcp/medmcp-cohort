@@ -22,30 +22,40 @@ import numpy as np
 import pandas as pd
 
 _TSV_SUFFIXES = {".tsv", ".tab"}
+_EXCEL_SUFFIXES = {".xlsx", ".xls"}
 
 
-def read_table(table_path: str | Path) -> pd.DataFrame:
-    """Read a delimited clinical/biomarker table into a DataFrame.
+def read_table(table_path: str | Path, *, header_row: int = 0) -> pd.DataFrame:
+    """Read a clinical/biomarker table into a DataFrame.
+
+    Real-world tables vary: a header may sit below a merged title row, and files
+    arrive as CSV, TSV, or Excel. Pass ``header_row`` to select the header line
+    rather than assuming the first row.
 
     Args:
-        table_path: Path to a ``.csv`` (comma) or ``.tsv``/``.tab`` (tab) file.
+        table_path: Path to a ``.csv``, ``.tsv``/``.tab``, or ``.xlsx``/``.xls`` file.
+        header_row: Zero-based row index holding the column names (default 0).
 
     Returns:
         The parsed table as a pandas DataFrame.
 
     Raises:
         FileNotFoundError: If the file does not exist.
-        ValueError: If the file extension is not a supported delimited format.
+        ValueError: If the file extension is not a supported format.
     """
     path = Path(table_path)
     if not path.is_file():
         raise FileNotFoundError(f"table not found: {path}")
     suffix = path.suffix.lower()
+    if suffix in _EXCEL_SUFFIXES:
+        return pd.read_excel(path, header=header_row)
     if suffix in _TSV_SUFFIXES:
-        return pd.read_csv(path, sep="\t")
+        return pd.read_csv(path, sep="\t", header=header_row)
     if suffix == ".csv":
-        return pd.read_csv(path)
-    raise ValueError(f"unsupported table format {suffix!r}; expected .csv, .tsv, or .tab")
+        return pd.read_csv(path, header=header_row)
+    raise ValueError(
+        f"unsupported table format {suffix!r}; expected .csv, .tsv, .tab, .xlsx, or .xls"
+    )
 
 
 def dataframe_to_anndata(df: pd.DataFrame, *, index_col: str | None = None) -> ad.AnnData:

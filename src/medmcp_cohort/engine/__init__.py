@@ -11,13 +11,16 @@ from medmcp_cohort.engine.anndata_io import (
     read_table,
     save_anndata,
 )
+from medmcp_cohort.engine.identifiers import IdMatch, resolve_id_mapping
 from medmcp_cohort.engine.stats import CorrelationResult, correlate_variables
 
 __all__ = [
     "CorrelationResult",
+    "IdMatch",
     "correlate_variables",
     "dataframe_to_anndata",
     "load_anndata",
     "read_table",
+    "resolve_id_mapping",
     "save_anndata",
 ]

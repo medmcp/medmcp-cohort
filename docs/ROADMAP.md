@@ -1,0 +1,64 @@
+# medmcp-cohort — function roadmap
+
+The target use case: assemble a clinical cohort from tabular data (EDSS, age,
+demographics), stratify it by imaging-derived biomarkers (e.g. MS lesion volume),
+and test associations — developed on **fully-open** data, validated on
+access-gated benchmarks in the paper.
+
+Design rules (load-bearing):
+- The canonical object is an AnnData `.h5ad` carried through the workspace
+  between stateless, approval-gated tool calls (replay-safe).
+- The stack **never silently picks a statistical test**: `method`/`model` are
+  explicit params; tools attach a non-binding `advisory`.
+- Each tool is a thin adapter over the importable `engine/`, returns a typed
+  dict with a `_render`, and confines writes to `output_dir`.
+
+## Priority tiers
+
+Each function lists: status · what validates it.
+
+### v1 — smallest publishable unit: cross-sectional association
+The complete "lesion volume ↔ EDSS, adjusted, with a Table 1 and a figure" story.
+
+1. `ingest_table` — CSV/TSV → AnnData. **DONE** · synthetic + Mendeley/MSLesSeg.
+2. `merge_biomarkers` — join imaging-derived volumes onto clinical rows by
+   subject/session id; report rows in/out, unmatched ids (no silent drops).
+   **NEXT** · Mendeley meta + lesion volumes from masks.
+3. `qc_report` — missingness, dtypes, ranges, distribution flags + advisories
+   (ordinal/skew). ehrapy `pp.qc_metrics`. · Mendeley/MSLesSeg real columns.
+4. `summarize_cohort` — Table 1 via `tableone`, grouped. · reproduce the
+   datasets' published cohort characteristics (N, age, sex, EDSS).
+5. `correlate` — (partial) correlation + advisory. **DONE**; add batch + FDR
+   correction for many associations. · reproduce literature r≈0.3 on real data.
+6. `plot` — scatter+regression / distribution → PNG in workspace. · visual check.
+
+### v1.5 — cohort provenance + stratification
+7. `define_cohort` — inclusion/exclusion via `tl.CohortTracker` → flow diagram +
+   N tracking (the classic CONSORT-style figure). · any dataset with criteria.
+8. `stratify` / `compare_groups` — bin by biomarker quantile/threshold, run
+   between-group tests (t/Mann-Whitney/chi²). · Mendeley high vs low lesion load.
+
+### v2 — regression
+9. `regress` — `statsmodels`: OLS, logistic, and **ordinal** (EDSS via
+   `OrderedModel`). · Mendeley/MSLesSeg, EDSS ~ volume + age + sex.
+
+### v3 — longitudinal / survival (validate on gated benchmarks)
+10. `survival` — Kaplan-Meier + Cox PH (`lifelines` / ehrapy `tl.cox_ph`,
+    `tl.kaplan_meier`). · **BraTS** overall survival, **iDPP** EDSS progression.
+11. `mixedlm` — repeated-measures for multi-visit data. · iDPP longitudinal EDSS.
+
+### Cross-cutting
+- `report` — assemble results into `report.md` (fits the provenance pipeline).
+- multiple-comparison correction shared by `correlate`/`regress`/`compare_groups`.
+
+## Validation data map
+
+| Function group | Develop/validate on | Open? |
+|---|---|---|
+| ingest, merge, qc, Table 1, correlate, plot, stratify, regress | Mendeley `8bctsm8jz7` (60 pts, EDSS + masks); MSLesSeg (75 pts, EDSS + lesion volume/count) | Yes |
+| generic tabular robustness | UCI diabetes-130 CSV (ehrapy 0.14 dropped bundled loaders) | Yes |
+| survival, mixedlm | BraTS (overall survival), iDPP/BRAINTEASER (EDSS progression) | Gated (paper validation) |
+
+"Validated" means a concrete check, not just "runs": correlate reproduces the
+literature lesion-volume↔EDSS effect size; Table 1 matches published cohort
+stats; merge accounts for every input row; survival approximates benchmark numbers.

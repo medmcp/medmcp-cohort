@@ -28,6 +28,21 @@ Each tool reads an `.h5ad`, performs one operation, and writes a new `.h5ad`
    always an explicit parameter the user approves; the tool never picks silently.
 6. **Plot** results to the workspace as needed.
 
+## Joining across datasets (id conventions)
+
+Subject ids are spelled differently in every dataset — clinical `1` vs imaging
+`Patient-1` vs `1-Flair.nii`; `sub-001_ses-02` (BIDS); `BraTS20_Training_001`.
+Do **not** hardcode or hand-configure a convention. The stack infers the
+correspondence from the data (it tries several extraction strategies and keeps
+the one yielding a clean 1:1 match). When merging:
+
+1. Pass the two id sources as-is; let resolution run automatically.
+2. **Always report the match coverage and the chosen strategy to the user.**
+3. If coverage is below 100% or the result is flagged ambiguous, stop and ask —
+   surface the unmatched ids; never silently drop or guess a mapping.
+4. Tables may have a header below a title row, or arrive as `.xlsx`. Inspect
+   first; pass the correct `header_row` rather than assuming the first line.
+
 ## Gotchas
 
 - **Workspace confinement**: every output path must be within the `output_dir`

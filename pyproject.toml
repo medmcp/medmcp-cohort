@@ -41,6 +41,7 @@ dependencies = [
     "tableone>=0.9",      # publication Table 1
     "scikit-learn>=1.5",  # stratification, clustering, propensity
     "seaborn>=0.13",      # statistical plotting
+    "openpyxl>=3.1",      # read clinical tables shipped as .xlsx
 ]
 
 [project.scripts]

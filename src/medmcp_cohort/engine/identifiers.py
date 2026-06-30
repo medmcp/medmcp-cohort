@@ -1,0 +1,147 @@
+"""Data-driven subject/session identifier resolution.
+
+Different datasets spell the same subject differently — clinical ``1`` vs imaging
+``Patient-1`` vs ``1-Flair.nii``; ``sub-001_ses-02`` (BIDS); ``BraTS20_Training_001``.
+Rather than make the caller declare the convention (which just hardcodes one
+dataset's quirks), :func:`resolve_id_mapping` *infers* the correspondence: it
+tries a bank of extraction strategies and keeps the one that yields a clean,
+collision-free 1:1 match between the two id sets. The data decides which strategy
+is correct, because only the right extraction produces a complete bijection.
+
+If no strategy yields a clean match, nothing is guessed: the result reports the
+ambiguity (and an explicit ``normalizer`` callable is accepted as an escape hatch).
+"""
+
+from __future__ import annotations
+
+import re
+from collections import Counter
+from collections.abc import Callable, Iterable
+from dataclasses import dataclass, field
+
+Normalizer = Callable[[str], str | None]
+
+
+def _casefold(text: str) -> str | None:
+    """Whitespace-trimmed, case-folded id (exact match for identical spellings)."""
+    return text.strip().casefold() or None
+
+
+def _alnum(text: str) -> str | None:
+    """Lowercased alphanumeric core, separators removed."""
+    return re.sub(r"[^0-9a-z]+", "", text.strip().casefold()) or None
+
+
+def _first_int(text: str) -> str | None:
+    """Value of the first digit run (drops leading zeros)."""
+    runs = re.findall(r"\d+", text)
+    return str(int(runs[0])) if runs else None
+
+
+def _longest_int(text: str) -> str | None:
+    """Value of the longest digit run (ties resolved to the earliest)."""
+    runs = re.findall(r"\d+", text)
+    return str(int(max(runs, key=len))) if runs else None
+
+
+def _last_int(text: str) -> str | None:
+    """Value of the last digit run."""
+    runs = re.findall(r"\d+", text)
+    return str(int(runs[-1])) if runs else None
+
+
+# Ordered by preference: exact-ish spellings first, then digit heuristics. Ties in
+# match count are broken toward earlier (less aggressive) strategies.
+_STRATEGIES: tuple[tuple[str, Normalizer], ...] = (
+    ("casefold", _casefold),
+    ("alnum", _alnum),
+    ("longest_int", _longest_int),
+    ("first_int", _first_int),
+    ("last_int", _last_int),
+)
+
+
+@dataclass(frozen=True)
+class IdMatch:
+    """Result of resolving two id sets to a shared key.
+
+    Attributes:
+        strategy: Name of the winning extraction strategy.
+        mapping: ``left_raw -> right_raw`` for confidently matched ids.
+        unmatched_left: Left ids with no clean counterpart.
+        unmatched_right: Right ids with no clean counterpart.
+        ambiguous: True if some ids collapsed to a shared key on either side and
+            were therefore left unmatched rather than guessed.
+        coverage: Fraction of left ids that were matched (0.0 to 1.0).
+    """
+
+    strategy: str
+    mapping: dict[str, str]
+    unmatched_left: list[str] = field(default_factory=list)
+    unmatched_right: list[str] = field(default_factory=list)
+    ambiguous: bool = False
+    coverage: float = 0.0
+
+
+def _evaluate(name: str, fn: Normalizer, left: list[str], right: list[str]) -> IdMatch:
+    """Score one strategy: match ids whose key is unique on both sides."""
+    left_key = {raw: fn(raw) for raw in left}
+    right_key = {raw: fn(raw) for raw in right}
+    left_counts = Counter(k for k in left_key.values() if k is not None)
+    right_counts = Counter(k for k in right_key.values() if k is not None)
+    right_by_key = {
+        k: raw for raw, k in right_key.items() if k is not None and right_counts[k] == 1
+    }
+
+    mapping: dict[str, str] = {}
+    unmatched_left: list[str] = []
+    for raw, key in left_key.items():
+        if key is not None and left_counts[key] == 1 and key in right_by_key:
+            mapping[raw] = right_by_key[key]
+        else:
+            unmatched_left.append(raw)
+    matched_right = set(mapping.values())
+    unmatched_right = [raw for raw in right if raw not in matched_right]
+
+    shared = set(left_counts) & set(right_counts)
+    ambiguous = any(left_counts[k] > 1 or right_counts[k] > 1 for k in shared)
+    coverage = len(mapping) / len(left) if left else 0.0
+    return IdMatch(name, mapping, unmatched_left, unmatched_right, ambiguous, coverage)
+
+
+def resolve_id_mapping(
+    left_ids: Iterable[object],
+    right_ids: Iterable[object],
+    *,
+    normalizer: Normalizer | None = None,
+) -> IdMatch:
+    """Infer the correspondence between two id sets without declaring a convention.
+
+    Args:
+        left_ids: Identifiers from one source (e.g. the clinical table).
+        right_ids: Identifiers from the other (e.g. imaging folders/files).
+        normalizer: Optional explicit ``str -> key`` override used instead of the
+            inferred strategies (escape hatch when auto-resolution is ambiguous).
+
+    Returns:
+        An :class:`IdMatch`. The winning strategy maximises confident matches;
+        ties favour the earlier (less aggressive) strategy.
+    """
+    left = [str(x) for x in left_ids]
+    right = [str(x) for x in right_ids]
+
+    if normalizer is not None:
+        return _evaluate("explicit", normalizer, left, right)
+
+    best: IdMatch | None = None
+    best_rank: tuple[int, bool, int] = (-1, False, 0)
+    for index, (name, fn) in enumerate(_STRATEGIES):
+        candidate = _evaluate(name, fn, left, right)
+        # Prefer more matches; on a tie prefer the ambiguity-revealing strategy
+        # (so a pure-collision case is flagged, not masked by an inert strategy);
+        # then the earlier, less aggressive strategy.
+        rank = (len(candidate.mapping), candidate.ambiguous, -index)
+        if rank > best_rank:
+            best, best_rank = candidate, rank
+    assert best is not None  # _STRATEGIES is non-empty
+    return best
