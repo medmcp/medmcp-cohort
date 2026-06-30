@@ -1,141 +1,99 @@
 # medmcp-cohort
 
-Scaffolding template for packages in the [medmcp](https://github.com/medmcp) ecosystem — foundations (e.g. `medmcp-dicom`), stacks (e.g. `medmcp-neuro`), and supporting tools.
+An [MCP](https://modelcontextprotocol.io) stack for **clinical cohort assembly,
+imaging-biomarker stratification, and association analysis** in the
+[medmcp](https://github.com/medmcp) ecosystem. A local LLM plans and sequences the
+tools; every call is gated behind an explicit user approval.
 
-Each package built from this template is a **distributable Python package** that exposes an **MCP (Model Context Protocol) server** over stdio.
-An LLM (e.g. a local Gemma4 instance) invokes the registered tools by name to perform medical image processing tasks.
-
-Click **Use this template** on GitHub to scaffold a new package.
+It assembles a cohort from tabular clinical data (EDSS, age, demographics), folds
+in imaging-derived biomarkers (e.g. MS lesion volumes from segmentation masks),
+and tests associations — cross-sectional or longitudinal.
 
 > [!WARNING]
-> MedMCP and its ecosystem are research software under active development and are **not licensed for clinical use**.
+> Research software, **not licensed for clinical use**.
 
 ---
 
-## Tool inventory
+## Design
 
-<!-- Replace this table after scaffolding. One row per registered MCP tool. -->
+- **ehrapy-first.** The cohort is an [AnnData](https://anndata.readthedocs.io)
+  `.h5ad` (patients/visits = observations) carried through the workspace between
+  stateless, approval-gated tool calls — so the analysis is replayable and the
+  provenance travels with the file. Numeric feature metrics, QC and survival lean
+  on [ehrapy](https://github.com/theislab/ehrapy) (Nature Medicine 2024).
+- **The user chooses the statistical test, never the tool.** `method`/`model` are
+  explicit parameters surfaced at the approval gate; tools attach a non-binding
+  `advisory` (e.g. "EDSS is ordinal → prefer Spearman") that informs without
+  overriding.
+- **Subject ids are resolved from the data, not hardcoded.** Clinical `1` vs
+  imaging `Patient-1` vs `sub-001_ses-02` vs `BraTS20_Training_001` are reconciled
+  by inferring the extraction that yields a clean 1:1 match. Confident cases match
+  automatically; ambiguous ones are **escalated to the user** (with a sample
+  mapping + an `id_pattern` override), never guessed.
+- **Longitudinal aware.** Subject × session (timepoint) is first-class across
+  ingestion, extraction, and merging.
 
-| Tool name | Description | Inputs | Outputs |
-|---|---|---|---|
-| `add_numbers` | Placeholder — adds two floats | `a: float`, `b: float` | `{"result": float}` |
+## Tools
 
-### Model / weights provenance
+| Tool | Description |
+|---|---|
+| `ingest_table` | Read a CSV/TSV/XLSX (clinical scores, demographics) into an AnnData cohort; optional `session_col` for longitudinal data. |
+| `qc_report` | Per-variable missingness, types, ranges (ehrapy `qc_metrics`) + ordinal/skew advisories. |
+| `summarize_cohort` | Publication Table 1 via `tableone`, optionally stratified by a group. |
+| `extract_lesion_volume` | Voxel-spacing-aware lesion volume (mL) + lesion count from NIfTI masks; longitudinal via `session_pattern`. |
+| `merge_biomarkers` | Join a biomarker table onto the cohort by auto-resolved subject (and session) id; reports coverage + unmatched ids. |
+| `correlate` | (Partial) correlation between two variables with a non-binding method advisory and FDR-aware reporting. |
 
-<!-- Document any pretrained weights used by your tools:
-- Model name and version
-- Source URL and checksum
-- License
-- How weights are downloaded / cached at runtime
--->
+### Typical workflow
 
-N/A — placeholder package, no pretrained weights.
-
-### Hardware requirements
-
-<!-- Document GPU/CPU/RAM requirements per tool, e.g.:
-- `brain_extract`: CUDA GPU recommended (≥8 GB VRAM), CPU fallback available (~3× slower)
-- `register`: CPU-only, ≥16 GB RAM for typical T1w volumes
--->
-
-N/A — placeholder package.
-
----
-
-## What's in the box
-
-| Area | Files | Notes |
-|---|---|---|
-| Build / deps | `pyproject.toml`, `.python-version` | uv-managed, Python ≥3.12, `mcp>=1.0` |
-| MCP server | `src/medmcp_cohort/server.py` | FastMCP over stdio; `server_config()` enables autodiscovery; add tools here |
-| Tool scaffold | `src/medmcp_cohort/tools/example.py` | One file per tool group; include `_render` key for format-critical tools |
-| AgentSkill | `src/medmcp_cohort/skills/<task-name>/SKILL.md` | Workflow steps + gotchas; `name` field must match directory name |
-| Dev workflow | `justfile`, `.pre-commit-config.yaml` | `just setup`, `just check`, `just fix` |
-| Dev container | `.devcontainer/` | Recommended dev workflow (PyCharm / VS Code) — same toolchain as deployment |
-| Container image | `Dockerfile`, `.dockerignore` | Ship the stack as a stdio MCP server image (`FROM medmcp-base`); `just docker-build` |
-| CI | `.github/workflows/ci.yml` | Lint, format-check, pyright (strict), pytest on py3.12 / 3.13 |
-| Contributor docs | `CONTRIBUTING.md`, `CODE_OF_CONDUCT.md`, `SECURITY.md` | |
-| Issue management | `.github/ISSUE_TEMPLATE/*`, `PULL_REQUEST_TEMPLATE.md` | Medical-context-aware with PHI warnings |
-
----
-
-## Develop & ship as a container
-
-**Recommended dev workflow — the dev container.** This template ships a
-`.devcontainer/` (PyCharm 2024.2+ or VS Code) so contributors get the same
-toolchain (Python 3.12 + uv, `just`, git, Docker CLI). It derives from the shared
-`medmcp-base` image — build it once from the core repo (`just docker-base` in
-`medmcp-dev`), then open the project and use the **Dev Container** action; `uv sync`
-runs on first start.
-
-**Ship as a container.** `just docker-build` builds the stack image (a stdio MCP
-server, `FROM medmcp-base`). The medmcp core launches it on deployment nodes via a
-`stacks.d/<your-package>.toml` manifest (`docker run -i …`; GPU stacks add
-`--device nvidia.com/gpu=all`, CDI), so no host Python install is needed there. Pin
-any GPU/CUDA build in `pyproject.toml` against the fleet driver floor
-(CUDA 12.8 / driver R570).
-
----
-
-## Using this template
-
-### 1. Scaffold a new repo
-
-Click **Use this template → Create a new repository** on GitHub, then clone locally.
-
-### 2. Rename the placeholder package
-
-```bash
-./scripts/rename.sh medmcp-dicom
-rm scripts/rename.sh
+```text
+ingest_table        clinical.csv ─────────────▶ cohort.h5ad
+qc_report           cohort.h5ad  ─────────────▶ missingness + advisories
+extract_lesion_volume  masks/    ─────────────▶ lesion_volumes.csv
+merge_biomarkers    cohort + volumes ─────────▶ cohort_merged.h5ad  (shows id mapping)
+summarize_cohort    cohort_merged ────────────▶ Table 1
+correlate           lesion_volume_ml ~ EDSS ──▶ r, 95% CI, p (+ advisory)
 ```
 
-### 3. Update metadata
+### Hardware
 
-Edit `pyproject.toml`: set `description`, `keywords`, `authors`, and the `Homepage`/`Issues` URLs.
+CPU-only. No GPU, no pretrained weights.
 
-Confirm that `server_config()` in `server.py` returns the correct `name` and `command` — these must match the renamed console script so the local agent resolves the right binary during autodiscovery.
+## Validation
 
-### 4. Implement your tools
+The pipeline is validated end-to-end on fully-open datasets (scripts in `scripts/`):
 
-- Add tool functions to `src/<your_package>/tools/`.
-- Register them in `src/<your_package>/server.py` with `mcp.add_tool(your_tool)`.
-- FastMCP derives the MCP `name`, `description`, and `inputSchema` from the function signature and docstring — keep docstrings focused on what the tool does and what it returns.
-- For tools with specific output format requirements, include a `_render` key (str) in the return dict with display rules and a required next action (see `process_image` in `example.py`).
+- **Mendeley MS** (60 patients, cross-sectional): FLAIR lesion volume ~ EDSS is a
+  near-null (Spearman r ≈ −0.08) — the clinico-radiological paradox; every
+  computational step cross-checked against independent references.
+- **MSLesSeg** (53 train patients, 93 subject-timepoints, longitudinal): our
+  mask-derived volume matches the authors' tabulated volumes at **r = 1.000**, and
+  lesion volume ~ EDSS gives **Spearman r ≈ 0.31 (p ≈ 0.002)** — the canonical
+  association. Together the two span the known meta-analytic range.
 
-### 5. Update the AgentSkill
+Access-gated cohorts (BraTS, iDPP/BRAINTEASER) are reserved for external paper
+validation, not development.
 
-- Rename `src/<your_package>/skills/<your_package>/` to a task name (e.g. `explore-data`,
-  `segment-brain`). Update the `name` field in `SKILL.md` to match the new directory name.
-- Replace the placeholder workflow and gotchas with domain-specific guidance.
-- **Do not add output format rules to SKILL.md** — those belong in the tool's `_render`
-  return value. Keep the skill focused on workflow steps and gotchas only.
+## Develop
 
-### 6. Install and activate
-
-Install the package as a uv tool — the local agent autodiscovers it on the next session:
-
-```bash
-uv tool install ./medmcp-dicom          # local dev
-# or
-uv tool install medmcp-dicom            # from PyPI once published
-```
-
-The package declares itself via the `[medmcp.stacks]` entry point (written to `entry_points.txt` at install time). The agent scans all uv tool environments for this section, calls `server_config()` to retrieve the server name and command, and resolves the absolute binary path — no manual edits to `.vibe/config.toml` needed.
-
-The AgentSkill in `src/<your_package>/skills/<task-name>/` is picked up by the agent alongside the MCP server — no separate install step needed.
-
-### 7. Verify
+Recommended via the dev container (`.devcontainer/`, same toolchain as deploy):
+build the shared base once (`just docker-base` in the core repo), then "Reopen in
+Container"; `uv sync` runs on first start.
 
 ```bash
-just setup && just check
+just check     # ruff lint + format-check + pyright (strict) + pytest
+just test      # pytest
+just fix       # ruff --fix + format
 ```
 
----
+`uv` is the package manager (`uv sync`, `uv run <cmd>`). CI runs the gate on Python
+3.12 + 3.13 and builds/smoke-tests the container image.
 
-## Contributing
+## Ship as a container
 
-See [CONTRIBUTING.md](CONTRIBUTING.md). Short version: fork, `just setup`, `just check`, open a PR against `main`.
+`just docker-build` builds the stack image (`FROM medmcp-base`, a stdio MCP
+server). The core launches it via a `stacks.d/medmcp-cohort.toml` manifest
+(`docker run -i …`). The `org.medmcp.stack` image label drives one-click install.
 
 ## License
 
