@@ -9,6 +9,7 @@ from __future__ import annotations
 
 from collections.abc import Mapping
 from pathlib import Path
+from typing import cast
 
 import nibabel as nib
 import numpy as np
@@ -34,12 +35,12 @@ def lesion_volume_ml(mask_path: str | Path, *, threshold: float = 0.0) -> tuple[
         ``(volume_ml, n_lesions)`` where ``n_lesions`` is the number of connected
         components at 26-connectivity.
     """
-    image = nib.load(str(mask_path))  # type: ignore[no-untyped-call]
+    image = cast("nib.Nifti1Image", nib.load(str(mask_path)))
     data = np.asarray(image.dataobj)
     binary = data > threshold
     voxel_mm3 = float(np.abs(np.prod(image.header.get_zooms()[:3])))
     volume_ml = float(binary.sum()) * voxel_mm3 / 1000.0
-    _, n_lesions = ndimage.label(binary, structure=_CONNECTIVITY)
+    _, n_lesions = cast("tuple[np.ndarray, int]", ndimage.label(binary, structure=_CONNECTIVITY))
     return volume_ml, int(n_lesions)
 
 

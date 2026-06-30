@@ -10,6 +10,7 @@ coverage is incomplete.
 
 from __future__ import annotations
 
+from collections.abc import Hashable
 from dataclasses import dataclass
 
 import anndata as ad
@@ -33,16 +34,16 @@ class MergeReport:
 
 def _row_to_obs_cross_sectional(
     adata: ad.AnnData, biomarkers: pd.DataFrame, id_column: str, id_pattern: str | None
-) -> tuple[dict[int, str], IdMatch]:
+) -> tuple[dict[Hashable, str], IdMatch]:
     """Map each biomarker row to a cohort observation by single-id resolution."""
     match = resolve_id_mapping(
         list(adata.obs_names), biomarkers[id_column].astype(str).tolist(), pattern=id_pattern
     )
     bio_to_cohort = {bio: cohort for cohort, bio in match.mapping.items()}
-    row_to_obs: dict[int, str] = {}
+    row_to_obs: dict[Hashable, str] = {}
     used: set[str] = set()
     for row_id, key in biomarkers[id_column].astype(str).items():
-        cohort = bio_to_cohort.get(key)
+        cohort = bio_to_cohort.get(str(key))
         if cohort is not None and cohort not in used:
             row_to_obs[row_id] = cohort
             used.add(cohort)
@@ -55,7 +56,7 @@ def _row_to_obs_longitudinal(
     id_column: str,
     session_column: str,
     id_pattern: str | None,
-) -> tuple[dict[int, str], IdMatch]:
+) -> tuple[dict[Hashable, str], IdMatch]:
     """Map each biomarker row to a cohort observation by (subject, session)."""
     subject_col = adata.uns.get("subject_col")
     session_meta = adata.uns.get("session_col")
@@ -83,7 +84,7 @@ def _row_to_obs_longitudinal(
         for s, t, name in zip(cohort_subject, cohort_session, adata.obs_names, strict=True)
     }
 
-    row_to_obs: dict[int, str] = {}
+    row_to_obs: dict[Hashable, str] = {}
     matched_bio: dict[str, str] = {}
     for row_id in biomarkers.index:
         subject = bio_subject_to_cohort.get(bio_subject.loc[row_id])

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections.abc import Callable
 from pathlib import Path
 from typing import Literal, TypedDict
 
@@ -11,7 +12,11 @@ from medmcp_cohort.engine import lesion_volume_ml, parse_session, save_table
 from medmcp_cohort.engine.identifiers import pattern_normalizer
 
 _MAX_PREVIEW = 5
-_SESSION_SOURCE = {"name": lambda p: p.name, "parent": lambda p: p.parent.name, "path": str}
+_SESSION_SOURCE: dict[str, Callable[[Path], str]] = {
+    "name": lambda p: p.name,
+    "parent": lambda p: p.parent.name,
+    "path": str,
+}
 
 
 class LesionVolumeResult(TypedDict):
@@ -129,9 +134,13 @@ def extract_lesion_volume(
     dest = save_table(table, Path(output_dir) / "lesion_volumes.csv")
 
     preview: dict[str, float] = {}
-    for row_t in table.head(_MAX_PREVIEW).itertuples():
-        label = f"{row_t.subject_id}|{row_t.session}" if longitudinal else str(row_t.subject_id)
-        preview[label] = round(float(row_t.lesion_volume_ml), 3)
+    for record in table.head(_MAX_PREVIEW).to_dict("records"):
+        label = (
+            f"{record['subject_id']}|{record['session']}"
+            if longitudinal
+            else str(record["subject_id"])
+        )
+        preview[label] = round(float(record["lesion_volume_ml"]), 3)
 
     return LesionVolumeResult(
         table_path=str(dest),

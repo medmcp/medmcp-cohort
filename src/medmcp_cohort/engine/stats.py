@@ -9,7 +9,7 @@ to the user at the approval gate without the tool overriding their choice.
 from __future__ import annotations
 
 from dataclasses import dataclass
-from typing import Literal
+from typing import Literal, cast
 
 import anndata as ad
 import pandas as pd
@@ -49,7 +49,7 @@ def _numeric_series(obs: pd.DataFrame, column: str) -> pd.Series:
     """Return a cohort column coerced to numeric (non-numeric become NaN)."""
     if column not in obs.columns:
         raise KeyError(f"variable {column!r} not in cohort columns: {list(obs.columns)}")
-    return pd.to_numeric(obs[column], errors="coerce")
+    return cast("pd.Series", pd.to_numeric(obs[column], errors="coerce"))
 
 
 def _build_advisory(obs: pd.DataFrame, columns: tuple[str, str], method: str) -> str:
@@ -99,7 +99,7 @@ def correlate_variables(
         ValueError: If fewer than three complete observations remain.
     """
     covars = tuple(covariates or ())
-    obs = adata.obs
+    obs = cast("pd.DataFrame", adata.obs)
     frame = pd.DataFrame({name: _numeric_series(obs, name) for name in (x, y, *covars)}).dropna()
     n = int(frame.shape[0])
     if n < 3:

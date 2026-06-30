@@ -47,14 +47,11 @@ def qc_report(cohort_path: Path, output_dir: Path) -> QCResult:
     table = cohort_qc(adata)
     dest = save_table(table, Path(output_dir) / "qc_report.csv")
 
+    records = table.to_dict("records")
     variables_with_missing = {
-        str(row.variable): float(row.missing_pct)
-        for row in table.itertuples()
-        if row.missing_pct > 0
+        str(r["variable"]): float(r["missing_pct"]) for r in records if r["missing_pct"] > 0
     }
-    advisories = {
-        str(row.variable): str(row.advisory) for row in table.itertuples() if row.advisory
-    }
+    advisories = {str(r["variable"]): str(r["advisory"]) for r in records if r["advisory"]}
     return QCResult(
         report_path=str(dest),
         n_subjects=int(adata.n_obs),

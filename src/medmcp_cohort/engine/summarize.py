@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from typing import cast
+
 import anndata as ad
 import pandas as pd
 from tableone import TableOne
@@ -31,7 +33,7 @@ def cohort_table_one(
     Returns:
         A :class:`tableone.TableOne` (``.tableone`` is the rendered DataFrame).
     """
-    frame = adata.obs.copy().reset_index(drop=True)
+    frame = cast("pd.DataFrame", adata.obs).copy().reset_index(drop=True)
     frame.columns = frame.columns.astype(str)
     # The .h5ad roundtrip stores string columns as pandas categoricals, which
     # tableone + pandas 2 mishandle during the grouped pivot; de-categorize.

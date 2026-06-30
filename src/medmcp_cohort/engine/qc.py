@@ -7,6 +7,8 @@ the user's choice of statistical test, never to override it.
 
 from __future__ import annotations
 
+from typing import cast
+
 import anndata as ad
 import ehrapy as ep
 import pandas as pd
@@ -21,7 +23,7 @@ def _variable_advisory(series: pd.Series, *, is_numeric: bool, n_unique: int) ->
     if not is_numeric:
         return ""
     notes: list[str] = []
-    values = pd.to_numeric(series, errors="coerce").dropna()
+    values = cast("pd.Series", pd.to_numeric(series, errors="coerce")).dropna()
     if 0 < n_unique <= _MAX_DISTINCT_ORDINAL:
         notes.append(
             f"only {n_unique} distinct values — may be ordinal; prefer Spearman / "
@@ -48,12 +50,12 @@ def cohort_qc(adata: ad.AnnData) -> pd.DataFrame:
         ``n_missing``, ``missing_pct``, ``n_unique``, numeric ``mean``/``std``/
         ``min``/``max`` where applicable, and a non-binding ``advisory``.
     """
-    obs = adata.obs
+    obs = cast("pd.DataFrame", adata.obs)
     n_obs = adata.n_obs
     numeric_features = {str(name) for name in adata.var_names}
     var_metrics: pd.DataFrame | None = None
     if numeric_features:
-        _, var_metrics = ep.pp.qc_metrics(adata.copy())
+        _, var_metrics = ep.pp.qc_metrics(adata.copy())  # pyright: ignore[reportPrivateImportUsage]
 
     rows: list[dict[str, object]] = []
     for column in map(str, obs.columns):
