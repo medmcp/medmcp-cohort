@@ -11,7 +11,9 @@ from mcp.server.fastmcp import FastMCP
 from medmcp_cohort.tools.imaging import extract_lesion_volume
 from medmcp_cohort.tools.ingest import ingest_table
 from medmcp_cohort.tools.merge import merge_biomarkers
+from medmcp_cohort.tools.qc import qc_report
 from medmcp_cohort.tools.stats import correlate
+from medmcp_cohort.tools.summarize import summarize_cohort
 
 mcp = FastMCP("medmcp-cohort")
 
@@ -19,6 +21,8 @@ mcp = FastMCP("medmcp-cohort")
 mcp.add_tool(ingest_table)
 mcp.add_tool(extract_lesion_volume)
 mcp.add_tool(merge_biomarkers)
+mcp.add_tool(qc_report)
+mcp.add_tool(summarize_cohort)
 mcp.add_tool(correlate)
 
 
