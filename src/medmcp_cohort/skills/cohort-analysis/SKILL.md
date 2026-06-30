@@ -26,7 +26,9 @@ Each tool reads an `.h5ad`, performs one operation, and writes a new `.h5ad`
    CohortTracker flow diagram + a Table 1.
 5. **Analyze** — correlation, regression, or survival. The statistical method is
    always an explicit parameter the user approves; the tool never picks silently.
-6. **Plot** results to the workspace as needed.
+6. **Plot** results with `plot` (scatter+regression / box / violin / hist) — it
+   writes a PNG the viewer renders. A "correlation plot" is `kind=scatter`; it
+   annotates Spearman r but the user still chooses the test for `correlate`.
 
 ## Joining across datasets (id conventions)
 

@@ -30,7 +30,8 @@ The complete "lesion volume ↔ EDSS, adjusted, with a Table 1 and a figure" sto
    Mendeley published cohort characteristics (n=60, age 32.6, EDSS 2.3, 46 F).
 5. `correlate` — (partial) correlation + advisory. **DONE**; add batch + FDR
    correction for many associations. · reproduce literature r≈0.3 on real data.
-6. `plot` — scatter+regression / distribution → PNG in workspace. · visual check.
+6. `plot` — scatter+regression / box / violin / hist → PNG (seaborn). **DONE** ·
+   rendered on real MSLesSeg data; viewer displays the PNG.
 
 ### v1.5 — cohort provenance + stratification
 7. `define_cohort` — inclusion/exclusion via `tl.CohortTracker` → flow diagram +

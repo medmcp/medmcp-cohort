@@ -15,6 +15,7 @@ from medmcp_cohort.engine.anndata_io import (
 from medmcp_cohort.engine.identifiers import IdMatch, parse_session, resolve_id_mapping
 from medmcp_cohort.engine.imaging import extract_lesion_volumes, lesion_volume_ml
 from medmcp_cohort.engine.merge import MergeReport, merge_biomarker_table
+from medmcp_cohort.engine.plots import render_cohort_plot
 from medmcp_cohort.engine.qc import cohort_qc
 from medmcp_cohort.engine.stats import CorrelationResult, correlate_variables
 from medmcp_cohort.engine.summarize import cohort_table_one
@@ -33,6 +34,7 @@ __all__ = [
     "merge_biomarker_table",
     "parse_session",
     "read_table",
+    "render_cohort_plot",
     "resolve_id_mapping",
     "save_anndata",
     "save_table",
