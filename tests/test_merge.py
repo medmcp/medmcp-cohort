@@ -1,0 +1,79 @@
+"""Tests for merging biomarkers onto a cohort across id conventions."""
+
+from __future__ import annotations
+
+from pathlib import Path
+
+import numpy as np
+import pandas as pd
+
+from medmcp_cohort.tools.ingest import ingest_table
+from medmcp_cohort.tools.merge import merge_biomarkers
+
+
+def _clinical_csv(tmp_path: Path) -> Path:
+    """Clinical table with integer subject ids 1..30 and an EDSS column."""
+    rng = np.random.default_rng(1)
+    frame = pd.DataFrame(
+        {
+            "subject_id": list(range(1, 31)),
+            "edss": np.clip(np.round(rng.uniform(0, 7, 30) * 2) / 2, 0, 10),
+        }
+    )
+    csv = tmp_path / "clinical.csv"
+    frame.to_csv(csv, index=False)
+    return csv
+
+
+def _biomarker_csv(tmp_path: Path, n: int = 30) -> Path:
+    """Biomarker table keyed by imaging-style ids (Patient-1..n)."""
+    rng = np.random.default_rng(2)
+    frame = pd.DataFrame(
+        {
+            "scan_id": [f"Patient-{i}" for i in range(1, n + 1)],
+            "lesion_volume_ml": rng.gamma(2.0, 3.0, n),
+        }
+    )
+    csv = tmp_path / "biomarkers.csv"
+    frame.to_csv(csv, index=False)
+    return csv
+
+
+def test_merge_reconciles_conventions_and_adds_column(tmp_path: Path) -> None:
+    """Patient-N biomarkers attach to integer-id clinical rows with full coverage."""
+    cohort = ingest_table(_clinical_csv(tmp_path), tmp_path / "w", index_col="subject_id")
+    result = merge_biomarkers(
+        Path(cohort["anndata_path"]), _biomarker_csv(tmp_path), "scan_id", tmp_path / "w"
+    )
+    assert result["coverage"] == 1.0
+    assert result["n_matched"] == 30
+    assert "lesion_volume_ml" in result["added_columns"]
+    assert not result["ambiguous"]
+    assert Path(result["anndata_path"]).is_file()
+
+
+def test_partial_merge_reports_unmatched(tmp_path: Path) -> None:
+    """Biomarkers for a subset leave the rest unmatched and reported, not dropped."""
+    cohort = ingest_table(_clinical_csv(tmp_path), tmp_path / "w", index_col="subject_id")
+    result = merge_biomarkers(
+        Path(cohort["anndata_path"]),
+        _biomarker_csv(tmp_path, n=20),  # only subjects 1..20 have a biomarker
+        "scan_id",
+        tmp_path / "w",
+    )
+    assert result["coverage"] < 1.0
+    assert result["n_matched"] == 20
+    assert result["unmatched_subjects"]  # subjects 21..30 surfaced
+
+
+def test_merged_biomarker_is_usable_in_correlation(tmp_path: Path) -> None:
+    """A merged biomarker can be correlated with a clinical score end to end."""
+    from medmcp_cohort.tools.stats import correlate
+
+    cohort = ingest_table(_clinical_csv(tmp_path), tmp_path / "w", index_col="subject_id")
+    merged = merge_biomarkers(
+        Path(cohort["anndata_path"]), _biomarker_csv(tmp_path), "scan_id", tmp_path / "w"
+    )
+    result = correlate(Path(merged["anndata_path"]), x="lesion_volume_ml", y="edss")
+    assert result["n"] == 30
+    assert -1.0 <= result["r"] <= 1.0

@@ -9,12 +9,14 @@ from importlib.resources import files as _pkg_files
 from mcp.server.fastmcp import FastMCP
 
 from medmcp_cohort.tools.ingest import ingest_table
+from medmcp_cohort.tools.merge import merge_biomarkers
 from medmcp_cohort.tools.stats import correlate
 
 mcp = FastMCP("medmcp-cohort")
 
 # Register tools here — one add_tool call per domain tool.
 mcp.add_tool(ingest_table)
+mcp.add_tool(merge_biomarkers)
 mcp.add_tool(correlate)
 
 

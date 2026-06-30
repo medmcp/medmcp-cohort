@@ -12,14 +12,17 @@ from medmcp_cohort.engine.anndata_io import (
     save_anndata,
 )
 from medmcp_cohort.engine.identifiers import IdMatch, resolve_id_mapping
+from medmcp_cohort.engine.merge import MergeReport, merge_biomarker_table
 from medmcp_cohort.engine.stats import CorrelationResult, correlate_variables
 
 __all__ = [
     "CorrelationResult",
     "IdMatch",
+    "MergeReport",
     "correlate_variables",
     "dataframe_to_anndata",
     "load_anndata",
+    "merge_biomarker_table",
     "read_table",
     "resolve_id_mapping",
     "save_anndata",
