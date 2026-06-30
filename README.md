@@ -45,6 +45,7 @@ and tests associations — cross-sectional or longitudinal.
 | `merge_biomarkers` | Join a biomarker table onto the cohort by auto-resolved subject (and session) id; reports coverage + unmatched ids. |
 | `correlate` | (Partial) correlation between two variables with a non-binding method advisory and FDR-aware reporting. |
 | `regress` | Multivariable regression (OLS, logistic, **ordinal** for EDSS, mixed-effects for longitudinal) → coefficient table. |
+| `compare_groups` | Stratify by a biomarker (quantile bins) or category and compare an outcome across groups (Mann-Whitney/Kruskal/t/ANOVA/chi²). |
 | `plot` | Render a statistical figure (scatter+regression, box/violin by group, histogram) to PNG for the viewer (seaborn). |
 
 ### Typical workflow

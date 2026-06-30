@@ -13,6 +13,7 @@ from medmcp_cohort.engine.anndata_io import (
     save_table,
 )
 from medmcp_cohort.engine.cohort import FilterStep, filter_cohort
+from medmcp_cohort.engine.compare import ComparisonResult, compare_groups
 from medmcp_cohort.engine.identifiers import IdMatch, parse_session, resolve_id_mapping
 from medmcp_cohort.engine.imaging import extract_lesion_volumes, lesion_volume_ml
 from medmcp_cohort.engine.merge import MergeReport, merge_biomarker_table
@@ -23,12 +24,14 @@ from medmcp_cohort.engine.stats import CorrelationResult, correlate_variables
 from medmcp_cohort.engine.summarize import cohort_table_one
 
 __all__ = [
+    "ComparisonResult",
     "CorrelationResult",
     "FilterStep",
     "IdMatch",
     "MergeReport",
     "cohort_qc",
     "cohort_table_one",
+    "compare_groups",
     "correlate_variables",
     "dataframe_to_anndata",
     "extract_lesion_volumes",

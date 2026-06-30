@@ -37,8 +37,9 @@ The complete "lesion volume ↔ EDSS, adjusted, with a Table 1 and a figure" sto
 7. `define_cohort` — inclusion/exclusion filtering → filtered cohort + per-criterion
    flow (CONSORT counts). **DONE** · validated on MSLesSeg (females 40-50 → 17).
    TODO: render the flow as a figure (CohortTracker `plot_flowchart`).
-8. `stratify` / `compare_groups` — bin by biomarker quantile/threshold, run
-   between-group tests (t/Mann-Whitney/chi²). · Mendeley high vs low lesion load.
+8. `compare_groups` — bin by biomarker quantile (or category), run between-group
+   tests (Mann-Whitney/Kruskal/t/ANOVA/chi²). **DONE** · MSLesSeg lesion-load
+   tertiles vs EDSS, Kruskal p=0.0004.
 
 ### v2 — regression
 9. `regress` — `statsmodels`: OLS, logistic, **ordinal** (EDSS via `OrderedModel`),

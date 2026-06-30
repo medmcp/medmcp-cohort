@@ -9,6 +9,7 @@ from importlib.resources import files as _pkg_files
 from mcp.server.fastmcp import FastMCP
 
 from medmcp_cohort.tools.cohort import define_cohort
+from medmcp_cohort.tools.compare import compare_groups
 from medmcp_cohort.tools.imaging import extract_lesion_volume
 from medmcp_cohort.tools.ingest import ingest_table
 from medmcp_cohort.tools.merge import merge_biomarkers
@@ -29,6 +30,7 @@ mcp.add_tool(qc_report)
 mcp.add_tool(summarize_cohort)
 mcp.add_tool(correlate)
 mcp.add_tool(regress)
+mcp.add_tool(compare_groups)
 mcp.add_tool(plot)
 
 

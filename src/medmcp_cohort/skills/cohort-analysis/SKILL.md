@@ -29,10 +29,14 @@ Each tool reads an `.h5ad`, performs one operation, and writes a new `.h5ad`
    {"variable": "Sex", "op": "==", "value": "F"}]`. Ops:
    `==, !=, >, >=, <, <=, in, between` (`in`/`between` take a list value).
 5. **Characterize** — `summarize_cohort` for a Table 1 (optionally `groupby`).
-6. **Analyze** — `correlate` for a bivariate association, or `regress` for a
-   multivariable model adjusting for confounders (use `model="ordinal"` for EDSS,
-   `mixedlm` + `groups` for longitudinal repeated measures). The method/model is
-   always an explicit parameter the user approves; the tool never picks silently.
+6. **Analyze** — pick the tool to the question:
+   - `correlate` — a bivariate association between two variables.
+   - `compare_groups` — *stratify by a biomarker* (set `n_bins` to cut a numeric
+     biomarker into quantiles) and compare an outcome across groups.
+   - `regress` — a multivariable model adjusting for confounders (`model="ordinal"`
+     for EDSS; `mixedlm` + `groups` for longitudinal repeated measures).
+   The method/model is always an explicit parameter the user approves; the tool
+   never picks silently.
 7. **Plot** with `plot` (scatter+regression / box / violin / hist) — writes a PNG
    the viewer renders. A "correlation plot" is `kind=scatter` (Spearman annotated,
    but the user still chooses the test for `correlate`).
