@@ -22,6 +22,7 @@ from medmcp_cohort.engine.qc import cohort_qc
 from medmcp_cohort.engine.regression import fit_regression
 from medmcp_cohort.engine.stats import CorrelationResult, correlate_variables
 from medmcp_cohort.engine.summarize import cohort_table_one
+from medmcp_cohort.engine.survival import fit_survival
 
 __all__ = [
     "ComparisonResult",
@@ -37,6 +38,7 @@ __all__ = [
     "extract_lesion_volumes",
     "filter_cohort",
     "fit_regression",
+    "fit_survival",
     "lesion_volume_ml",
     "load_anndata",
     "merge_biomarker_table",

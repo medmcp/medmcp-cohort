@@ -47,8 +47,9 @@ The complete "lesion volume ↔ EDSS, adjusted, with a Table 1 and a figure" sto
    volume + age + sex; Age p=0.002, volume p=0.004).
 
 ### v3 — longitudinal / survival (validate on gated benchmarks)
-10. `survival` — Kaplan-Meier + Cox PH (`lifelines` / ehrapy `tl.cox_ph`,
-    `tl.kaplan_meier`). · **BraTS** overall survival, **iDPP** EDSS progression.
+10. `survival` — Kaplan-Meier (+ log-rank) + Cox PH (`lifelines`). **DONE**
+    (tested on synthetic) · real validation pending **BraTS** overall survival /
+    **iDPP** EDSS progression (gated; MSLesSeg demo has no event labels).
 11. `mixedlm` — repeated-measures for multi-visit data. · iDPP longitudinal EDSS.
 
 ### Cross-cutting

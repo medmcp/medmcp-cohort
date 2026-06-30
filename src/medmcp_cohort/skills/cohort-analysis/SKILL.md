@@ -35,6 +35,9 @@ Each tool reads an `.h5ad`, performs one operation, and writes a new `.h5ad`
      biomarker into quantiles) and compare an outcome across groups.
    - `regress` — a multivariable model adjusting for confounders (`model="ordinal"`
      for EDSS; `mixedlm` + `groups` for longitudinal repeated measures).
+   - `survival` — time-to-event (e.g. time-to-EDSS-progression): Kaplan-Meier
+     (per `groups`, with a log-rank test) or Cox hazard ratios. Needs a `duration`
+     column and a 0/1 `event` column.
    The method/model is always an explicit parameter the user approves; the tool
    never picks silently.
 7. **Plot** with `plot` (scatter+regression / box / violin / hist) — writes a PNG

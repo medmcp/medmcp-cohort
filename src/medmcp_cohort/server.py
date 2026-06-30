@@ -18,6 +18,7 @@ from medmcp_cohort.tools.qc import qc_report
 from medmcp_cohort.tools.regression import regress
 from medmcp_cohort.tools.stats import correlate
 from medmcp_cohort.tools.summarize import summarize_cohort
+from medmcp_cohort.tools.survival import survival
 
 mcp = FastMCP("medmcp-cohort")
 
@@ -31,6 +32,7 @@ mcp.add_tool(summarize_cohort)
 mcp.add_tool(correlate)
 mcp.add_tool(regress)
 mcp.add_tool(compare_groups)
+mcp.add_tool(survival)
 mcp.add_tool(plot)
 
 
