@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from pathlib import Path
+from typing import cast
 
 import numpy as np
 import pandas as pd
@@ -46,10 +47,10 @@ def test_define_cohort_filters_and_reports_flow(tmp_path: Path) -> None:
     # Verify the subset really matches the criteria.
     from medmcp_cohort.engine import load_anndata
 
-    obs = load_anndata(result["anndata_path"]).obs
-    ages = pd.to_numeric(obs["Age"])
+    obs = cast("pd.DataFrame", load_anndata(result["anndata_path"]).obs)
+    ages = cast("pd.Series", pd.to_numeric(obs["Age"]))
     assert (obs["Sex"] == "F").all()
-    assert ((ages >= 40) & (ages <= 50)).all()
+    assert bool(((ages >= 40) & (ages <= 50)).all())
     assert result["n_out"] == obs.shape[0]
 
 
@@ -75,7 +76,8 @@ def test_in_and_numeric_equality(tmp_path: Path) -> None:
     )
     from medmcp_cohort.engine import load_anndata
 
-    assert (pd.to_numeric(load_anndata(res_eq["anndata_path"]).obs["EDSS"]) == 0).all()
+    eq_obs = cast("pd.DataFrame", load_anndata(res_eq["anndata_path"]).obs)
+    assert bool((cast("pd.Series", pd.to_numeric(eq_obs["EDSS"])) == 0).all())
 
 
 def test_unknown_variable_raises(tmp_path: Path) -> None:
