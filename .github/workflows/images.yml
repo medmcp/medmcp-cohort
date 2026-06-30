@@ -1,0 +1,65 @@
+name: Image
+
+# On push to main: build + push the medmcp-cohort stack image to the private GHCR.
+# On pull_request / workflow_dispatch: build + smoke-test only (no push).
+# FROM ghcr.io/medmcp/base — the base package must grant this repo read access
+# (base package settings -> Manage Actions access), and base:main must already be
+# published (run medmcp's Images workflow first). CPU-only, amd64; small enough to
+# use the GHA layer cache (unlike the GPU stacks).
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  packages: write
+
+jobs:
+  image:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v6
+      - uses: docker/setup-buildx-action@v3
+      # Login on every event — needed to pull the private base, even for PR builds.
+      - uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      # Build and load locally so we can smoke-test the exact image before pushing.
+      - uses: docker/build-push-action@v6
+        with:
+          context: .
+          load: true
+          push: false
+          build-args: |
+            BASE_IMAGE=ghcr.io/medmcp/base:main
+          tags: |
+            ghcr.io/medmcp/cohort:${{ github.sha }}
+            ghcr.io/medmcp/cohort:main
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+      # Smoke test: the installed package must launch and register the cohort tools.
+      - name: Smoke test (tool registration)
+        run: |
+          docker run --rm --entrypoint python ghcr.io/medmcp/cohort:main -c "
+          import asyncio
+          from medmcp_cohort.server import mcp
+          names = [t.name for t in asyncio.run(mcp.list_tools())]
+          print('registered tools:', names)
+          for expected in ('ingest_table', 'merge_biomarkers', 'correlate'):
+              assert expected in names, names
+          "
+      # Verify the discovery label parses and matches the package.
+      - name: Check stack label
+        run: |
+          docker inspect --format '{{ index .Config.Labels "org.medmcp.stack" }}' \
+            ghcr.io/medmcp/cohort:main | tee /tmp/label.json
+          python -c "import json; d=json.load(open('/tmp/label.json')); assert d['name']=='medmcp-cohort' and d['gpu'] is False, d"
+      - name: Push to GHCR
+        if: ${{ github.event_name != 'pull_request' }}
+        run: |
+          docker push ghcr.io/medmcp/cohort:${{ github.sha }}
+          docker push ghcr.io/medmcp/cohort:main

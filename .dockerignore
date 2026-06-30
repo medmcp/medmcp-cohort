@@ -11,3 +11,11 @@
 .mypy_cache
 *.egg-info
 tests
+# Local development datasets and scratch outputs (never part of the image).
+data
+scripts
+docs
+*.nii
+*.nii.gz
+*.h5ad
+*.zip
