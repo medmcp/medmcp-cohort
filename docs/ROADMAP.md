@@ -34,8 +34,9 @@ The complete "lesion volume ↔ EDSS, adjusted, with a Table 1 and a figure" sto
    rendered on real MSLesSeg data; viewer displays the PNG.
 
 ### v1.5 — cohort provenance + stratification
-7. `define_cohort` — inclusion/exclusion via `tl.CohortTracker` → flow diagram +
-   N tracking (the classic CONSORT-style figure). · any dataset with criteria.
+7. `define_cohort` — inclusion/exclusion filtering → filtered cohort + per-criterion
+   flow (CONSORT counts). **DONE** · validated on MSLesSeg (females 40-50 → 17).
+   TODO: render the flow as a figure (CohortTracker `plot_flowchart`).
 8. `stratify` / `compare_groups` — bin by biomarker quantile/threshold, run
    between-group tests (t/Mann-Whitney/chi²). · Mendeley high vs low lesion load.
 

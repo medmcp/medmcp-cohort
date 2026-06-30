@@ -1,0 +1,90 @@
+"""Tool: define a cohort by inclusion/exclusion filtering."""
+
+from __future__ import annotations
+
+from pathlib import Path
+from typing import Literal, TypedDict
+
+from medmcp_cohort.engine import filter_cohort, load_anndata, save_anndata
+
+_MIN_USEFUL_N = 3
+
+
+class Filter(TypedDict):
+    """One inclusion/exclusion criterion.
+
+    Attributes:
+        variable: The cohort variable to filter on.
+        op: Comparison operator. ``"between"``/``"in"`` take a list ``value``;
+            the others take a scalar.
+        value: The comparison value (scalar, or list for ``between``/``in``).
+    """
+
+    variable: str
+    op: Literal["==", "!=", ">", ">=", "<", "<=", "in", "between"]
+    value: object
+
+
+class DefineCohortResult(TypedDict):
+    """Result of defining a cohort by filtering.
+
+    Attributes:
+        anndata_path: Absolute path to the filtered cohort ``.h5ad``.
+        n_in: Observations before filtering.
+        n_out: Observations after filtering.
+        flow: Inclusion/exclusion flow — surviving count after each criterion.
+        _render: Mandatory display instructions for this result.
+    """
+
+    anndata_path: str
+    n_in: int
+    n_out: int
+    flow: list[str]
+    _render: str
+
+
+def define_cohort(
+    anndata_path: Path,
+    output_dir: Path,
+    filters: list[Filter],
+    name: str = "cohort",
+) -> DefineCohortResult:
+    """Select a sub-cohort by inclusion/exclusion criteria, written as a new .h5ad.
+
+    Use this to subset before analysis (e.g. females aged 40-50) rather than
+    hand-filtering. Criteria are AND-combined and the surviving count after each is
+    reported as an inclusion/exclusion flow. For longitudinal cohorts, criteria
+    apply per observation (subject-visit).
+
+    Args:
+        anndata_path: Absolute path to the cohort ``.h5ad``.
+        output_dir: Workspace directory for the filtered ``.h5ad``. Writing outside
+            it is not permitted.
+        filters: A list of criteria, e.g.
+            ``[{"variable": "Age", "op": "between", "value": [40, 50]},
+            {"variable": "Sex", "op": "==", "value": "F"}]``.
+        name: Base name for the output file (default ``"cohort"``).
+
+    Returns:
+        A :class:`DefineCohortResult` with the filtered cohort and the flow.
+    """
+    adata = load_anndata(anndata_path)
+    filtered, steps = filter_cohort(adata, [dict(f) for f in filters])
+    dest = save_anndata(filtered, Path(output_dir) / f"{name}.h5ad")
+    flow = [f"{step.description}: {step.n_remaining}" for step in steps]
+    return DefineCohortResult(
+        anndata_path=str(dest),
+        n_in=int(adata.n_obs),
+        n_out=int(filtered.n_obs),
+        flow=flow,
+        _render=(
+            "DISPLAY RULES — follow exactly:\n"
+            "Show the inclusion/exclusion flow (each line: criterion -> remaining count) "
+            "and the final n_out.\n"
+            f"If n_out < {_MIN_USEFUL_N}, warn that the sub-cohort is too small to analyse "
+            "and suggest relaxing a criterion — do not proceed to statistics.\n"
+            "Report only aggregate counts, never row-level subject values.\n"
+            "NEXT ACTION: run the requested analysis (e.g. correlate, summarize_cohort, "
+            "plot) on this filtered cohort."
+        ),
+    )

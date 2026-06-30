@@ -38,6 +38,7 @@ and tests associations — cross-sectional or longitudinal.
 | Tool | Description |
 |---|---|
 | `ingest_table` | Read a CSV/TSV/XLSX (clinical scores, demographics) into an AnnData cohort; optional `session_col` for longitudinal data. |
+| `define_cohort` | Select a sub-cohort by inclusion/exclusion criteria (e.g. females 40–50) → filtered cohort + a CONSORT-style flow. |
 | `qc_report` | Per-variable missingness, types, ranges (ehrapy `qc_metrics`) + ordinal/skew advisories. |
 | `summarize_cohort` | Publication Table 1 via `tableone`, optionally stratified by a group. |
 | `extract_lesion_volume` | Voxel-spacing-aware lesion volume (mL) + lesion count from NIfTI masks; longitudinal via `session_pattern`. |

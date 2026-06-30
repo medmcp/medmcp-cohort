@@ -22,13 +22,18 @@ Each tool reads an `.h5ad`, performs one operation, and writes a new `.h5ad`
 3. **QC report** — review missingness, variable types, and ranges. The report
    includes *advisories* (e.g. "EDSS is ordinal → Spearman, not Pearson"); these
    are recommendations, not decisions.
-4. **Define the cohort** — apply inclusion/exclusion criteria. This emits a
-   CohortTracker flow diagram + a Table 1.
-5. **Analyze** — correlation, regression, or survival. The statistical method is
+4. **Define / subset the cohort** — to restrict it (e.g. "females aged 40-50"),
+   call `define_cohort` with structured criteria; do **not** hand-write pandas. It
+   returns a filtered `.h5ad` + a per-criterion flow (CONSORT counts). Example:
+   `filters=[{"variable": "Age", "op": "between", "value": [40, 50]},
+   {"variable": "Sex", "op": "==", "value": "F"}]`. Ops:
+   `==, !=, >, >=, <, <=, in, between` (`in`/`between` take a list value).
+5. **Characterize** — `summarize_cohort` for a Table 1 (optionally `groupby`).
+6. **Analyze** — correlation (or regression/survival). The statistical method is
    always an explicit parameter the user approves; the tool never picks silently.
-6. **Plot** results with `plot` (scatter+regression / box / violin / hist) — it
-   writes a PNG the viewer renders. A "correlation plot" is `kind=scatter`; it
-   annotates Spearman r but the user still chooses the test for `correlate`.
+7. **Plot** with `plot` (scatter+regression / box / violin / hist) — writes a PNG
+   the viewer renders. A "correlation plot" is `kind=scatter` (Spearman annotated,
+   but the user still chooses the test for `correlate`).
 
 ## Joining across datasets (id conventions)
 
