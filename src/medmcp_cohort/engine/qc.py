@@ -59,7 +59,7 @@ def cohort_qc(adata: ad.AnnData) -> pd.DataFrame:
 
     rows: list[dict[str, object]] = []
     for column in map(str, obs.columns):
-        series = obs[column]
+        series = cast("pd.Series", obs[column])
         is_numeric = column in numeric_features
         n_missing = int(series.isna().sum())
         n_unique = int(series.nunique(dropna=True))
