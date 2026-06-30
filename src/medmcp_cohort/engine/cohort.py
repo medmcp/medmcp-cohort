@@ -28,10 +28,10 @@ def _mask_for(obs: pd.DataFrame, variable: str, op: FilterOp, value: object) -> 
     """Build a boolean mask for one criterion (missing values fail numeric ops)."""
     if variable not in obs.columns:
         raise KeyError(f"variable {variable!r} not in cohort columns: {list(obs.columns)}")
-    series = obs[variable]
+    series = cast("pd.Series", obs[variable])
+    numeric = cast("pd.Series", pd.to_numeric(series, errors="coerce"))
 
     if op in (">", ">=", "<", "<="):
-        numeric = pd.to_numeric(series, errors="coerce")
         threshold = float(cast("float", value))
         if op == ">":
             return numeric > threshold
@@ -43,7 +43,6 @@ def _mask_for(obs: pd.DataFrame, variable: str, op: FilterOp, value: object) -> 
 
     if op == "between":
         bounds = cast("list[float]", value)
-        numeric = pd.to_numeric(series, errors="coerce")
         return (numeric >= float(bounds[0])) & (numeric <= float(bounds[1]))
 
     if op == "in":
@@ -51,10 +50,9 @@ def _mask_for(obs: pd.DataFrame, variable: str, op: FilterOp, value: object) -> 
         return series.astype(str).isin(allowed)
 
     # == / != : numeric comparison when both sides are numeric, else string.
-    numeric_series = pd.to_numeric(series, errors="coerce")
-    numeric_value = pd.to_numeric(pd.Series([value]), errors="coerce").iloc[0]
-    if pd.notna(numeric_value) and bool(numeric_series.notna().any()):
-        equal = numeric_series == numeric_value
+    numeric_value = cast("pd.Series", pd.to_numeric(pd.Series([value]), errors="coerce")).iloc[0]
+    if pd.notna(numeric_value) and bool(numeric.notna().any()):
+        equal = numeric == numeric_value
     else:
         equal = series.astype(str) == str(value)
     return equal if op == "==" else ~equal
