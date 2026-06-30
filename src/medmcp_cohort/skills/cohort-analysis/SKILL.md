@@ -50,9 +50,15 @@ and **escalate the rest to the user**.
    and re-run — don't try to encode it in the data.
 5. Tables may have a header below a title row, or arrive as `.xlsx`. Inspect
    first; pass the correct `header_row` rather than assuming the first line.
-6. Some datasets put the id only in the folder tree (not the filename) or split
-   subject and session (longitudinal); if you can't form a clean per-subject
-   table, describe what you see and ask the user how to proceed.
+6. **Longitudinal (subject + session):** when there are several masks per subject
+   (timepoints), pass `session_pattern` (e.g. `study(?P<session>\d+)` or
+   `ses-(?P<session>\w+)`) to `extract_lesion_volume`, ingest the clinical table
+   with `session_col`, and merge with `session_column`. Subject and session
+   conventions are reconciled independently. Without a session pattern, a second
+   mask per subject is an explicit error telling you to supply one.
+7. Some datasets put the id only in the folder tree (not the filename), or hide it
+   entirely; if you can't form a clean per-subject(-session) table, describe what
+   you see and ask the user how to proceed.
 
 ## Gotchas
 

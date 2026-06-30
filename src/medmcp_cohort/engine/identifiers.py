@@ -137,6 +137,38 @@ def pattern_normalizer(pattern: str) -> Normalizer:
     return normalize
 
 
+# Common longitudinal session tokens, used when no explicit pattern is given. The
+# capture is alphanumeric-only so it stops at the next separator (``study2_FLAIR``
+# -> ``2``, not ``2_FLAIR``).
+_DEFAULT_SESSION = re.compile(
+    r"(?i)(?:ses|study|run|visit|timepoint|tp)[-_]?(?P<session>[a-z0-9]+)"
+)
+
+
+def parse_session(text: str, *, pattern: str | None = None) -> str | None:
+    """Extract a session/timepoint key from a string, or None if absent.
+
+    Args:
+        text: The raw identifier or path (e.g. ``"study2_FLAIR.nii.gz"``,
+            ``"sub-01_ses-02"``).
+        pattern: Optional regex override with a named ``session`` group. If
+            omitted, common tokens (``ses``, ``study``, ``run``, ``visit``,
+            ``timepoint``, ``tp``) are tried.
+
+    Returns:
+        The session key (int-normalised when purely numeric), or None.
+    """
+    compiled = re.compile(pattern) if pattern is not None else _DEFAULT_SESSION
+    match = compiled.search(text)
+    if match is None:
+        return None
+    groups = match.groupdict()
+    key = groups["session"] if "session" in groups else match.group(match.lastindex or 0)
+    if key is None:
+        return None
+    return str(int(key)) if key.isdigit() else key
+
+
 def resolve_id_mapping(
     left_ids: Iterable[object],
     right_ids: Iterable[object],

@@ -51,6 +51,7 @@ def merge_biomarkers(
     value_columns: list[str] | None = None,
     header_row: int = 0,
     id_pattern: str | None = None,
+    session_column: str | None = None,
 ) -> MergeResult:
     r"""Merge an imaging-derived biomarker table onto a clinical cohort by subject id.
 
@@ -71,6 +72,8 @@ def merge_biomarkers(
         header_row: Zero-based header row for the biomarker table (default 0).
         id_pattern: Optional regex override for id extraction, supplied after the
             user disambiguates a convention (e.g. ``r"sub-(?P<subject>\\d+)"``).
+        session_column: Optional session column in the biomarker table for a
+            longitudinal merge; the cohort must have been ingested with a session.
 
     Returns:
         A :class:`MergeResult` including a sample mapping and match coverage.
@@ -83,6 +86,7 @@ def merge_biomarkers(
         id_column=id_column,
         value_columns=value_columns,
         id_pattern=id_pattern,
+        session_column=session_column,
     )
     dest = save_anndata(merged, Path(output_dir) / f"{Path(cohort_path).stem}_merged.h5ad")
 

@@ -66,5 +66,5 @@ def test_ambiguous_glob_is_rejected(tmp_path: Path) -> None:
     array = np.ones((4, 4, 4), dtype=np.uint8)
     _write_mask(tmp_path / "masks" / "Patient-1" / "1-LesionSeg-Flair.nii.gz", array)
     _write_mask(tmp_path / "masks" / "Patient-1" / "1-LesionSeg-T1.nii.gz", array)
-    with pytest.raises(ValueError, match="multiple masks"):
+    with pytest.raises(ValueError, match="collide"):
         extract_lesion_volume(tmp_path / "masks", tmp_path / "out", mask_glob="*LesionSeg*.nii.gz")

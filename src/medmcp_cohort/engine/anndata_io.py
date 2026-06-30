@@ -74,35 +74,54 @@ def save_table(df: pd.DataFrame, path: str | Path) -> Path:
     return dest
 
 
-def dataframe_to_anndata(df: pd.DataFrame, *, index_col: str | None = None) -> ad.AnnData:
-    """Build an AnnData cohort (patients = observations) from a table.
+def dataframe_to_anndata(
+    df: pd.DataFrame, *, index_col: str | None = None, session_col: str | None = None
+) -> ad.AnnData:
+    """Build an AnnData cohort (patients/visits = observations) from a table.
 
     Args:
-        df: The clinical/biomarker table. One row per patient (or visit).
+        df: The clinical/biomarker table. One row per patient (or patient-visit).
         index_col: Optional column to use as the observation index (subject id).
             If omitted, the existing DataFrame index is used and named
             ``subject_id`` if unnamed.
+        session_col: Optional session/timepoint column for **longitudinal** data.
+            Requires ``index_col``; observations are keyed by ``"subject|session"``
+            and both columns are kept in ``.obs``. The column names are recorded in
+            ``.uns`` (``subject_col``/``session_col``) for downstream merges.
 
     Returns:
         An AnnData with all columns in ``.obs`` and the numeric subset in ``X``.
 
     Raises:
-        KeyError: If ``index_col`` is given but absent from the table.
+        KeyError: If ``index_col``/``session_col`` is given but absent.
+        ValueError: If ``session_col`` is given without ``index_col``.
     """
     frame = df.copy()
-    if index_col is not None:
+    frame.columns = frame.columns.astype(str)
+    if session_col is not None:
+        if index_col is None:
+            raise ValueError("session_col requires index_col (the subject column)")
+        for col in (index_col, session_col):
+            if col not in frame.columns:
+                raise KeyError(f"column {col!r} not in columns: {list(frame.columns)}")
+        composite = frame[index_col].astype(str) + "|" + frame[session_col].astype(str)
+        frame.index = pd.Index(composite.to_numpy(), name="subject_session")
+    elif index_col is not None:
         if index_col not in frame.columns:
             raise KeyError(f"index_col {index_col!r} not in columns: {list(frame.columns)}")
         frame = frame.set_index(index_col)
     frame.index = frame.index.astype(str)
     if not frame.index.name:
         frame.index.name = "subject_id"
-    frame.columns = frame.columns.astype(str)
 
     numeric = frame.select_dtypes(include="number")
     x = numeric.to_numpy(dtype=float) if numeric.shape[1] else np.empty((frame.shape[0], 0))
     var = pd.DataFrame(index=pd.Index(numeric.columns.astype(str), name="feature"))
-    return ad.AnnData(X=x, obs=frame, var=var)
+    adata = ad.AnnData(X=x, obs=frame, var=var)
+    if session_col is not None:
+        adata.uns["subject_col"] = index_col
+        adata.uns["session_col"] = session_col
+    return adata
 
 
 def save_anndata(adata: ad.AnnData, path: str | Path) -> Path:
