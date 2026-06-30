@@ -45,9 +45,11 @@ format:
 format-check:
     uv run ruff format --check
 
-# Strict type-checking with pyright
+# Strict type-checking with pyright. PYRIGHT_PYTHON_GLOBAL_NODE=false makes the
+# pyright wrapper fetch its own pinned Node, so `just check` works on hosts with an
+# old/missing system Node (CI runners have a modern Node and are unaffected).
 typecheck:
-    uv run pyright
+    PYRIGHT_PYTHON_GLOBAL_NODE=false uv run pyright
 
 # Run the pytest suite
 test *ARGS:
