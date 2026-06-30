@@ -53,7 +53,7 @@ def test_merge_reconciles_conventions_and_adds_column(tmp_path: Path) -> None:
 
 
 def test_partial_merge_reports_unmatched(tmp_path: Path) -> None:
-    """Biomarkers for a subset leave the rest unmatched and reported, not dropped."""
+    """Biomarkers for a subset leave the rest unmatched and flagged for confirmation."""
     cohort = ingest_table(_clinical_csv(tmp_path), tmp_path / "w", index_col="subject_id")
     result = merge_biomarkers(
         Path(cohort["anndata_path"]),
@@ -64,6 +64,17 @@ def test_partial_merge_reports_unmatched(tmp_path: Path) -> None:
     assert result["coverage"] < 1.0
     assert result["n_matched"] == 20
     assert result["unmatched_subjects"]  # subjects 21..30 surfaced
+    assert result["needs_confirmation"] is True  # agent must stop and ask
+
+
+def test_full_merge_previews_mapping_without_confirmation(tmp_path: Path) -> None:
+    """A clean merge still exposes a sample mapping so the agent can show its work."""
+    cohort = ingest_table(_clinical_csv(tmp_path), tmp_path / "w", index_col="subject_id")
+    result = merge_biomarkers(
+        Path(cohort["anndata_path"]), _biomarker_csv(tmp_path), "scan_id", tmp_path / "w"
+    )
+    assert result["needs_confirmation"] is False
+    assert result["sample_mapping"]["1"] == "Patient-1"
 
 
 def test_merged_biomarker_is_usable_in_correlation(tmp_path: Path) -> None:

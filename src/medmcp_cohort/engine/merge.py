@@ -35,6 +35,7 @@ def merge_biomarker_table(
     *,
     id_column: str,
     value_columns: list[str] | None = None,
+    id_pattern: str | None = None,
 ) -> tuple[ad.AnnData, MergeReport]:
     """Join biomarker columns onto a cohort's observations by resolved subject id.
 
@@ -44,6 +45,8 @@ def merge_biomarker_table(
         id_column: The column in ``biomarkers`` holding the subject identifier.
         value_columns: Biomarker columns to merge. Defaults to every column other
             than ``id_column``.
+        id_pattern: Optional regex override for id extraction, supplied when the
+            user has been asked to disambiguate (otherwise auto-resolved).
 
     Returns:
         A new AnnData with the biomarker columns added to ``.obs`` (NaN where a
@@ -61,7 +64,9 @@ def merge_biomarker_table(
     if missing:
         raise KeyError(f"value columns not in biomarker table: {missing}")
 
-    match = resolve_id_mapping(list(adata.obs_names), biomarkers[id_column].tolist())
+    match = resolve_id_mapping(
+        list(adata.obs_names), biomarkers[id_column].tolist(), pattern=id_pattern
+    )
 
     indexed = biomarkers.copy()
     indexed["__rawid__"] = indexed[id_column].astype(str)

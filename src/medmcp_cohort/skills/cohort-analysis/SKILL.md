@@ -34,14 +34,25 @@ Subject ids are spelled differently in every dataset — clinical `1` vs imaging
 `Patient-1` vs `1-Flair.nii`; `sub-001_ses-02` (BIDS); `BraTS20_Training_001`.
 Do **not** hardcode or hand-configure a convention. The stack infers the
 correspondence from the data (it tries several extraction strategies and keeps
-the one yielding a clean 1:1 match). When merging:
+the one yielding a clean 1:1 match) — but it is **not** expected to handle every
+convention silently. There is a human in the loop: auto-resolve the easy cases,
+and **escalate the rest to the user**.
 
 1. Pass the two id sources as-is; let resolution run automatically.
-2. **Always report the match coverage and the chosen strategy to the user.**
-3. If coverage is below 100% or the result is flagged ambiguous, stop and ask —
-   surface the unmatched ids; never silently drop or guess a mapping.
-4. Tables may have a header below a title row, or arrive as `.xlsx`. Inspect
+2. **Always show the user the `sample_mapping` and `id_strategy`** (e.g.
+   `1 -> Patient-1` via `longest_int`) and briefly confirm it looks right before
+   analysing — even at 100% coverage.
+3. If `needs_confirmation` is true (coverage < 100% or ambiguous), **stop and
+   ask**: present the unmatched ids and how they differ. Never silently drop or
+   guess a mapping.
+4. If the user states the convention (e.g. "the subject is the number after
+   `sub-`"), pass it back as `id_pattern` (a regex like `sub-(?P<subject>\d+)`)
+   and re-run — don't try to encode it in the data.
+5. Tables may have a header below a title row, or arrive as `.xlsx`. Inspect
    first; pass the correct `header_row` rather than assuming the first line.
+6. Some datasets put the id only in the folder tree (not the filename) or split
+   subject and session (longitudinal); if you can't form a clean per-subject
+   table, describe what you see and ask the user how to proceed.
 
 ## Gotchas
 

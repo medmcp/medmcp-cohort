@@ -35,6 +35,8 @@ class MergeResult(TypedDict):
     id_strategy: str
     coverage: float
     n_matched: int
+    sample_mapping: dict[str, str]
+    needs_confirmation: bool
     unmatched_subjects: list[str]
     unmatched_biomarkers: list[str]
     ambiguous: bool
@@ -48,12 +50,15 @@ def merge_biomarkers(
     output_dir: Path,
     value_columns: list[str] | None = None,
     header_row: int = 0,
+    id_pattern: str | None = None,
 ) -> MergeResult:
-    """Merge an imaging-derived biomarker table onto a clinical cohort by subject id.
+    r"""Merge an imaging-derived biomarker table onto a clinical cohort by subject id.
 
     Subject-id conventions are reconciled automatically (e.g. clinical ``1`` to
-    imaging ``Patient-1``); the chosen strategy and match coverage are reported.
-    Unmatched subjects receive missing values rather than being dropped.
+    imaging ``Patient-1``); the chosen strategy, a sample mapping, and coverage are
+    reported so the agent can confirm with the user before analysing. Unmatched
+    subjects receive missing values rather than being dropped. If auto-resolution
+    is wrong, ask the user for the convention and pass it back as ``id_pattern``.
 
     Args:
         cohort_path: Absolute path to the cohort ``.h5ad`` (from ``ingest_table``).
@@ -64,34 +69,49 @@ def merge_biomarkers(
             it is not permitted.
         value_columns: Biomarker columns to merge (default: all but ``id_column``).
         header_row: Zero-based header row for the biomarker table (default 0).
+        id_pattern: Optional regex override for id extraction, supplied after the
+            user disambiguates a convention (e.g. ``r"sub-(?P<subject>\\d+)"``).
 
     Returns:
-        A :class:`MergeResult` including match coverage and unmatched ids.
+        A :class:`MergeResult` including a sample mapping and match coverage.
     """
     adata = load_anndata(cohort_path)
     biomarkers = read_table(biomarker_table, header_row=header_row)
     merged, report = merge_biomarker_table(
-        adata, biomarkers, id_column=id_column, value_columns=value_columns
+        adata,
+        biomarkers,
+        id_column=id_column,
+        value_columns=value_columns,
+        id_pattern=id_pattern,
     )
     dest = save_anndata(merged, Path(output_dir) / f"{Path(cohort_path).stem}_merged.h5ad")
 
     match = report.match
+    needs_confirmation = match.coverage < 1.0 or match.ambiguous
+    sample_mapping = dict(list(match.mapping.items())[:_MAX_REPORTED_IDS])
     return MergeResult(
         anndata_path=str(dest),
         added_columns=report.added_columns,
         id_strategy=match.strategy,
         coverage=round(match.coverage, 4),
         n_matched=len(match.mapping),
+        sample_mapping=sample_mapping,
+        needs_confirmation=needs_confirmation,
         unmatched_subjects=match.unmatched_left[:_MAX_REPORTED_IDS],
         unmatched_biomarkers=match.unmatched_right[:_MAX_REPORTED_IDS],
         ambiguous=match.ambiguous,
         _render=(
             "DISPLAY RULES — follow exactly:\n"
-            "Report coverage, n_matched, id_strategy, and added_columns.\n"
-            "If coverage < 1.0 or ambiguous is true, STOP: show the unmatched ids and "
-            "ask the user how to proceed — do not silently analyse a partial merge.\n"
+            "Show id_strategy, coverage, n_matched, and the sample_mapping so the user "
+            "can see how ids were matched (e.g. '1 -> Patient-1').\n"
+            "If needs_confirmation is true (coverage < 1.0 or ambiguous), STOP: present "
+            "the unmatched ids and ask the user how to proceed. If they give a rule, "
+            "re-run with id_pattern set to their convention — do not guess or silently "
+            "analyse a partial merge.\n"
+            "Even when coverage is 1.0, briefly confirm the sample_mapping looks right "
+            "before analysing.\n"
             "Do not display row-level subject values.\n"
-            "NEXT ACTION: once the merge is accepted, propose correlating a biomarker "
+            "NEXT ACTION: once the merge is confirmed, propose correlating a biomarker "
             "with a clinical score (Spearman for ordinal scores like EDSS)."
         ),
     )

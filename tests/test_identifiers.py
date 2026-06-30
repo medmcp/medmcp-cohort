@@ -57,3 +57,13 @@ def test_partial_overlap_reports_unmatched() -> None:
     match = resolve_id_mapping([1, 2, 3], ["Patient-1", "Patient-3"])
     assert match.mapping == {"1": "Patient-1", "3": "Patient-3"}
     assert match.unmatched_left == ["2"]
+
+
+def test_explicit_pattern_override_bridges_zero_padding() -> None:
+    """A user-supplied regex (the escalation escape hatch) forces id extraction."""
+    match = resolve_id_mapping(
+        ["sub-001", "sub-002"], ["sub-1", "sub-2"], pattern=r"sub-(?P<subject>\d+)"
+    )
+    assert match.strategy == "explicit"
+    assert match.coverage == 1.0
+    assert match.mapping["sub-001"] == "sub-1"  # 001 and 1 reconcile

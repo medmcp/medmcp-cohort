@@ -109,11 +109,40 @@ def _evaluate(name: str, fn: Normalizer, left: list[str], right: list[str]) -> I
     return IdMatch(name, mapping, unmatched_left, unmatched_right, ambiguous, coverage)
 
 
+def pattern_normalizer(pattern: str) -> Normalizer:
+    r"""Build a normalizer from a regex (the user/LLM's explicit override).
+
+    Applied to each id source independently. The key is the named ``subject``
+    group if present, else the last numbered group, else the whole match;
+    purely numeric keys are int-normalised so ``001`` and ``1`` reconcile.
+
+    Args:
+        pattern: A regex, e.g. ``r"sub-(?P<subject>\\d+)"``.
+
+    Returns:
+        A ``str -> key`` normalizer usable as the ``normalizer`` override.
+    """
+    compiled = re.compile(pattern)
+
+    def normalize(text: str) -> str | None:
+        match = compiled.search(text)
+        if match is None:
+            return None
+        if "subject" in match.groupdict():
+            key = match.group("subject")
+        else:
+            key = match.group(match.lastindex) if match.lastindex else match.group(0)
+        return str(int(key)) if key is not None and key.isdigit() else key
+
+    return normalize
+
+
 def resolve_id_mapping(
     left_ids: Iterable[object],
     right_ids: Iterable[object],
     *,
     normalizer: Normalizer | None = None,
+    pattern: str | None = None,
 ) -> IdMatch:
     """Infer the correspondence between two id sets without declaring a convention.
 
@@ -122,6 +151,9 @@ def resolve_id_mapping(
         right_ids: Identifiers from the other (e.g. imaging folders/files).
         normalizer: Optional explicit ``str -> key`` override used instead of the
             inferred strategies (escape hatch when auto-resolution is ambiguous).
+        pattern: Optional regex override; convenience for ``normalizer`` when the
+            user supplies a convention after being asked (see
+            :func:`pattern_normalizer`).
 
     Returns:
         An :class:`IdMatch`. The winning strategy maximises confident matches;
@@ -130,6 +162,8 @@ def resolve_id_mapping(
     left = [str(x) for x in left_ids]
     right = [str(x) for x in right_ids]
 
+    if normalizer is None and pattern is not None:
+        normalizer = pattern_normalizer(pattern)
     if normalizer is not None:
         return _evaluate("explicit", normalizer, left, right)
 
