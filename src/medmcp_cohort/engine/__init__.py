@@ -1,0 +1,23 @@
+"""Importable analysis engine for the cohort stack.
+
+The MCP tools in ``medmcp_cohort.tools`` are thin adapters over this package, so
+the cohort/statistics logic stays usable from plain Python (notebooks, tests,
+replay) without an MCP round-trip.
+"""
+
+from medmcp_cohort.engine.anndata_io import (
+    dataframe_to_anndata,
+    load_anndata,
+    read_table,
+    save_anndata,
+)
+from medmcp_cohort.engine.stats import CorrelationResult, correlate_variables
+
+__all__ = [
+    "CorrelationResult",
+    "correlate_variables",
+    "dataframe_to_anndata",
+    "load_anndata",
+    "read_table",
+    "save_anndata",
+]

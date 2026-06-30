@@ -1,4 +1,4 @@
-# medmcp-template
+# medmcp-cohort
 
 Scaffolding template for packages in the [medmcp](https://github.com/medmcp) ecosystem — foundations (e.g. `medmcp-dicom`), stacks (e.g. `medmcp-neuro`), and supporting tools.
 
@@ -47,9 +47,9 @@ N/A — placeholder package.
 | Area | Files | Notes |
 |---|---|---|
 | Build / deps | `pyproject.toml`, `.python-version` | uv-managed, Python ≥3.12, `mcp>=1.0` |
-| MCP server | `src/medmcp_template/server.py` | FastMCP over stdio; `server_config()` enables autodiscovery; add tools here |
-| Tool scaffold | `src/medmcp_template/tools/example.py` | One file per tool group; include `_render` key for format-critical tools |
-| AgentSkill | `src/medmcp_template/skills/<task-name>/SKILL.md` | Workflow steps + gotchas; `name` field must match directory name |
+| MCP server | `src/medmcp_cohort/server.py` | FastMCP over stdio; `server_config()` enables autodiscovery; add tools here |
+| Tool scaffold | `src/medmcp_cohort/tools/example.py` | One file per tool group; include `_render` key for format-critical tools |
+| AgentSkill | `src/medmcp_cohort/skills/<task-name>/SKILL.md` | Workflow steps + gotchas; `name` field must match directory name |
 | Dev workflow | `justfile`, `.pre-commit-config.yaml` | `just setup`, `just check`, `just fix` |
 | Dev container | `.devcontainer/` | Recommended dev workflow (PyCharm / VS Code) — same toolchain as deployment |
 | Container image | `Dockerfile`, `.dockerignore` | Ship the stack as a stdio MCP server image (`FROM medmcp-base`); `just docker-build` |

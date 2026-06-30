@@ -2,8 +2,8 @@
 
 import pytest
 
-from medmcp_template import __version__
-from medmcp_template.server import mcp
+from medmcp_cohort import __version__
+from medmcp_cohort.server import mcp
 
 
 def test_version_is_string() -> None:

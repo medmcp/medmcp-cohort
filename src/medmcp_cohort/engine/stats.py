@@ -1,0 +1,123 @@
+"""Association statistics over the AnnData cohort.
+
+The stack never silently chooses a statistical test: the method is an explicit
+parameter. These functions additionally return a non-binding ``advisory`` string
+(e.g. "EDSS looks ordinal — prefer Spearman") so the agent can surface a caveat
+to the user at the approval gate without the tool overriding their choice.
+"""
+
+from __future__ import annotations
+
+from dataclasses import dataclass
+from typing import Literal
+
+import anndata as ad
+import pandas as pd
+import pingouin as pg
+
+CorrelationMethod = Literal["pearson", "spearman", "kendall"]
+
+_MAX_DISTINCT_FOR_ORDINAL = 15
+_SKEW_THRESHOLD = 1.0
+_MIN_N_FOR_SKEW = 8
+
+
+@dataclass(frozen=True)
+class CorrelationResult:
+    """Outcome of a (partial) correlation between two cohort variables.
+
+    Attributes:
+        method: The correlation method used.
+        n: Number of complete observations entering the test.
+        r: Correlation coefficient.
+        p_value: Two-sided p-value.
+        ci95: Lower and upper bounds of the 95% confidence interval.
+        covariates: Variables partialled out (empty for a simple correlation).
+        advisory: Non-binding caveats about method suitability for these data.
+    """
+
+    method: CorrelationMethod
+    n: int
+    r: float
+    p_value: float
+    ci95: tuple[float, float]
+    covariates: tuple[str, ...]
+    advisory: str
+
+
+def _numeric_series(obs: pd.DataFrame, column: str) -> pd.Series:
+    """Return a cohort column coerced to numeric (non-numeric become NaN)."""
+    if column not in obs.columns:
+        raise KeyError(f"variable {column!r} not in cohort columns: {list(obs.columns)}")
+    return pd.to_numeric(obs[column], errors="coerce")
+
+
+def _build_advisory(obs: pd.DataFrame, columns: tuple[str, str], method: str) -> str:
+    """Compose non-binding caveats about the chosen method for these variables."""
+    notes: list[str] = []
+    for column in columns:
+        series = _numeric_series(obs, column).dropna()
+        distinct = int(series.nunique())
+        if method == "pearson" and 0 < distinct <= _MAX_DISTINCT_FOR_ORDINAL:
+            notes.append(
+                f"{column!r} has only {distinct} distinct values and may be ordinal; "
+                "Spearman is usually more appropriate than Pearson."
+            )
+        if len(series) >= _MIN_N_FOR_SKEW:
+            skew = float(series.skew())
+            if abs(skew) > _SKEW_THRESHOLD:
+                notes.append(
+                    f"{column!r} is skewed (skewness={skew:.1f}); consider a log "
+                    "transform or a non-parametric method."
+                )
+    return " ".join(notes) if notes else "No statistical caveats detected for the chosen method."
+
+
+def correlate_variables(
+    adata: ad.AnnData,
+    *,
+    x: str,
+    y: str,
+    method: CorrelationMethod = "spearman",
+    covariates: tuple[str, ...] | None = None,
+) -> CorrelationResult:
+    """Correlate two cohort variables, optionally adjusting for covariates.
+
+    Args:
+        adata: The cohort. Variables are read from ``.obs``.
+        x: First variable name.
+        y: Second variable name.
+        method: ``"spearman"`` (default), ``"pearson"``, or ``"kendall"``.
+        covariates: Variables to partial out. When given, a partial correlation
+            is computed (covariate columns must be numeric).
+
+    Returns:
+        A :class:`CorrelationResult`.
+
+    Raises:
+        KeyError: If a named variable is absent from the cohort.
+        ValueError: If fewer than three complete observations remain.
+    """
+    covars = tuple(covariates or ())
+    obs = adata.obs
+    frame = pd.DataFrame({name: _numeric_series(obs, name) for name in (x, y, *covars)}).dropna()
+    n = int(frame.shape[0])
+    if n < 3:
+        raise ValueError(f"need at least 3 complete observations, got {n}")
+
+    if covars:
+        result = pg.partial_corr(data=frame, x=x, y=y, covar=list(covars), method=method)
+    else:
+        result = pg.corr(x=frame[x], y=frame[y], method=method)
+
+    row = result.iloc[0]
+    ci = row["CI95"]
+    return CorrelationResult(
+        method=method,
+        n=n,
+        r=float(row["r"]),
+        p_value=float(row["p_val"]),
+        ci95=(float(ci[0]), float(ci[1])),
+        covariates=covars,
+        advisory=_build_advisory(obs, (x, y), method),
+    )

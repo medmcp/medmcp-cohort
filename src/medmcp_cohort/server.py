@@ -1,0 +1,33 @@
+"""MCP server entrypoint for medmcp-cohort.
+
+Exposes cohort-analysis tools that operate on an AnnData ``.h5ad`` cohort carried
+through the workspace between calls. See README.md for the full workflow.
+"""
+
+from importlib.resources import files as _pkg_files
+
+from mcp.server.fastmcp import FastMCP
+
+from medmcp_cohort.tools.ingest import ingest_table
+from medmcp_cohort.tools.stats import correlate
+
+mcp = FastMCP("medmcp-cohort")
+
+# Register tools here — one add_tool call per domain tool.
+mcp.add_tool(ingest_table)
+mcp.add_tool(correlate)
+
+
+def server_config() -> dict[str, object]:
+    """Return MCP server metadata for autodiscovery by the local agent."""
+    return {
+        "name": "medmcp-cohort",
+        "command": "medmcp-cohort",
+        "skills_path": str(_pkg_files("medmcp_cohort") / "skills"),
+        "tool_timeout_sec": 300.0,
+    }
+
+
+def main() -> None:
+    """Launch the MCP server over stdio (JSON-RPC)."""
+    mcp.run(transport="stdio")

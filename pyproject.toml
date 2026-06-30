@@ -3,9 +3,9 @@ requires = ["uv_build"]
 build-backend = "uv_build"
 
 [project]
-name = "medmcp-template"
+name = "medmcp-cohort"
 version = "0.0.0"
-description = "Template for medmcp ecosystem packages (stacks, foundations, tools)."
+description = "MedMCP stack for clinical cohort assembly, biomarker stratification, and association analysis (ehrapy-first)."
 readme = "README.md"
 license = { file = "LICENSE" }
 authors = [
@@ -22,29 +22,40 @@ classifiers = [
     "Programming Language :: Python :: 3.13",
     "Topic :: Scientific/Engineering",
     "Topic :: Scientific/Engineering :: Artificial Intelligence",
-    "Topic :: Scientific/Engineering :: Image Processing",
     "Topic :: Scientific/Engineering :: Medical Science Apps.",
+    "Topic :: Scientific/Engineering :: Bio-Informatics",
 ]
-keywords = ["medical", "image processing", "ai-agent", "mcp"]
+keywords = ["medical", "cohort", "ehr", "biostatistics", "ai-agent", "mcp"]
 requires-python = ">=3.12"
 dependencies = [
     "mcp>=1.0",
-    # "medmcp-dicom>=0.1",  # uncomment once medmcp-dicom is available
+    # ehrapy-first: AnnData is the canonical object passed between tools as .h5ad.
+    "ehrapy>=0.14",
+    "anndata>=0.10",
+    "pandas>=2.2",
+    "numpy>=1.26",
+    # Statistics layered on top of ehrapy where it does not reach.
+    "pingouin>=0.5",      # partial correlation, ANCOVA, effect sizes
+    "statsmodels>=0.14",  # ordinal regression (EDSS), OLS/logit, mixed-effects
+    "lifelines>=0.30",    # survival: Kaplan-Meier, Cox PH
+    "tableone>=0.9",      # publication Table 1
+    "scikit-learn>=1.5",  # stratification, clustering, propensity
+    "seaborn>=0.13",      # statistical plotting
 ]
 
 [project.scripts]
-medmcp-template = "medmcp_template.server:main"
+medmcp-cohort = "medmcp_cohort.server:main"
 
 [project.entry-points."medmcp.stacks"]
-medmcp-template = "medmcp_template.server:server_config"
+medmcp-cohort = "medmcp_cohort.server:server_config"
 
 # How a downstream "core" package declares this package as an optional extra:
 # [project.optional-dependencies]
 # neuro = ["medmcp-neuro>=0.1"]
 
 [project.urls]
-Homepage = "https://github.com/medmcp/medmcp-template"
-Issues = "https://github.com/medmcp/medmcp-template/issues"
+Homepage = "https://github.com/medmcp/medmcp-cohort"
+Issues = "https://github.com/medmcp/medmcp-cohort/issues"
 
 # Pin git-sourced medmcp packages during development:
 # [tool.uv.sources]
@@ -98,6 +109,13 @@ quote-style = "double"
 include = ["src", "tests"]
 pythonVersion = "3.12"
 typeCheckingMode = "strict"
+# anndata/ehrapy/pandas/pingouin/statsmodels/lifelines ship no (or partial) type
+# stubs; relax only the unknown-type rules they trigger, keeping strictness elsewhere.
+reportMissingTypeStubs = false
+reportUnknownMemberType = false
+reportUnknownArgumentType = false
+reportUnknownVariableType = false
+reportUnknownParameterType = false
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
