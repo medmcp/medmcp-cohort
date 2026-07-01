@@ -96,3 +96,40 @@ def render_cohort_plot(
     fig.savefig(Path(output_path), dpi=150, bbox_inches="tight")
     plt.close(fig)
     return n
+
+
+def render_cohort_flow(steps: list[tuple[str, int]], output_path: str | Path) -> None:
+    """Render an inclusion/exclusion flow (CONSORT-style) to a PNG.
+
+    Args:
+        steps: Ordered ``(description, n_remaining)`` pairs (first = initial cohort).
+        output_path: Destination ``.png``.
+    """
+    sns.set_theme(style="white")
+    fig, ax = plt.subplots(figsize=(6.5, 1.5 * len(steps) + 0.5))
+    ax.axis("off")
+    ax.set_xlim(0, 1.4)
+    ax.set_ylim(0, len(steps))
+    box = {"boxstyle": "round,pad=0.5", "facecolor": "#DCE6F1", "edgecolor": "#4C72B0"}
+    for index, (description, remaining) in enumerate(steps):
+        y = len(steps) - index - 0.5
+        ax.text(0.5, y, f"{description}\nn = {remaining}", ha="center", va="center", bbox=box)
+        if index > 0:
+            excluded = steps[index - 1][1] - remaining
+            ax.annotate(
+                "",
+                xy=(0.5, y + 0.28),
+                xytext=(0.5, y + 0.72),
+                arrowprops={"arrowstyle": "->", "color": "#4C72B0"},
+            )
+            ax.text(
+                0.95,
+                y + 0.5,
+                f"excluded: {excluded}",
+                ha="left",
+                va="center",
+                fontsize=9,
+                color="#888888",
+            )
+    fig.savefig(Path(output_path), dpi=150, bbox_inches="tight")
+    plt.close(fig)

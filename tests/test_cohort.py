@@ -44,6 +44,8 @@ def test_define_cohort_filters_and_reports_flow(tmp_path: Path) -> None:
     )
     assert result["n_in"] == 60
     assert len(result["flow"]) == 3  # initial + 2 criteria
+    flow_png = Path(result["flow_figure_path"])
+    assert flow_png.is_file() and flow_png.stat().st_size > 0  # CONSORT figure rendered
     # Verify the subset really matches the criteria.
     from medmcp_cohort.engine import load_anndata
 

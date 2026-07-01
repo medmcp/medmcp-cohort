@@ -5,7 +5,12 @@ from __future__ import annotations
 from pathlib import Path
 from typing import Literal, TypedDict
 
-from medmcp_cohort.engine import filter_cohort, load_anndata, save_anndata
+from medmcp_cohort.engine import (
+    filter_cohort,
+    load_anndata,
+    render_cohort_flow,
+    save_anndata,
+)
 
 _MIN_USEFUL_N = 3
 
@@ -33,6 +38,7 @@ class DefineCohortResult(TypedDict):
         n_in: Observations before filtering.
         n_out: Observations after filtering.
         flow: Inclusion/exclusion flow — surviving count after each criterion.
+        flow_figure_path: Absolute path to the CONSORT-style flow PNG.
         _render: Mandatory display instructions for this result.
     """
 
@@ -40,6 +46,7 @@ class DefineCohortResult(TypedDict):
     n_in: int
     n_out: int
     flow: list[str]
+    flow_figure_path: str
     _render: str
 
 
@@ -72,15 +79,19 @@ def define_cohort(
     filtered, steps = filter_cohort(adata, [dict(f) for f in filters])
     dest = save_anndata(filtered, Path(output_dir) / f"{name}.h5ad")
     flow = [f"{step.description}: {step.n_remaining}" for step in steps]
+    figure = Path(output_dir) / f"{name}_flow.png"
+    render_cohort_flow([(step.description, step.n_remaining) for step in steps], figure)
     return DefineCohortResult(
         anndata_path=str(dest),
         n_in=int(adata.n_obs),
         n_out=int(filtered.n_obs),
         flow=flow,
+        flow_figure_path=str(figure),
         _render=(
             "DISPLAY RULES — follow exactly:\n"
             "Show the inclusion/exclusion flow (each line: criterion -> remaining count) "
-            "and the final n_out.\n"
+            "and the final n_out. A CONSORT-style flow figure is at flow_figure_path "
+            "(the viewer renders it).\n"
             f"If n_out < {_MIN_USEFUL_N}, warn that the sub-cohort is too small to analyse "
             "and suggest relaxing a criterion — do not proceed to statistics.\n"
             "Report only aggregate counts, never row-level subject values.\n"
