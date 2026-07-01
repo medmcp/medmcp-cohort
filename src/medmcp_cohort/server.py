@@ -8,6 +8,7 @@ from importlib.resources import files as _pkg_files
 
 from mcp.server.fastmcp import FastMCP
 
+from medmcp_cohort.tools.batch import plan_batch
 from medmcp_cohort.tools.cohort import define_cohort
 from medmcp_cohort.tools.compare import compare_groups
 from medmcp_cohort.tools.export import export_cohort
@@ -29,6 +30,7 @@ mcp = FastMCP("medmcp-cohort")
 mcp.add_tool(ingest_table)
 mcp.add_tool(define_cohort)
 mcp.add_tool(export_cohort)
+mcp.add_tool(plan_batch)
 mcp.add_tool(impute)
 mcp.add_tool(extract_lesion_volume)
 mcp.add_tool(merge_biomarkers)

@@ -12,6 +12,7 @@ from medmcp_cohort.engine.anndata_io import (
     save_anndata,
     save_table,
 )
+from medmcp_cohort.engine.batch import BatchPlan, plan_batch, plan_to_frame
 from medmcp_cohort.engine.cohort import FilterStep, filter_cohort
 from medmcp_cohort.engine.compare import ComparisonResult, compare_groups
 from medmcp_cohort.engine.export import ExportReport, export_cohort
@@ -31,6 +32,7 @@ from medmcp_cohort.engine.summarize import cohort_table_one
 from medmcp_cohort.engine.survival import fit_survival
 
 __all__ = [
+    "BatchPlan",
     "ComparisonResult",
     "CorrelationResult",
     "ExportReport",
@@ -52,6 +54,8 @@ __all__ = [
     "load_anndata",
     "merge_biomarker_table",
     "parse_session",
+    "plan_batch",
+    "plan_to_frame",
     "read_table",
     "render_cohort_flow",
     "render_cohort_plot",

@@ -48,6 +48,29 @@ Each tool reads an `.h5ad`, performs one operation, and writes a new `.h5ad`
    and copies the matching imaging folders (pass `scans_dir`). Do **not** hand-copy
    files with bash; the tool filters the CSV and id-resolves the imaging for you.
 
+## Rolling a pipeline over a whole cohort (batch)
+
+When the user wants the *same* per-subject pipeline applied to **many** subjects
+or sessions (e.g. "segment lesions for every patient, then correlate to EDSS"),
+do **not** hand-write a bash loop and do **not** try to iterate the tool call
+yourself one subject at a time. Instead:
+
+1. **Plan the roll-out first with `plan_batch`.** Pass the cohort `.h5ad`, the
+   `scans_dir`, and an `inputs` map of role → glob (e.g. `{"flair":
+   "*FLAIR*.nii.gz", "mask": "*MASK*.nii.gz"}`). It id-resolves every subject
+   (and session) to its imaging folder, globs each role, and writes a reviewable
+   `batch_plan.csv` — the input→output manifest, one row per map unit.
+2. **Escalate before executing.** Naming can differ between subjects, and the
+   deterministic roll-out has no LLM to adapt. If `needs_confirmation` is true,
+   **stop**: show the flagged rows (`missing`/`ambiguous`) and their reasons, and
+   ask the user to supply an `id_pattern`/`session_pattern`, edit `batch_plan.csv`,
+   or exclude those rows. Never roll out over a cohort with unresolved items.
+3. **Roll out only once every unit is `ok`** (or the user approves the plan) — the
+   manifest then drives one deterministic run per row.
+
+The single-subject analysis is the *prototype*; `plan_batch` is how it scales to
+the cohort without improvised file shuffling.
+
 ## Joining across datasets (id conventions)
 
 Subject ids are spelled differently in every dataset — clinical `1` vs imaging
