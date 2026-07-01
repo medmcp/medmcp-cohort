@@ -14,6 +14,7 @@ from medmcp_cohort.engine.anndata_io import (
 )
 from medmcp_cohort.engine.cohort import FilterStep, filter_cohort
 from medmcp_cohort.engine.compare import ComparisonResult, compare_groups
+from medmcp_cohort.engine.export import ExportReport, export_cohort
 from medmcp_cohort.engine.identifiers import IdMatch, parse_session, resolve_id_mapping
 from medmcp_cohort.engine.imaging import extract_lesion_volumes, lesion_volume_ml
 from medmcp_cohort.engine.impute import impute_cohort
@@ -32,6 +33,7 @@ from medmcp_cohort.engine.survival import fit_survival
 __all__ = [
     "ComparisonResult",
     "CorrelationResult",
+    "ExportReport",
     "FilterStep",
     "IdMatch",
     "MergeReport",
@@ -40,6 +42,7 @@ __all__ = [
     "compare_groups",
     "correlate_variables",
     "dataframe_to_anndata",
+    "export_cohort",
     "extract_lesion_volumes",
     "filter_cohort",
     "fit_regression",

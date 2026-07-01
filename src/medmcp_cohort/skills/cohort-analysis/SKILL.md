@@ -43,6 +43,10 @@ Each tool reads an `.h5ad`, performs one operation, and writes a new `.h5ad`
 7. **Plot** with `plot` (scatter+regression / box / violin / hist) — writes a PNG
    the viewer renders. A "correlation plot" is `kind=scatter` (Spearman annotated,
    but the user still chooses the test for `correlate`).
+8. **Materialize a sub-cohort as a directory** (e.g. "create a cohort of X and copy
+   them into a folder") with `export_cohort` — it writes the *filtered* clinical CSV
+   and copies the matching imaging folders (pass `scans_dir`). Do **not** hand-copy
+   files with bash; the tool filters the CSV and id-resolves the imaging for you.
 
 ## Joining across datasets (id conventions)
 
