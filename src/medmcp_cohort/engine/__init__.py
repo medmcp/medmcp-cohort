@@ -16,6 +16,7 @@ from medmcp_cohort.engine.cohort import FilterStep, filter_cohort
 from medmcp_cohort.engine.compare import ComparisonResult, compare_groups
 from medmcp_cohort.engine.identifiers import IdMatch, parse_session, resolve_id_mapping
 from medmcp_cohort.engine.imaging import extract_lesion_volumes, lesion_volume_ml
+from medmcp_cohort.engine.impute import impute_cohort
 from medmcp_cohort.engine.merge import MergeReport, merge_biomarker_table
 from medmcp_cohort.engine.plots import render_cohort_plot
 from medmcp_cohort.engine.qc import cohort_qc
@@ -43,6 +44,7 @@ __all__ = [
     "filter_cohort",
     "fit_regression",
     "fit_survival",
+    "impute_cohort",
     "lesion_volume_ml",
     "load_anndata",
     "merge_biomarker_table",

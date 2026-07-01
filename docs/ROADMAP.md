@@ -56,8 +56,9 @@ The complete "lesion volume ↔ EDSS, adjusted, with a Table 1 and a figure" sto
 - `correlate_many` — screen many variables vs one outcome with Benjamini-Hochberg
   FDR. **DONE**.
 - `report` — assemble results into `report.md` (fits the provenance pipeline).
-- still open polish: CONSORT flow figure for `define_cohort` (CohortTracker
-  `plot_flowchart`), `impute`/`encode` for missing data.
+- `impute` — mean/median/most-frequent/KNN over numeric features (scikit-learn),
+  reports counts. **DONE**.
+- still open polish: CONSORT flow figure for `define_cohort`; `report.md` assembler.
 
 ## Validation data map
 
