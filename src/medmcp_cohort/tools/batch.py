@@ -51,6 +51,7 @@ def plan_batch(
     output_dir: Path,
     id_pattern: str | None = None,
     session_pattern: str | None = None,
+    session: str | None = None,
     output_root: Path | None = None,
 ) -> PlanResult:
     r"""Build a reviewable input->output manifest before rolling a workflow over a cohort.
@@ -73,6 +74,10 @@ def plan_batch(
             id-resolution, supplied after the user confirms the convention.
         session_pattern: Optional regex (named ``session`` group) overriding
             session id-resolution for longitudinal cohorts.
+        session: Pin one timepoint for a cross-sectional cohort whose scans are in
+            per-session sub-folders (e.g. ``session="T1"`` searches each subject's
+            ``T1/`` folder only). Use this when items flag ambiguous because the
+            glob matches the same modality across several timepoint folders.
         output_root: Optional root for the planned per-item ``output_dir`` column
             (the output side of the mapping).
 
@@ -86,6 +91,7 @@ def plan_batch(
         inputs,
         id_pattern=id_pattern,
         session_pattern=session_pattern,
+        session=session,
         output_root=output_root,
     )
     frame = plan_to_frame(plan)
@@ -124,6 +130,10 @@ def plan_batch(
             "subjects (study ids, not PHI) with their reason, and ask the user to "
             "either supply an id_pattern/session_pattern, edit batch_plan.csv, or "
             "exclude those rows — do NOT roll out over a cohort with unresolved items.\n"
+            "If reasons mention matches across several sub-folders (longitudinal "
+            "imaging), do NOT keep guessing globs with bash — re-run plan_batch with "
+            "session=<timepoint> (e.g. session='T1') to scope each subject to one "
+            "timepoint folder.\n"
             "NEXT ACTION: once every unit is 'ok' (or the user approves the plan), "
             "roll out the distilled workflow over the manifest's rows — one "
             "deterministic run per row, no per-subject bash."

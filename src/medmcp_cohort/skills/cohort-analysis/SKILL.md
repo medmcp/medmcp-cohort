@@ -65,6 +65,14 @@ yourself one subject at a time. Instead:
    **stop**: show the flagged rows (`missing`/`ambiguous`) and their reasons, and
    ask the user to supply an `id_pattern`/`session_pattern`, edit `batch_plan.csv`,
    or exclude those rows. Never roll out over a cohort with unresolved items.
+   - **Longitudinal imaging (the common flag):** if reasons say a role matches
+     files across several sub-folders (e.g. `T1`, `T2` timepoints), the imaging is
+     longitudinal but the cohort is cross-sectional. Do **not** hand-craft globs in
+     bash — re-run `plan_batch` with `session="<timepoint>"` (e.g. `session="T1"`)
+     to scope each subject to one timepoint folder. Watch the file naming: a file
+     like `P12_T1_T1.nii.gz` has the modality (`T1`-weighted) *and* the session
+     (`T1`) in the name, so `session="T1"` + `inputs={"t1": "*_T1.nii.gz"}` resolves
+     cleanly once scoped to the folder.
 3. **Roll out only once every unit is `ok`** (or the user approves the plan) — the
    manifest then drives one deterministic run per row.
 
