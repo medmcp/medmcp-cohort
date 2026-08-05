@@ -21,6 +21,14 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v6
+      # `load: true` below materialises the image twice (export tarball, then import
+      # into docker), so this stack needs headroom despite being CPU-only — the run
+      # otherwise dies on "no space left on device" while exporting. Same reclaim the
+      # GPU stacks do.
+      - name: Free disk space
+        run: |
+          sudo rm -rf /usr/share/dotnet /opt/ghc /usr/local/lib/android "${AGENT_TOOLSDIRECTORY:-/opt/hostedtoolcache}" || true
+          df -h /
       - uses: docker/setup-buildx-action@v3
       # Login on every event — needed to pull the private base, even for PR builds.
       - uses: docker/login-action@v3
