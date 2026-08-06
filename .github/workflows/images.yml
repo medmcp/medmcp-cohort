@@ -1,11 +1,23 @@
 name: Image
 
-# On push to main: build + push the medmcp-cohort stack image to the private GHCR.
-# On pull_request / workflow_dispatch: build + smoke-test only (no push).
+# On push to main: build the medmcp-cohort stack image on a NATIVE runner per
+# architecture, smoke-test each natively, push arch-suffixed tags, then merge them
+# into a multi-arch manifest list so ghcr.io/medmcp/cohort:main resolves per-arch.
+# On pull_request / workflow_dispatch: build + smoke-test both arches, no push, no merge.
+#
+# Each arch builds natively — do NOT collapse this into a single buildx
+# --platform linux/amd64,linux/arm64 build. QEMU is far too slow for the CUDA/torch
+# compiles in the sibling GPU stacks, and one pattern across all repos is worth more
+# than a shortcut here (see medmcp#95). Building natively also means the smoke test
+# actually exercises the arm64 image rather than an emulated one.
+#
 # FROM ghcr.io/medmcp/base — the base package must grant this repo read access
 # (base package settings -> Manage Actions access), and base:main must already be
-# published (run medmcp's Images workflow first). CPU-only, amd64; small enough to
-# use the GHA layer cache (unlike the GPU stacks).
+# published as a multi-arch manifest (run medmcp's Images workflow first).
+# CPU-only; small enough to use the GHA layer cache (unlike the GPU stacks).
+#
+# NOTE: ubuntu-24.04-arm is free for public repos; private repos need a paid Team
+# or Enterprise plan. Without one, swap that runner for a self-hosted aarch64 one.
 on:
   push:
     branches: [main]
@@ -18,13 +30,24 @@ permissions:
 
 jobs:
   image:
-    runs-on: ubuntu-latest
+    runs-on: ${{ matrix.runner }}
+    strategy:
+      # Don't cancel the sibling arch on failure — a broken arm64 build should
+      # still leave a diagnosable amd64 run, and vice versa.
+      fail-fast: false
+      matrix:
+        include:
+          - arch: amd64
+            runner: ubuntu-latest
+          - arch: arm64
+            runner: ubuntu-24.04-arm
     steps:
       - uses: actions/checkout@v6
       # `load: true` below materialises the image twice (export tarball, then import
       # into docker), so this stack needs headroom despite being CPU-only — the run
       # otherwise dies on "no space left on device" while exporting. Same reclaim the
-      # GPU stacks do.
+      # GPU stacks do. arm64 additionally compiles scikit-misc from source (no aarch64
+      # wheel exists), which needs the space too.
       - name: Free disk space
         run: |
           sudo rm -rf /usr/share/dotnet /opt/ghc /usr/local/lib/android "${AGENT_TOOLSDIRECTORY:-/opt/hostedtoolcache}" || true
@@ -37,6 +60,8 @@ jobs:
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
       # Build and load locally so we can smoke-test the exact image before pushing.
+      # Arch-suffixed tags are an internal handoff to the merge job; nothing outside
+      # this workflow should consume them.
       - uses: docker/build-push-action@v6
         with:
           context: .
@@ -45,14 +70,18 @@ jobs:
           build-args: |
             BASE_IMAGE=ghcr.io/medmcp/base:main
           tags: |
-            ghcr.io/medmcp/cohort:${{ github.sha }}
-            ghcr.io/medmcp/cohort:main
-          cache-from: type=gha
-          cache-to: type=gha,mode=max
+            ghcr.io/medmcp/cohort:${{ github.sha }}-${{ matrix.arch }}
+            ghcr.io/medmcp/cohort:main-${{ matrix.arch }}
+          # Scope the cache per arch, or the two legs evict each other's layers.
+          cache-from: type=gha,scope=${{ matrix.arch }}
+          cache-to: type=gha,mode=max,scope=${{ matrix.arch }}
       # Smoke test: the installed package must launch and register the cohort tools.
+      # Runs natively on each arch, so an arm64-only import failure is caught here —
+      # this stack builds scikit-misc from source on aarch64, so that matters.
       - name: Smoke test (tool registration)
         run: |
-          docker run --rm --entrypoint python ghcr.io/medmcp/cohort:main -c "
+          docker run --rm --entrypoint python \
+            ghcr.io/medmcp/cohort:main-${{ matrix.arch }} -c "
           import asyncio
           from medmcp_cohort.server import mcp
           names = [t.name for t in asyncio.run(mcp.list_tools())]
@@ -64,10 +93,50 @@ jobs:
       - name: Check stack label
         run: |
           docker inspect --format '{{ index .Config.Labels "org.medmcp.stack" }}' \
-            ghcr.io/medmcp/cohort:main | tee /tmp/label.json
+            ghcr.io/medmcp/cohort:main-${{ matrix.arch }} | tee /tmp/label.json
           python -c "import json; d=json.load(open('/tmp/label.json')); assert d['name']=='medmcp-cohort' and d['gpu'] is False, d"
+      # Verify the built image really is the architecture we think it is — the core
+      # refuses to install a foreign-arch stack image (medmcp#97), so a mislabelled
+      # leg would produce a manifest list that is uninstallable on one platform.
+      - name: Check image architecture
+        run: |
+          got=$(docker image inspect ghcr.io/medmcp/cohort:main-${{ matrix.arch }} \
+                  --format '{{.Architecture}}')
+          echo "built: $got, expected: ${{ matrix.arch }}"
+          [ "$got" = "${{ matrix.arch }}" ] \
+            || { echo "::error::image is $got, expected ${{ matrix.arch }}"; exit 1; }
       - name: Push to GHCR
         if: ${{ github.event_name != 'pull_request' }}
         run: |
-          docker push ghcr.io/medmcp/cohort:${{ github.sha }}
-          docker push ghcr.io/medmcp/cohort:main
+          docker push ghcr.io/medmcp/cohort:${{ github.sha }}-${{ matrix.arch }}
+          docker push ghcr.io/medmcp/cohort:main-${{ matrix.arch }}
+
+  # Runs once, after BOTH arches have pushed. Merging the per-arch images into a
+  # manifest list is what makes the bare tag multi-arch; without this job the
+  # suffixed tags exist but ghcr.io/medmcp/cohort:main would not.
+  merge:
+    needs: image
+    if: github.event_name != 'pull_request'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - name: Merge arch tags into multi-arch manifest lists
+        run: |
+          for tag in "${{ github.sha }}" main; do
+            docker buildx imagetools create -t "ghcr.io/medmcp/cohort:$tag" \
+              "ghcr.io/medmcp/cohort:$tag-amd64" \
+              "ghcr.io/medmcp/cohort:$tag-arm64"
+          done
+      - name: Verify both platforms resolve
+        run: |
+          insp=$(docker buildx imagetools inspect "ghcr.io/medmcp/cohort:main")
+          echo "$insp"
+          for plat in linux/amd64 linux/arm64; do
+            echo "$insp" | grep -q "$plat" \
+              || { echo "::error::ghcr.io/medmcp/cohort:main is missing $plat"; exit 1; }
+          done
+          echo "both platforms present"
