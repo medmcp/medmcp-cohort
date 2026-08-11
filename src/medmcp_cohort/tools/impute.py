@@ -5,8 +5,6 @@ from __future__ import annotations
 from pathlib import Path
 from typing import Literal, TypedDict
 
-from medmcp_cohort.engine import impute_cohort, load_anndata, save_anndata
-
 
 class ImputeResult(TypedDict):
     """Result of imputing a cohort.
@@ -50,6 +48,10 @@ def impute(
     Returns:
         An :class:`ImputeResult` describing what was filled.
     """
+    # Imported here, not at module scope: this pulls in ehrapy/anndata/pandas, and
+    # importing it eagerly makes every stack-discovery handshake pay the full cost.
+    from medmcp_cohort.engine import impute_cohort, load_anndata, save_anndata
+
     adata = load_anndata(anndata_path)
     imputed, filled = impute_cohort(
         adata, method=method, variables=variables, n_neighbors=n_neighbors

@@ -5,9 +5,6 @@ from __future__ import annotations
 from pathlib import Path
 from typing import Literal, TypedDict
 
-from medmcp_cohort.engine import export_cohort as _export_cohort
-from medmcp_cohort.engine import load_anndata
-
 _MAX_REPORTED = 20
 
 
@@ -57,6 +54,11 @@ def export_cohort(
     Returns:
         An :class:`ExportResult`.
     """
+    # Imported here, not at module scope: this pulls in ehrapy/anndata/pandas, and
+    # importing it eagerly makes every stack-discovery handshake pay the full cost.
+    from medmcp_cohort.engine import export_cohort as _export_cohort
+    from medmcp_cohort.engine import load_anndata
+
     adata = load_anndata(cohort_path)
     report = _export_cohort(adata, output_dir, scans_dir=scans_dir, copy_mode=copy_mode)
     return ExportResult(

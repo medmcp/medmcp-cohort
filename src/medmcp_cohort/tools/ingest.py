@@ -5,8 +5,6 @@ from __future__ import annotations
 from pathlib import Path
 from typing import TypedDict
 
-from medmcp_cohort.engine import dataframe_to_anndata, read_table, save_anndata
-
 
 class IngestResult(TypedDict):
     """Result of ingesting a table into an AnnData cohort.
@@ -51,6 +49,10 @@ def ingest_table(
     Returns:
         An :class:`IngestResult` describing the written cohort.
     """
+    # Imported here, not at module scope: this pulls in ehrapy/anndata/pandas, and
+    # importing it eagerly makes every stack-discovery handshake pay the full cost.
+    from medmcp_cohort.engine import dataframe_to_anndata, read_table, save_anndata
+
     frame = read_table(table_path, header_row=header_row)
     adata = dataframe_to_anndata(frame, index_col=index_col, session_col=session_col)
     dest = save_anndata(adata, Path(output_dir) / f"{Path(table_path).stem}.h5ad")

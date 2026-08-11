@@ -5,8 +5,6 @@ from __future__ import annotations
 from pathlib import Path
 from typing import Literal, TypedDict
 
-from medmcp_cohort.engine import correlate_variables, load_anndata
-
 
 class CorrelateResult(TypedDict):
     """Result of a (partial) correlation between two cohort variables.
@@ -55,6 +53,10 @@ def correlate(
     Returns:
         A :class:`CorrelateResult`, including a non-binding ``advisory``.
     """
+    # Imported here, not at module scope: this pulls in ehrapy/anndata/pandas, and
+    # importing it eagerly makes every stack-discovery handshake pay the full cost.
+    from medmcp_cohort.engine import correlate_variables, load_anndata
+
     adata = load_anndata(anndata_path)
     result = correlate_variables(
         adata, x=x, y=y, method=method, covariates=tuple(covariates) if covariates else None

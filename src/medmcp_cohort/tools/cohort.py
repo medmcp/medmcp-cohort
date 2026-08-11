@@ -5,13 +5,6 @@ from __future__ import annotations
 from pathlib import Path
 from typing import Literal, TypedDict
 
-from medmcp_cohort.engine import (
-    filter_cohort,
-    load_anndata,
-    render_cohort_flow,
-    save_anndata,
-)
-
 _MIN_USEFUL_N = 3
 
 
@@ -75,6 +68,15 @@ def define_cohort(
     Returns:
         A :class:`DefineCohortResult` with the filtered cohort and the flow.
     """
+    # Imported here, not at module scope: this pulls in ehrapy/anndata/pandas, and
+    # importing it eagerly makes every stack-discovery handshake pay the full cost.
+    from medmcp_cohort.engine import (
+        filter_cohort,
+        load_anndata,
+        render_cohort_flow,
+        save_anndata,
+    )
+
     adata = load_anndata(anndata_path)
     filtered, steps = filter_cohort(adata, [dict(f) for f in filters])
     dest = save_anndata(filtered, Path(output_dir) / f"{name}.h5ad")

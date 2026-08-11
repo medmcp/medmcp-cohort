@@ -6,11 +6,6 @@ from collections.abc import Callable
 from pathlib import Path
 from typing import Literal, TypedDict
 
-import pandas as pd
-
-from medmcp_cohort.engine import lesion_volume_ml, parse_session, save_table
-from medmcp_cohort.engine.identifiers import pattern_normalizer
-
 _MAX_PREVIEW = 5
 _SESSION_SOURCE: dict[str, Callable[[Path], str]] = {
     "name": lambda p: p.name,
@@ -87,6 +82,13 @@ def extract_lesion_volume(
         ValueError: If a session pattern matches nothing, or two masks collide on
             (subject) / (subject, session).
     """
+    # Imported here, not at module scope: this pulls in ehrapy/anndata/pandas, and
+    # importing it eagerly makes every stack-discovery handshake pay the full cost.
+    import pandas as pd
+
+    from medmcp_cohort.engine import lesion_volume_ml, parse_session, save_table
+    from medmcp_cohort.engine.identifiers import pattern_normalizer
+
     root = Path(masks_dir)
     matches = sorted(root.rglob(mask_glob))
     if not matches:
