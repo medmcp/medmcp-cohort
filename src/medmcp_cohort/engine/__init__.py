@@ -108,4 +108,40 @@ def __dir__() -> list[str]:
     return sorted([*globals(), *_EXPORTS])
 
 
-__all__ = sorted(_EXPORTS)
+# Spelled out rather than derived from _EXPORTS: a computed __all__ is opaque to
+# static analysis (pyright reportUnsupportedDunderAll), which would cost every
+# consumer accurate re-export information. test_engine_exports_match_all keeps
+# the two in step.
+__all__ = [
+    "BatchPlan",
+    "ComparisonResult",
+    "CorrelationResult",
+    "ExportReport",
+    "FilterStep",
+    "IdMatch",
+    "MergeReport",
+    "cohort_qc",
+    "cohort_table_one",
+    "compare_groups",
+    "correlate_variables",
+    "dataframe_to_anndata",
+    "export_cohort",
+    "extract_lesion_volumes",
+    "filter_cohort",
+    "fit_regression",
+    "fit_survival",
+    "impute_cohort",
+    "lesion_volume_ml",
+    "load_anndata",
+    "merge_biomarker_table",
+    "parse_session",
+    "plan_batch",
+    "plan_to_frame",
+    "read_table",
+    "render_cohort_flow",
+    "render_cohort_plot",
+    "resolve_id_mapping",
+    "save_anndata",
+    "save_table",
+    "screen_correlations",
+]

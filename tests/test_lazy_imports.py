@@ -38,7 +38,8 @@ def test_importing_server_does_not_load_the_analysis_stack() -> None:
 
 def test_engine_exports_match_all() -> None:
     """The lazy export map and ``__all__`` cannot drift apart."""
-    assert sorted(engine._EXPORTS) == sorted(engine.__all__)
+    exports = engine._EXPORTS  # pyright: ignore[reportPrivateUsage]  # the sync is the point
+    assert sorted(exports) == sorted(engine.__all__)
 
 
 def test_every_export_resolves() -> None:
