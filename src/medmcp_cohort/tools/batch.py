@@ -5,10 +5,6 @@ from __future__ import annotations
 from pathlib import Path
 from typing import TypedDict
 
-from medmcp_cohort.engine import load_anndata, save_table
-from medmcp_cohort.engine.batch import plan_batch as _plan_batch
-from medmcp_cohort.engine.batch import plan_to_frame
-
 _MAX_FLAGGED = 20
 
 
@@ -84,6 +80,12 @@ def plan_batch(
     Returns:
         A :class:`PlanResult` describing the manifest and any flagged items.
     """
+    # Imported here, not at module scope: this pulls in ehrapy/anndata/pandas, and
+    # importing it eagerly makes every stack-discovery handshake pay the full cost.
+    from medmcp_cohort.engine import load_anndata, save_table
+    from medmcp_cohort.engine.batch import plan_batch as _plan_batch
+    from medmcp_cohort.engine.batch import plan_to_frame
+
     adata = load_anndata(cohort_path)
     plan = _plan_batch(
         adata,

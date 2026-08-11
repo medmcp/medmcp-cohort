@@ -5,9 +5,6 @@ from __future__ import annotations
 from pathlib import Path
 from typing import Literal, TypedDict
 
-from medmcp_cohort.engine import compare_groups as _compare_groups
-from medmcp_cohort.engine import load_anndata, save_table
-
 
 class CompareResult(TypedDict):
     """Result of a between-group comparison.
@@ -62,6 +59,11 @@ def compare_groups(
     Returns:
         A :class:`CompareResult`.
     """
+    # Imported here, not at module scope: this pulls in ehrapy/anndata/pandas, and
+    # importing it eagerly makes every stack-discovery handshake pay the full cost.
+    from medmcp_cohort.engine import compare_groups as _compare_groups
+    from medmcp_cohort.engine import load_anndata, save_table
+
     adata = load_anndata(anndata_path)
     result = _compare_groups(adata, value=value, group=group, method=method, n_bins=n_bins)
     dest = save_table(result.summary, Path(output_dir) / f"compare_{value}_by_{group}.csv")

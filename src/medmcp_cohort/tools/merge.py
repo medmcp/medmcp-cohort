@@ -5,13 +5,6 @@ from __future__ import annotations
 from pathlib import Path
 from typing import TypedDict
 
-from medmcp_cohort.engine import (
-    load_anndata,
-    merge_biomarker_table,
-    read_table,
-    save_anndata,
-)
-
 _MAX_REPORTED_IDS = 20
 
 
@@ -78,6 +71,15 @@ def merge_biomarkers(
     Returns:
         A :class:`MergeResult` including a sample mapping and match coverage.
     """
+    # Imported here, not at module scope: this pulls in ehrapy/anndata/pandas, and
+    # importing it eagerly makes every stack-discovery handshake pay the full cost.
+    from medmcp_cohort.engine import (
+        load_anndata,
+        merge_biomarker_table,
+        read_table,
+        save_anndata,
+    )
+
     adata = load_anndata(cohort_path)
     biomarkers = read_table(biomarker_table, header_row=header_row)
     merged, report = merge_biomarker_table(

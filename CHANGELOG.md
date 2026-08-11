@@ -15,6 +15,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   works on; the skill hands off to it. The engine code stays for the
   validation scripts.
 - Licensed GPL-3.0-or-later, because the stack builds on pingouin (GPL-3.0).
+- Analysis dependencies (ehrapy, anndata, pandas, statsmodels) now load on first use instead of at import. Starting the MCP server no longer pays for them, cutting `import medmcp_cohort.server` from ~8.5s to ~0.8s and the stack-discovery handshake from ~9.3s to ~1.2s on aarch64. `medmcp_cohort.engine` resolves its exports lazily (PEP 562), so its public API is unchanged.
 
 ### Added
 
