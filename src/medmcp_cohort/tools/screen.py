@@ -6,8 +6,6 @@ import math
 from pathlib import Path
 from typing import Literal, TypedDict
 
-from medmcp_cohort.engine import load_anndata, save_table, screen_correlations
-
 
 class ScreenResult(TypedDict):
     """Result of a multi-variable correlation screen.
@@ -59,6 +57,10 @@ def correlate_many(
     Returns:
         A :class:`ScreenResult` sorted by raw p-value.
     """
+    # Imported here, not at module scope: this pulls in ehrapy/anndata/pandas, and
+    # importing it eagerly makes every stack-discovery handshake pay the full cost.
+    from medmcp_cohort.engine import load_anndata, save_table, screen_correlations
+
     adata = load_anndata(anndata_path)
     table = screen_correlations(
         adata,

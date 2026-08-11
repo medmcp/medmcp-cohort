@@ -5,8 +5,6 @@ from __future__ import annotations
 from pathlib import Path
 from typing import TypedDict
 
-from medmcp_cohort.engine import cohort_qc, load_anndata, save_table
-
 
 class QCResult(TypedDict):
     """Result of a cohort QC pass.
@@ -43,6 +41,10 @@ def qc_report(cohort_path: Path, output_dir: Path) -> QCResult:
     Returns:
         A :class:`QCResult` summarising the report.
     """
+    # Imported here, not at module scope: this pulls in ehrapy/anndata/pandas, and
+    # importing it eagerly makes every stack-discovery handshake pay the full cost.
+    from medmcp_cohort.engine import cohort_qc, load_anndata, save_table
+
     adata = load_anndata(cohort_path)
     table = cohort_qc(adata)
     dest = save_table(table, Path(output_dir) / "qc_report.csv")

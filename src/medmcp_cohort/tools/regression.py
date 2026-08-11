@@ -5,8 +5,6 @@ from __future__ import annotations
 from pathlib import Path
 from typing import Literal, TypedDict
 
-from medmcp_cohort.engine import fit_regression, load_anndata, save_table
-
 
 class RegressResult(TypedDict):
     """Result of a regression.
@@ -56,6 +54,10 @@ def regress(
     Returns:
         A :class:`RegressResult` with the coefficient table.
     """
+    # Imported here, not at module scope: this pulls in ehrapy/anndata/pandas, and
+    # importing it eagerly makes every stack-discovery handshake pay the full cost.
+    from medmcp_cohort.engine import fit_regression, load_anndata, save_table
+
     adata = load_anndata(anndata_path)
     coefficients, meta = fit_regression(
         adata, outcome=outcome, predictors=predictors, model=model, groups=groups

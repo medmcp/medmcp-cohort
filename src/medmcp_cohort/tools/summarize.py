@@ -5,8 +5,6 @@ from __future__ import annotations
 from pathlib import Path
 from typing import TypedDict
 
-from medmcp_cohort.engine import cohort_table_one, load_anndata
-
 
 class SummaryResult(TypedDict):
     """Result of building a Table 1.
@@ -49,6 +47,10 @@ def summarize_cohort(
     Returns:
         A :class:`SummaryResult` with the table written as CSV and Markdown.
     """
+    # Imported here, not at module scope: this pulls in ehrapy/anndata/pandas, and
+    # importing it eagerly makes every stack-discovery handshake pay the full cost.
+    from medmcp_cohort.engine import cohort_table_one, load_anndata
+
     adata = load_anndata(cohort_path)
     table = cohort_table_one(adata, columns=columns, groupby=groupby)
     rendered = table.tableone
