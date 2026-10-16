@@ -95,7 +95,9 @@ def define_cohort(
             f"If n_out < {_MIN_USEFUL_N}, warn that the sub-cohort is too small to analyse "
             "and suggest relaxing a criterion — do not proceed to statistics.\n"
             "Report only aggregate counts, never row-level subject values.\n"
-            "NEXT ACTION: run the requested analysis (e.g. correlate, summarize_cohort, "
-            "plot) on this filtered cohort."
+            "NEXT ACTION: run the requested analysis on this filtered cohort: "
+            "summarize_cohort, regress or survival here; for group comparisons, "
+            "correlations or figures, export_cohort (no scans_dir) and pass its "
+            "clinical_path to the medmcp-stats tools."
         ),
     )

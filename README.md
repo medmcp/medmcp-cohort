@@ -40,17 +40,13 @@ and tests associations — cross-sectional or longitudinal.
 | `ingest_table` | Read a CSV/TSV/XLSX (clinical scores, demographics) into an AnnData cohort; optional `session_col` for longitudinal data. |
 | `define_cohort` | Select a sub-cohort by inclusion/exclusion criteria (e.g. females 40–50) → filtered cohort + a CONSORT-style flow. |
 | `impute` | Fill missing numeric values (mean/median/most-frequent/KNN), reporting how many were filled. |
-| `export_cohort` | Materialize a cohort as a directory: filtered clinical CSV + the matching imaging folders (id-resolved). |
+| `export_cohort` | Materialize a cohort as a directory: filtered clinical CSV + the matching imaging folders (id-resolved). The CSV alone is the hand-off to medmcp-stats. |
 | `qc_report` | Per-variable missingness, types, ranges (ehrapy `qc_metrics`) + ordinal/skew advisories. |
 | `summarize_cohort` | Publication Table 1 via `tableone`, optionally stratified by a group. |
 | `extract_lesion_volume` | Voxel-spacing-aware lesion volume (mL) + lesion count from NIfTI masks; longitudinal via `session_pattern`. |
 | `merge_biomarkers` | Join a biomarker table onto the cohort by auto-resolved subject (and session) id; reports coverage + unmatched ids. |
-| `correlate` | (Partial) correlation between two variables with a non-binding method advisory. |
-| `correlate_many` | Screen many variables against one outcome with Benjamini-Hochberg FDR correction. |
 | `regress` | Multivariable regression (OLS, logistic, **ordinal** for EDSS, mixed-effects for longitudinal) → coefficient table. |
-| `compare_groups` | Stratify by a biomarker (quantile bins) or category and compare an outcome across groups (Mann-Whitney/Kruskal/t/ANOVA/chi²). |
 | `survival` | Time-to-event: Kaplan-Meier (per group, log-rank) and Cox proportional hazards (lifelines). |
-| `plot` | Render a statistical figure (scatter+regression, box/violin by group, histogram) to PNG for the viewer (seaborn). |
 
 ### Typical workflow
 
@@ -60,8 +56,16 @@ qc_report           cohort.h5ad  ─────────────▶ miss
 extract_lesion_volume  masks/    ─────────────▶ lesion_volumes.csv
 merge_biomarkers    cohort + volumes ─────────▶ cohort_merged.h5ad  (shows id mapping)
 summarize_cohort    cohort_merged ────────────▶ Table 1
-correlate           lesion_volume_ml ~ EDSS ──▶ r, 95% CI, p (+ advisory)
+export_cohort       cohort_merged ────────────▶ clinical.csv
+                    → medmcp-stats: compare_groups, correlate, make_figure
 ```
+
+Group comparisons, correlations and figures live in
+[medmcp-stats](https://github.com/medmcp/medmcp-stats), which works on any table.
+The rule: a tool that needs to know what a patient, subject or visit is belongs
+here; a tool that works on any table of numbers belongs in stats. The engine
+functions behind the former `correlate`, `correlate_many`, `compare_groups` and
+`plot` tools remain for the validation scripts.
 
 ### Hardware
 
@@ -105,4 +109,7 @@ server). The core launches it via a `stacks.d/medmcp-cohort.toml` manifest
 
 ## License
 
-[Apache 2.0](LICENSE)
+[GPL-3.0-or-later](LICENSE). Unlike most MedMCP stacks (Apache-2.0), this one is
+GPL because it builds on [pingouin](https://pingouin-stats.org) (GPL-3.0) for
+correlations. The stack runs as its own process and talks to the MedMCP core
+only over MCP, so the licence covers this stack, not the core or other stacks.

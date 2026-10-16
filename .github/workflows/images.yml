@@ -86,8 +86,10 @@ jobs:
           from medmcp_cohort.server import mcp
           names = [t.name for t in asyncio.run(mcp.list_tools())]
           print('registered tools:', names)
-          for expected in ('ingest_table', 'merge_biomarkers', 'correlate'):
+          for expected in ('ingest_table', 'merge_biomarkers', 'export_cohort'):
               assert expected in names, names
+          for moved in ('correlate', 'compare_groups', 'plot'):  # now in medmcp-stats
+              assert moved not in names, names
           "
       # Verify the discovery label parses and matches the package.
       - name: Check stack label

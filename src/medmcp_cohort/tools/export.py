@@ -42,9 +42,12 @@ def export_cohort(
     """Write a cohort's filtered clinical CSV and copy its imaging into a directory.
 
     Use this after ``define_cohort`` to materialize the sub-cohort — do **not**
-    hand-copy files. The clinical CSV contains only the cohort's rows; imaging
-    folders are matched by subject (and session, for longitudinal cohorts) via
-    id-resolution, so no paths are guessed.
+    hand-copy files. Without ``scans_dir`` it writes only the CSV, which is the
+    hand-off for statistics and figures in medmcp-stats: one row per patient (or
+    visit) with every clinical, merged-biomarker and imputed column. The clinical
+    CSV contains only the cohort's rows; imaging folders are matched by subject
+    (and session, for longitudinal cohorts) via id-resolution, so no paths are
+    guessed.
 
     Args:
         cohort_path: Absolute path to the (filtered) cohort ``.h5ad``.
@@ -73,6 +76,8 @@ def export_cohort(
             "subjects had no imaging (e.g. held-out subjects) rather than implying all were "
             "copied.\n"
             "Do not display row-level subject values.\n"
-            "NEXT ACTION: the exported directory is ready to share or process."
+            "NEXT ACTION: the exported directory is ready to share or process. For group "
+            "comparisons, correlations or figures, pass clinical_path as table_path to the "
+            "medmcp-stats tools (describe_table, compare_groups, correlate, make_figure)."
         ),
     )

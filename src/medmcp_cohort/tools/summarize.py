@@ -73,7 +73,8 @@ def summarize_cohort(
             "If a p-value column is present, remind the user it is unadjusted for "
             "multiple comparisons and that group tests assume the chosen variable types.\n"
             "Report only aggregate statistics — never row-level subject values.\n"
-            "NEXT ACTION: propose an association (correlate) or, if grouped, comparing "
-            "the groups."
+            "NEXT ACTION: propose an association or, if grouped, comparing the groups: "
+            "export_cohort (no scans_dir), then medmcp-stats correlate or compare_groups "
+            "on its clinical_path."
         ),
     )

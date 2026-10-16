@@ -2,10 +2,12 @@
 name: cohort-analysis
 description: >
   Assemble a clinical cohort from tabular data (clinical scores, demographics),
-  stratify it by imaging biomarkers (e.g. lesion volumes), and test associations.
+  merge imaging biomarkers (e.g. lesion volumes), describe it, and model it
+  (regression, survival). Group comparisons, correlations and figures are done
+  in medmcp-stats on the CSV that export_cohort writes.
   ehrapy-first: the cohort is carried between tool calls as an AnnData `.h5ad`
   file in the workspace.
-license: Apache-2.0
+license: GPL-3.0-or-later
 compatibility: Requires the medmcp-cohort MCP server (console script medmcp-cohort).
 ---
 
@@ -29,10 +31,7 @@ Each tool reads an `.h5ad`, performs one operation, and writes a new `.h5ad`
    {"variable": "Sex", "op": "==", "value": "F"}]`. Ops:
    `==, !=, >, >=, <, <=, in, between` (`in`/`between` take a list value).
 5. **Characterize** — `summarize_cohort` for a Table 1 (optionally `groupby`).
-6. **Analyze** — pick the tool to the question:
-   - `correlate` — a bivariate association between two variables.
-   - `compare_groups` — *stratify by a biomarker* (set `n_bins` to cut a numeric
-     biomarker into quantiles) and compare an outcome across groups.
+6. **Model** — pick the tool to the question:
    - `regress` — a multivariable model adjusting for confounders (`model="ordinal"`
      for EDSS; `mixedlm` + `groups` for longitudinal repeated measures).
    - `survival` — time-to-event (e.g. time-to-EDSS-progression): Kaplan-Meier
@@ -40,9 +39,12 @@ Each tool reads an `.h5ad`, performs one operation, and writes a new `.h5ad`
      column and a 0/1 `event` column.
    The method/model is always an explicit parameter the user approves; the tool
    never picks silently.
-7. **Plot** with `plot` (scatter+regression / box / violin / hist) — writes a PNG
-   the viewer renders. A "correlation plot" is `kind=scatter` (Spearman annotated,
-   but the user still chooses the test for `correlate`).
+7. **Hand off to medmcp-stats** for group comparisons (t-test, ANOVA,
+   Mann-Whitney, ...), correlations and publication figures: call `export_cohort`
+   without `scans_dir` and pass the returned `clinical_path` as `table_path` to
+   the stats tools (`describe_table`, `compare_groups`, `correlate`,
+   `contingency_test`, `make_figure`). The CSV holds every clinical, merged and
+   imputed column, so do this after merging, imputing and subsetting.
 8. **Materialize a sub-cohort as a directory** (e.g. "create a cohort of X and copy
    them into a folder") with `export_cohort` — it writes the *filtered* clinical CSV
    and copies the matching imaging folders (pass `scans_dir`). Do **not** hand-copy
