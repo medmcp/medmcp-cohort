@@ -75,7 +75,7 @@ def survival(
             "change in hazard.\n"
             "p-values are unadjusted for multiple comparisons. Report aggregate results "
             "only, never row-level subject values.\n"
-            "NEXT ACTION: offer a Kaplan-Meier plot, or a Cox model adjusting for more "
-            "covariates."
+            "NEXT ACTION: offer a Cox model adjusting for more covariates, or a "
+            "comparison across a different grouping."
         ),
     )

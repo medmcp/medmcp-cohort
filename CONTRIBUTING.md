@@ -167,4 +167,4 @@ For security issues, please follow [SECURITY.md](SECURITY.md) — do **not** ope
 
 ## License
 
-By contributing, you agree that your contributions will be licensed under the [Apache License 2.0](LICENSE).
+By contributing, you agree that your contributions will be licensed under the [GNU General Public License v3.0 or later](LICENSE).

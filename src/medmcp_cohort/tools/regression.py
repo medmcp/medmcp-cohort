@@ -75,6 +75,7 @@ def regress(
             "ordinal regression is usually more appropriate, and let the user decide.\n"
             "p-values are unadjusted for multiple comparisons. Report aggregate results "
             "only, never row-level subject values.\n"
-            "NEXT ACTION: offer a different model/covariates, or a plot of a key predictor."
+            "NEXT ACTION: offer a different model/covariates, or a figure of a key "
+            "predictor (export_cohort, then medmcp-stats make_figure)."
         ),
     )

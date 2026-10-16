@@ -156,6 +156,7 @@ def extract_lesion_volume(
             "table_path. You may show the preview volumes as a sanity check.\n"
             "NEXT ACTION: merge onto the clinical cohort with merge_biomarkers "
             "(id_column='subject_id'; pass session_column='session' if longitudinal), "
-            "then correlate lesion_volume_ml with the clinical score."
+            "then export_cohort (no scans_dir) and correlate lesion_volume_ml with the "
+            "clinical score using medmcp-stats correlate on its clinical_path."
         ),
     )
