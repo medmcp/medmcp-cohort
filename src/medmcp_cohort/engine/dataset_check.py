@@ -147,6 +147,9 @@ _ACTIONS: Final[dict[str, str]] = {
     "body_part_vs_description": (
         "Check which body region the series shows; one of the two fields is wrong."
     ),
+    "body_part_vs_pixels": (
+        "Look at the series: the header or name may be wrong, or the image model may be."
+    ),
     "subject_id_vs_header": "Confirm which person this series belongs to before using it.",
     "session_order_vs_dates": (
         "Renumber the sessions or correct the dates; session_index follows the dates."
@@ -424,6 +427,54 @@ def _check_body_part(images: pd.DataFrame, out: _Collector) -> None:
 # --------------------------------------------------------------------------- #
 # Identity and dates
 # --------------------------------------------------------------------------- #
+
+
+# Header region (as _region names it) → pixel regions it can look like. An axial
+# thoracic-spine slice shows the chest, a cervical spine the neck; only a
+# mismatch outside these is a finding.
+_PIXEL_COMPATIBLE: Final[dict[str, frozenset[str]]] = {
+    "head": frozenset({"head", "neck"}),
+    "cervical": frozenset({"spine", "neck", "head"}),
+    "thoracic": frozenset({"spine", "chest", "heart", "abdomen"}),
+    "lumbar": frozenset({"spine", "abdomen", "pelvis"}),
+    "chest": frozenset({"chest", "heart", "breast", "spine", "abdomen"}),
+    "abdomen": frozenset({"abdomen", "pelvis", "chest", "spine"}),
+    "pelvis": frozenset({"pelvis", "abdomen", "spine", "extremity"}),
+    "extremity": frozenset({"extremity", "pelvis"}),
+}
+#: Pixel guesses below this are never findings.
+_PIXEL_FINDING_P: Final = 0.9
+
+
+def _check_pixel_regions(
+    images: pd.DataFrame, pixels: pd.DataFrame | None, out: _Collector
+) -> None:
+    """Header or description says one body region, the pixels clearly another."""
+    if pixels is None or not len(pixels):
+        return
+    by_uid = {str(r["series_uid"]): r for r in pixels.to_dict("records") if str(r["series_uid"])}
+    by_path = {str(r["path"]): r for r in pixels.to_dict("records")}
+    for row in _each(images):
+        px = by_uid.get(str(row["series_uid"])) or by_path.get(str(row["path"]))
+        if px is None or str(px.get("status")) != "ok":
+            continue
+        p = float(px.get("pixel_region_p") or 0)
+        seen = str(px.get("pixel_region") or "")
+        if p < _PIXEL_FINDING_P or not seen:
+            continue
+        stated = _region(str(row["body_part"])) or _region(
+            f"{row['series_description']} {row['protocol_name']}"
+        )
+        if stated is None or seen in _PIXEL_COMPATIBLE.get(stated, frozenset({stated})):
+            continue
+        out.add(
+            "warning",
+            "body_part_vs_pixels",
+            f"header/description says {stated}, the image looks like {seen} (p={p:.2f})",
+            row=row,
+            value_a=row["body_part"] or row["series_description"],
+            value_b=f"{seen} (image)",
+        )
 
 
 def _id_key(text: object) -> str:
@@ -906,6 +957,7 @@ def check_index(
     *,
     problems: pd.DataFrame | None = None,
     dataset_dir: Path | None = None,
+    pixels: pd.DataFrame | None = None,
 ) -> CheckResult:
     """Run every discrepancy rule over a series index.
 
@@ -915,6 +967,7 @@ def check_index(
             folders), or None.
         dataset_dir: The indexed folder, used to compare folder names with
             patient ids.
+        pixels: ``pixel_regions.csv`` from ``identify_body_regions``, or None.
 
     Returns:
         A :class:`CheckResult` with one row per finding.
@@ -926,6 +979,7 @@ def check_index(
     _check_plane_names(images, out)
     _check_contrast_names(images, out)
     _check_body_part(images, out)
+    _check_pixel_regions(images, pixels, out)
     _check_subject_ids(frame, dataset_dir, out)
     _check_dates(frame, out)
     _check_protocol(images, out, notes)

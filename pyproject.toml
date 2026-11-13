@@ -52,16 +52,24 @@ medmcp-cohort = "medmcp_cohort.server:main"
 [project.entry-points."medmcp.stacks"]
 medmcp-cohort = "medmcp_cohort.server:server_config"
 
-# How a downstream "core" package declares this package as an optional extra:
-# [project.optional-dependencies]
-# neuro = ["medmcp-neuro>=0.1"]
+[project.optional-dependencies]
+# identify_body_regions: BiomedCLIP (MIT) through open_clip, on CPU.
+pixels = ["open_clip_torch>=2.26", "torch>=2.4", "transformers>=4.40", "pillow>=10"]
 
 [project.urls]
 Homepage = "https://github.com/medmcp/medmcp-cohort"
 Issues = "https://github.com/medmcp/medmcp-cohort/issues"
 
+# CPU-only torch: the body-region model needs no GPU, and the CUDA wheels are gigabytes.
+[tool.uv.sources]
+torch = [{ index = "pytorch-cpu" }]
+
+[[tool.uv.index]]
+name = "pytorch-cpu"
+url = "https://download.pytorch.org/whl/cpu"
+explicit = true
+
 # Pin git-sourced medmcp packages during development:
-# [tool.uv.sources]
 # medmcp-dicom = { git = "https://github.com/medmcp/medmcp-dicom", branch = "main" }
 
 [dependency-groups]

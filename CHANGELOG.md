@@ -19,6 +19,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- `identify_body_regions`: which body region each series shows, from its pixels (BiomedCLIP,
+  MIT, zero-shot on 1–3 slices, CPU, offline). Kept only at ≥ 0.8 confidence (95 % right on
+  159 open-data series); otherwise "unsure". `check_dataset` then reports series whose
+  header or description says one region while the image clearly (≥ 0.9) shows another.
 - `check_dataset`: finds discrepancies in an indexed dataset (names vs image headers, folder subject vs PatientID, session order and dates, sex and age across sessions, protocol outliers and drift, missing scans and sidecars, broken and duplicate series, NIfTI header vs sidecar) and writes `discrepancies.csv` with a severity and a suggested action per finding. The index stores the raw header fields it needs (schema version 3). `index_dataset` and `summarize_dataset` offer the check; new skill `dataset-audit`.
 - Dataset index: `index_dataset` walks a DICOM / NIfTI / BIDS folder (headers only) and writes `series_index.csv` — one row per series with subject, session and date, sequence, contrast and plane, each derived label with an evidence column — plus `dataset_summary.json` in `<dataset_dir>/.medmcp/`. `summarize_dataset` reports sessions, an availability table, intervals between sessions (pandas statistics) and missing sequences from it; `select_series` filters it by structured criteria and writes a manifest with per-criterion counts. The index reports separate collections inside one folder, lists clinical tables found next to the images, and marks multi-plane localizers as `mixed`; selection keeps reformatted series and holds back localizers, masks and non-image objects. New skill `dataset-overview`. Adds `pydicom` as a dependency; the three tools carry MCP tool annotations (non-destructive, idempotent, closed-world).
 - Container scaffold: `Dockerfile` + `.dockerignore` + `.devcontainer` + `just docker-build`; `org.medmcp.stack` label; `rename.sh` also renames the Dockerfile and devcontainer.json; dev-container-first contributor docs.

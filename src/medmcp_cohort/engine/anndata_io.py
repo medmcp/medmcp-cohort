@@ -39,8 +39,11 @@ def _decimal_commas_to_numbers(frame: pd.DataFrame) -> pd.DataFrame:
         is_comma = text.str.match(_DECIMAL_COMMA)
         is_plain = text.str.match(r"^[+-]?\d+$")
         if bool(is_comma.any()) and bool((is_comma | is_plain).all()):
-            dotted = series.map(lambda v: v if pd.isna(v) else str(v).strip().replace(",", "."))
-            frame[column] = pd.to_numeric(dotted, errors="coerce").astype("float64")
+            dotted = [
+                None if pd.isna(v) else str(v).strip().replace(",", ".") for v in series.tolist()
+            ]
+            numbers = pd.to_numeric(pd.Series(dotted, index=series.index), errors="coerce")
+            frame[column] = pd.Series(numbers, index=series.index, dtype="float64")
     return frame
 
 
