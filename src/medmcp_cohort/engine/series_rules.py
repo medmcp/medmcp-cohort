@@ -1,0 +1,577 @@
+"""Rule-based labels for one imaging series: sequence and contrast.
+
+Pure string/number rules with no imaging dependency, so they are cheap to import
+and easy to test. Every label comes with an *evidence* string naming what matched;
+nothing is guessed silently and ``unknown`` is a normal outcome.
+
+Sequence labels are layered:
+
+1. an explicit BIDS suffix (``T1w``, ``FLAIR``, ``dwi`` ...),
+2. name rules over the series description, protocol name, sequence name or file
+   name (vendor and German terms included),
+3. acquisition parameters alone (TR/TE/TI), which only ever give a low-confidence
+   label.
+
+When a name-derived label disagrees with the acquisition parameters, or a BIDS
+suffix disagrees with the description, the label is kept but its confidence drops
+to ``low`` and the evidence says why.
+"""
+
+from __future__ import annotations
+
+import re
+from dataclasses import dataclass
+from typing import Final, Literal
+
+Confidence = Literal["high", "medium", "low"]
+Contrast = Literal["yes", "no", "unknown"]
+
+#: Closed vocabulary of the ``sequence`` column.
+SEQUENCE_LABELS: Final[tuple[str, ...]] = (
+    "T1",
+    "T2",
+    "FLAIR",
+    "PD",
+    "STIR",
+    "DWI",
+    "ADC",
+    "SWI",
+    "T2star",
+    "DIXON",
+    "perfusion",
+    "bold",
+    "fieldmap",
+    "angio",
+    "localizer",
+    "calibration",
+    "segmentation",
+    "CT",
+    "XR",
+    "PET",
+    "other",
+    "unknown",
+)
+
+#: Sequence labels that only exist for MR, used to infer a missing modality.
+MR_LABELS: Final[frozenset[str]] = frozenset(
+    {
+        "T1",
+        "T2",
+        "FLAIR",
+        "PD",
+        "STIR",
+        "DWI",
+        "ADC",
+        "SWI",
+        "T2star",
+        "DIXON",
+        "perfusion",
+        "bold",
+        "fieldmap",
+        "angio",
+    }
+)
+
+# Labels whose weighting can be cross-checked against TR/TE/TI.
+_WEIGHTED = frozenset({"T1", "T2", "FLAIR", "PD", "STIR"})
+
+_BIDS_SUFFIX: Final[dict[str, str]] = {
+    "t1w": "T1",
+    "t2w": "T2",
+    "flair": "FLAIR",
+    "pdw": "PD",
+    "pd": "PD",
+    "t2starw": "T2star",
+    "t2star": "T2star",
+    "swi": "SWI",
+    "dwi": "DWI",
+    "adc": "ADC",
+    "bold": "bold",
+    "sbref": "bold",
+    "asl": "perfusion",
+    "m0scan": "perfusion",
+    "angio": "angio",
+    "fieldmap": "fieldmap",
+    "phasediff": "fieldmap",
+    "phase1": "fieldmap",
+    "phase2": "fieldmap",
+    "magnitude": "fieldmap",
+    "magnitude1": "fieldmap",
+    "magnitude2": "fieldmap",
+    "epi": "fieldmap",
+    "unit1": "T1",
+    "mp2rage": "T1",
+    "inplanet1": "T1",
+    "inplanet2": "T2",
+    "pet": "PET",
+    "ct": "CT",
+    "dseg": "segmentation",
+    "probseg": "segmentation",
+    "mask": "segmentation",
+}
+
+_NON_MR_MODALITY: Final[dict[str, str]] = {
+    "CT": "CT",
+    "CR": "XR",
+    "DX": "XR",
+    "RF": "XR",
+    "XA": "XR",
+    "MG": "XR",
+    "PT": "PET",
+    "SEG": "segmentation",
+    "RTSTRUCT": "segmentation",
+}
+
+
+def _tok(pattern: str) -> re.Pattern[str]:
+    """Compile *pattern* so it only matches as a whole token (not inside a word)."""
+    return re.compile(rf"(?<![a-z0-9])(?:{pattern})(?![a-z])")
+
+
+_CAMEL = re.compile(r"(?<=[a-z])(?=[A-Z])")
+_SEPARATORS = re.compile(r"[^a-z0-9+*]+")
+
+
+def normalise(text: str) -> str:
+    """Lower-case *text* and turn separators into single spaces.
+
+    ``AddPost`` and ``sT1W`` are split at the lower-to-upper boundary first, so
+    vendor prefixes (Philips ``s``/``e``/``d``) and glued words become tokens.
+    ``+`` and ``*`` are kept because ``+C`` and ``T2*`` carry meaning.
+    """
+    return _SEPARATORS.sub(" ", _CAMEL.sub(" ", text).lower()).strip()
+
+
+@dataclass(frozen=True)
+class _Rule:
+    label: str
+    pattern: re.Pattern[str]
+    confidence: Confidence
+    note: str = ""
+
+
+# Order matters: the first matching rule names the series. More specific
+# contrasts come before the weighting they are built on (FLAIR and STIR before
+# T2, T2* before T2, localizers before everything).
+_NAME_RULES: Final[tuple[_Rule, ...]] = (
+    _Rule(
+        "localizer",
+        _tok(
+            r"localizer|localiser|locali[sz]ers|scout|topogram|topo|surview|survey|scano|"
+            r"scanogram|loc|3 ?pl(?:ane)? ?loc|tri ?plan(?:e|ar)"
+        ),
+        "high",
+    ),
+    _Rule(
+        "calibration",
+        _tok(r"calibration|calib|ref ?scan|sense ?ref|swip ref|coil ?survey|asset cal|prescan"),
+        "medium",
+    ),
+    _Rule("ADC", _tok(r"d?adc|e?adc|apparent diffusion"), "high"),
+    _Rule(
+        "DWI",
+        _tok(
+            r"[de]?dwi|diff|diffusion|dti|dki|hardi|trace|tracew|mddw|ep2d diff|resolve|"
+            r"b ?\d{3,4}"
+        ),
+        "high",
+    ),
+    _Rule(
+        "perfusion",
+        _tok(r"perf|perfusion|dsc|dce|asl|pcasl|pasl|cbf|cbv|mtt|ttp"),
+        "high",
+    ),
+    _Rule("bold", _tok(r"bold|fmri|rsfmri|rs fmri|resting state|rest\d*"), "medium"),
+    _Rule("fieldmap", _tok(r"field ?map|fmap|b0 ?map|gre field ?mapping"), "high"),
+    _Rule("angio", _tok(r"tof|mra|mrv|angio|angiography|venography"), "high"),
+    _Rule("SWI", _tok(r"swi|swan|susceptibility|venobold"), "high"),
+    _Rule(
+        "T2star",
+        re.compile(
+            r"(?<![a-z0-9])t2 ?(?:\*|star)|(?<![a-z0-9])(?:t2s|hemo|medic|merge|m ?ffe)(?![a-z])"
+        ),
+        "high",
+    ),
+    _Rule("FLAIR", _tok(r"flair|dark ?fluid|da ?fl"), "high"),
+    _Rule("STIR", _tok(r"stir"), "high"),
+    _Rule("PD", _tok(r"pd|pdw|proton ?density"), "high"),
+    _Rule("T1", re.compile(r"(?<![a-z0-9])t1(?![0-9])"), "high"),
+    _Rule("T2", re.compile(r"(?<![a-z0-9])t2(?![0-9])"), "high"),
+    _Rule(
+        "DIXON",
+        _tok(r"m ?dixon|dixon|mdix|ideal|water|fat ?only|in ?phase|opp(?:osed)? ?phase"),
+        "medium",
+    ),
+    _Rule(
+        "T1",
+        _tok(r"mp ?rage|mp2rage|bravo|fspgr|spgr|vibe|lava|thrive|tfl|flash|fl3d|stealth"),
+        "medium",
+        "vendor term",
+    ),
+    _Rule(
+        "T2",
+        _tok(r"fiesta|ciss|ci3d|drive|haste|fr ?fse|basg|cosmic|space|spc|cube|vista"),
+        "medium",
+        "vendor term",
+    ),
+    _Rule("CT", _tok(r"ct|cta"), "medium"),
+    _Rule("PET", _tok(r"pet|fdg"), "medium"),
+)
+
+# Only read from file names: in a DICOM description "seg" is usually a
+# readout-segmented sequence, not a segmentation.
+_SEGMENTATION = _tok(
+    r"seg|segmentation|dseg|probseg|lesionseg|mask|masks|consensus|ground ?truth|gt|"
+    r"labels?|labelmap|roi|annotation"
+)
+_TIRM = _tok(r"tirm")
+_T1_TOKEN = re.compile(r"(?<![a-z0-9])t1(?![0-9])")
+_T2_TOKEN = re.compile(r"(?<![a-z0-9])t2(?![0-9])")
+_DIXON_TOKEN = _tok(r"m ?dixon|dixon|mdix|water")
+
+
+@dataclass(frozen=True)
+class AcquisitionParams:
+    """Acquisition parameters used to cross-check a name-derived label.
+
+    Attributes:
+        tr_ms: Repetition time in milliseconds, if known.
+        te_ms: Echo time in milliseconds, if known.
+        ti_ms: Inversion time in milliseconds, if known (0 is treated as absent).
+        scanning_sequence: DICOM ScanningSequence (``SE``, ``GR``, ``IR``, ``EP``).
+        image_type: DICOM ImageType values, upper-case.
+        kernel: CT ConvolutionKernel, reported in the evidence only.
+    """
+
+    tr_ms: float | None = None
+    te_ms: float | None = None
+    ti_ms: float | None = None
+    scanning_sequence: str = ""
+    image_type: tuple[str, ...] = ()
+    kernel: str = ""
+
+
+@dataclass(frozen=True)
+class SequenceLabel:
+    """A sequence label with the reason it was given.
+
+    Attributes:
+        label: One of :data:`SEQUENCE_LABELS`.
+        evidence: What matched, in words a reader can check against the header.
+        confidence: ``high`` (explicit name or suffix), ``medium`` (vendor term),
+            ``low`` (parameters only, a conflict, or nothing matched).
+    """
+
+    label: str
+    evidence: str
+    confidence: Confidence
+
+
+def _fmt(value: float | None) -> str:
+    return "?" if value is None else f"{value:g}"
+
+
+def _spin_echo_regime(params: AcquisitionParams) -> bool:
+    """True when TR/TE can be read as spin-echo weighting.
+
+    Gradient-echo and steady-state sequences (TR of a few ms, or ScanningSequence
+    ``GR`` without ``SE``/``IR``) get their contrast from the flip angle, and EPI
+    is diffusion, perfusion or fMRI, so neither is classified from TR/TE here.
+    """
+    if params.tr_ms is None or params.te_ms is None:
+        return False
+    scanning = params.scanning_sequence.upper()
+    if "EP" in scanning:
+        return False
+    if "GR" in scanning and "SE" not in scanning and "IR" not in scanning:
+        return False
+    return params.tr_ms >= 100
+
+
+def parameter_class(params: AcquisitionParams) -> tuple[str, str] | None:
+    """Name the weighting TR/TE/TI point to, or None when they do not decide it.
+
+    Only clear regions are named; the wide grey zone between them stays None.
+
+    Args:
+        params: The acquisition parameters of the series.
+
+    Returns:
+        ``(label, reason)`` or None.
+    """
+    if not _spin_echo_regime(params):
+        return None
+    tr, te, ti = params.tr_ms, params.te_ms, params.ti_ms or None
+    assert tr is not None and te is not None
+    values = f"TR={_fmt(tr)} TE={_fmt(te)}" + (f" TI={_fmt(ti)}" if ti else "")
+    if ti is not None and ti >= 1500 and te >= 60:
+        return "FLAIR", f"{values} (long TI, long TE)"
+    if ti is not None and 80 <= ti <= 300 and tr >= 1500:
+        return "STIR", f"{values} (short TI)"
+    if te >= 70 and tr >= 1500:
+        return "T2", f"{values} (long TR, long TE)"
+    if te <= 30 and 250 <= tr <= 1200:
+        return "T1", f"{values} (short TR, short TE)"
+    if te <= 50 and tr >= 1500 and ti is None:
+        return "PD", f"{values} (long TR, short TE)"
+    return None
+
+
+def _conflict(label: str, params: AcquisitionParams) -> str | None:
+    """Explain why TR/TE/TI contradict *label*, or None when they do not."""
+    if label not in _WEIGHTED or not _spin_echo_regime(params):
+        return None
+    tr, te, ti = params.tr_ms, params.te_ms, params.ti_ms or None
+    assert tr is not None and te is not None
+    if label == "T1" and te >= 70 and tr >= 1500:
+        return f"TR={_fmt(tr)} TE={_fmt(te)} suggest T2 weighting"
+    if label == "T2" and te <= 30:
+        return f"TE={_fmt(te)} is short for T2 weighting"
+    if label == "PD" and te >= 70:
+        return f"TE={_fmt(te)} is long for PD weighting"
+    if label == "FLAIR" and ti is not None and ti < 1200:
+        return f"TI={_fmt(ti)} is short for a fluid-suppressed FLAIR"
+    if label == "STIR" and ti is not None and ti > 400:
+        return f"TI={_fmt(ti)} is long for STIR"
+    return None
+
+
+def _name_label(text: str, params: AcquisitionParams, *, is_filename: bool) -> SequenceLabel | None:
+    """Apply the name rules to one normalised text."""
+    if is_filename:
+        mask = _SEGMENTATION.search(text)
+        if mask is not None:
+            return SequenceLabel("segmentation", f"'{mask.group(0)}'", "high")
+    if _TIRM.search(text) and not re.search(r"dark ?fluid|flair|stir", text):
+        # "tirm" is an inversion-recovery readout: FLAIR with a long TI, STIR with
+        # a short one. Without TI the name alone does not decide it.
+        ti = params.ti_ms or None
+        if ti is not None and ti >= 1500:
+            return SequenceLabel("FLAIR", f"'tirm' with TI={_fmt(ti)}", "high")
+        if ti is not None and ti <= 300:
+            return SequenceLabel("STIR", f"'tirm' with TI={_fmt(ti)}", "high")
+        return SequenceLabel(
+            "unknown", "'tirm' without a usable TI: FLAIR or STIR, cannot tell", "low"
+        )
+    for rule in _NAME_RULES:
+        match = rule.pattern.search(text)
+        if match is None:
+            continue
+        label, confidence = rule.label, rule.confidence
+        note = f" ({rule.note})" if rule.note else ""
+        evidence = f"'{match.group(0).strip()}'{note}"
+        if label == "FLAIR" and _T1_TOKEN.search(text) and not _T2_TOKEN.search(text):
+            return SequenceLabel(
+                "T1", f"{evidence} with 't1': T1-weighted FLAIR, not a T2 FLAIR", "medium"
+            )
+        if label in {"T1", "T2"}:
+            dixon = _DIXON_TOKEN.search(text)
+            if dixon is not None:
+                evidence += f", Dixon image ('{dixon.group(0)}')"
+        return SequenceLabel(label, evidence, confidence)
+    return None
+
+
+def classify_sequence(
+    texts: list[tuple[str, str]],
+    *,
+    modality: str = "",
+    bids_suffix: str = "",
+    params: AcquisitionParams | None = None,
+) -> SequenceLabel:
+    """Label one series with a sequence, the evidence for it and a confidence.
+
+    Args:
+        texts: ``(source, text)`` pairs in order of trust, e.g.
+            ``[("description", "t2_tirm_tra_dark-fluid"), ("filename", "...")]``.
+            The first text that yields a label wins.
+        modality: DICOM modality (``MR``, ``CT``, ``CR`` ...) or empty when unknown.
+        bids_suffix: BIDS suffix of the file (``T1w``, ``FLAIR`` ...) or empty.
+        params: Acquisition parameters for the cross-check.
+
+    Returns:
+        The label; ``unknown`` with low confidence when nothing matched.
+    """
+    params = params or AcquisitionParams()
+    modality = modality.upper()
+    named: SequenceLabel | None = None
+    named_source = ""
+    for source, raw in texts:
+        text = normalise(raw)
+        if not text:
+            continue
+        found = _name_label(text, params, is_filename=source == "filename")
+        if found is not None:
+            named, named_source = found, f"{source} '{raw.strip()}'"
+            break
+
+    image_type = {value.upper() for value in params.image_type}
+    if "LOCALIZER" in image_type:
+        return SequenceLabel("localizer", "ImageType contains LOCALIZER", "high")
+
+    if modality in _NON_MR_MODALITY:
+        label = _NON_MR_MODALITY[modality]
+        evidence = f"modality {modality}"
+        # Only a CT description names a scout; "Bone Survey" on a radiograph does not.
+        scout = modality == "CT" and named_source.startswith("description")
+        if scout and named is not None and named.label == "localizer":
+            return SequenceLabel(
+                "localizer", f"{evidence}; {named.evidence} in {named_source}", "high"
+            )
+        if params.kernel:
+            evidence += f", kernel {params.kernel}"
+        return SequenceLabel(label, evidence, "high")
+    if modality and modality != "MR":
+        return SequenceLabel("other", f"modality {modality} has no sequence rules", "high")
+
+    suffix_label = _BIDS_SUFFIX.get(bids_suffix.lower())
+    if suffix_label is not None:
+        evidence = f"BIDS suffix '{bids_suffix}'"
+        confidence: Confidence = "high"
+        disagrees = (
+            named is not None
+            and named.label not in {suffix_label, "unknown"}
+            and named_source.startswith(("description", "protocol"))
+        )
+        if disagrees and named is not None:
+            evidence += f", but {named_source} suggests {named.label} ({named.evidence})"
+            confidence = "low"
+        conflict = _conflict(suffix_label, params)
+        if conflict is not None:
+            evidence += f", but {conflict}"
+            confidence = "low"
+        return SequenceLabel(suffix_label, evidence, confidence)
+
+    if named is None:
+        if image_type & {"ADC", "EADC", "ADC_UNSPECIFIED", "EADC_UNSPECIFIED"}:
+            return SequenceLabel("ADC", "ImageType contains ADC", "medium")
+        if "DIFFUSION" in image_type:
+            return SequenceLabel("DWI", "ImageType contains DIFFUSION", "medium")
+        if "PERFUSION" in image_type:
+            return SequenceLabel("perfusion", "ImageType contains PERFUSION", "medium")
+        guess = parameter_class(params)
+        if guess is not None:
+            return SequenceLabel(guess[0], f"parameters only: {guess[1]}; no name matched", "low")
+        described = "; ".join(f"{source} '{raw.strip()}'" for source, raw in texts if raw.strip())
+        return SequenceLabel("unknown", f"no rule matched {described or 'an empty name'}", "low")
+
+    if named.label == "DWI" and image_type & {
+        "ADC",
+        "EADC",
+        "ADC_UNSPECIFIED",
+        "EADC_UNSPECIFIED",
+    }:
+        return SequenceLabel(
+            "ADC", f"ImageType contains ADC; {named.evidence} in {named_source}", "high"
+        )
+
+    evidence = f"{named.evidence} in {named_source}"
+    confidence = named.confidence
+    conflict = _conflict(named.label, params)
+    if conflict is not None:
+        return SequenceLabel(named.label, f"{evidence}, but {conflict}", "low")
+    agreeing = parameter_class(params)
+    if agreeing is not None and agreeing[0] == named.label:
+        evidence += f"; {agreeing[1]}"
+        if confidence == "medium":
+            confidence = "high"
+    return SequenceLabel(named.label, evidence, confidence)
+
+
+# --------------------------------------------------------------------------- #
+# Contrast agent
+# --------------------------------------------------------------------------- #
+
+_NEGATED = re.compile(
+    r"(?<![a-z])(?:ohne|without|w o|wo|no|non)\s*(?:km|contrast|kontrastmittel|gad\w*|gd)(?![a-z])"
+)
+_NO_AGENT_VALUES = frozenset({"", "none", "no", "n", "na", "n a", "0", "nil", "null", "off"})
+_YES_RULES: Final[tuple[tuple[re.Pattern[str], str], ...]] = (
+    (re.compile(r"\+ ?c(?![a-z])|(?<![a-z0-9])c ?\+"), "+C"),
+    (re.compile(r"(?<![a-z])post(?! ?(?:op|proc|surg|erior))(?![a-z])"), "post"),
+    (re.compile(r"(?<![a-z])post ?(?:contrast|gad\w*|gd|km)"), "post contrast"),
+    (
+        re.compile(
+            r"(?<![a-z])(?:gad|gd|gado\w*|dotarem|gadovist|magnevist|prohance|multihance|"
+            r"omniscan|clariscan)(?![a-z])"
+        ),
+        "gadolinium agent",
+    ),
+    (re.compile(r"(?<![a-z])(?:km|kontrastmittel)(?![a-z])"), "KM"),
+    (re.compile(r"(?<![a-z])ce(?![a-z])"), "CE"),
+    (re.compile(r"(?<![a-z0-9])t1w?(?:c|ce|gd|km|ks)(?![a-z])"), "T1 contrast suffix"),
+    (
+        re.compile(r"(?<![a-z])(?:with|w|mit|nach) (?:contrast|km|gad\w*|gd)(?![a-z])"),
+        "with contrast",
+    ),
+    (re.compile(r"(?<![a-z])contrast ?enhanced(?![a-z])"), "contrast enhanced"),
+)
+_NO_RULES: Final[tuple[tuple[re.Pattern[str], str], ...]] = (
+    (
+        re.compile(
+            r"(?<![a-z])pre(?: ?contrast| ?gad\w*| ?km)?(?! ?(?:proc|op|surg|scan))(?![a-z])"
+        ),
+        "pre",
+    ),
+    (re.compile(r"(?<![a-z])nativ(?:e)?(?![a-z])"), "nativ"),
+    (re.compile(r"(?<![a-z])(?:unenhanced|non ?enhanced|plain)(?![a-z])"), "unenhanced"),
+)
+_KEYWORD_MODALITIES = frozenset({"", "MR", "CT"})
+
+
+def classify_contrast(
+    texts: list[tuple[str, str]],
+    *,
+    modality: str = "",
+    sequence: str = "",
+    ce_entity: str = "",
+    agent: str | None = None,
+) -> tuple[Contrast, str]:
+    """Decide whether a contrast agent was given: yes, no or unknown.
+
+    A missing ``ContrastBolusAgent`` never means "no": many scanners leave the tag
+    empty on enhanced series, so absence of evidence stays ``unknown``.
+
+    Args:
+        texts: ``(source, text)`` pairs to search for keywords.
+        modality: DICOM modality; keywords are only read for MR and CT.
+        sequence: The series' sequence label; perfusion and localizer names are
+            not read for keywords ("pre" in a perfusion name is a preload bolus).
+        ce_entity: Value of the BIDS ``ce-`` entity, if present.
+        agent: The ContrastBolusAgent value, or None when the tag is absent.
+
+    Returns:
+        ``(contrast, evidence)``.
+    """
+    if ce_entity:
+        return "yes", f"BIDS entity ce-{ce_entity}"
+    if agent is not None:
+        cleaned = normalise(agent)
+        if cleaned not in _NO_AGENT_VALUES:
+            return "yes", f"ContrastBolusAgent '{agent.strip()}'"
+    if modality.upper() not in _KEYWORD_MODALITIES or sequence in {
+        "perfusion",
+        "localizer",
+        "calibration",
+        "segmentation",
+    }:
+        return "unknown", "no contrast tag; name not read for this series type"
+    for source, raw in texts:
+        text = normalise(raw)
+        if not text:
+            continue
+        where = f"{source} '{raw.strip()}'"
+        negated = _NEGATED.search(text)
+        if negated is not None:
+            return "no", f"'{negated.group(0)}' in {where} (medium confidence)"
+        yes = next((name for pattern, name in _YES_RULES if pattern.search(text)), None)
+        no = next((name for pattern, name in _NO_RULES if pattern.search(text)), None)
+        if yes is not None and no is not None:
+            return "unknown", f"both '{yes}' and '{no}' in {where}"
+        if yes is not None:
+            return "yes", f"keyword '{yes}' in {where} (medium confidence)"
+        if no is not None:
+            return "no", f"keyword '{no}' in {where} (medium confidence)"
+    if agent is not None and normalise(agent) in _NO_AGENT_VALUES - {""}:
+        return "no", f"ContrastBolusAgent '{agent.strip()}' (medium confidence)"
+    return "unknown", "no contrast tag, entity or keyword; a missing tag does not mean no contrast"
