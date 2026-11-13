@@ -5,8 +5,6 @@ from __future__ import annotations
 from pathlib import Path
 from typing import Literal, TypedDict
 
-from medmcp_cohort.engine import fit_survival, load_anndata, save_table
-
 
 class SurvivalResult(TypedDict):
     """Result of a survival analysis.
@@ -56,6 +54,10 @@ def survival(
     Returns:
         A :class:`SurvivalResult`.
     """
+    # Imported here, not at module scope: this pulls in ehrapy/anndata/pandas, and
+    # importing it eagerly makes every stack-discovery handshake pay the full cost.
+    from medmcp_cohort.engine import fit_survival, load_anndata, save_table
+
     adata = load_anndata(anndata_path)
     summary, meta = fit_survival(
         adata, duration=duration, event=event, model=model, covariates=covariates, groups=groups
