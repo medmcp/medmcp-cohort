@@ -1,0 +1,942 @@
+"""Find discrepancies in an indexed dataset: one row per finding.
+
+Works on the series index (and the index's own problem list) only; every field
+it needs was stored by ``build_series_index``, so no image or sidecar is read
+again. Each rule compares two sources that should agree — a name and a header,
+two sessions of one person, a series and the rest of its protocol — and reports
+both values. Nothing is corrected and nothing is chosen.
+
+An unknown value is never a finding by itself: a rule only fires when both
+sides it compares are known.
+
+Severity:
+
+- ``error`` — two headers contradict each other about identity or geometry
+  (patient id, sex, age, NIfTI vs its sidecar, qform vs sform). Results built
+  on such a series may be wrong.
+- ``warning`` — a label, date or series probably needs a human look: a name
+  that contradicts the image header, sessions out of order or on one date,
+  missing instances, mixed geometry in one series, duplicates, a sequence most
+  sessions have but this one lacks.
+- ``info`` — differences that are often legitimate: protocol outliers,
+  placeholder dates, an empty contrast tag, missing or orphaned sidecars, empty
+  folders.
+
+Statistics are limited to pandas medians and modes against a stated tolerance.
+"""
+
+from __future__ import annotations
+
+import re
+from collections.abc import Iterable
+from dataclasses import dataclass, field
+from itertools import pairwise
+from pathlib import Path
+from typing import Any, Final, Literal, cast
+
+import pandas as pd
+
+from medmcp_cohort.engine.dataset_index import EMPTY_TAG, col, natural_key, natural_rank, rows
+from medmcp_cohort.engine.series_rules import (
+    AcquisitionParams,
+    classify_contrast,
+    classify_sequence,
+    normalise,
+    parameter_conflict,
+)
+
+Severity = Literal["error", "warning", "info"]
+#: One index row as a plain mapping (pandas row Series are too loosely typed).
+Row = dict[str, Any]
+
+FINDING_COLUMNS: Final = (
+    "severity",
+    "kind",
+    "subject_id",
+    "session_id",
+    "series",
+    "path",
+    "what",
+    "value_a",
+    "value_b",
+    "action",
+)
+SEVERITY_ORDER: Final[dict[str, int]] = {"error": 0, "warning": 1, "info": 2}
+
+#: Smallest group of series a protocol comparison is made in.
+MIN_PROTOCOL_GROUP: Final = 5
+#: Share of a group that may differ before differences count as drift, not outliers.
+MAX_OUTLIER_SHARE: Final = 0.2
+#: Share of sessions that must hold a sequence before its absence is reported.
+MIN_SESSION_SHARE: Final = 0.8
+#: Sessions needed before missing sequences are reported at all.
+MIN_SESSIONS_FOR_COMPLETENESS: Final = 5
+#: Stacks whose centres lie further apart than this cover different anatomy.
+DUPLICATE_CENTER_MM: Final = 10.0
+#: Share of rows whose folder name must match the header id before the layout
+#: counts as "folder = patient" and mismatches are reported.
+MIN_ID_LAYOUT_MATCH: Final = 0.8
+
+# Numeric protocol fields: (label, unit, relative tolerance, absolute tolerance).
+_PROTOCOL_NUMERIC: Final[dict[str, tuple[str, str, float, float]]] = {
+    "in_plane_mm": ("in-plane voxel size", "mm", 0.25, 0.15),
+    "slice_thickness_mm": ("slice thickness", "mm", 0.25, 0.5),
+    "tr_ms": ("TR", "ms", 0.30, 2.0),
+    "te_ms": ("TE", "ms", 0.30, 3.0),
+}
+_PROTOCOL_CATEGORICAL: Final[dict[str, str]] = {
+    "matrix": "matrix",
+    "field_strength_t": "field strength",
+}
+_NOT_COMPARED: Final = frozenset(
+    {"unknown", "other", "localizer", "calibration", "segmentation", "XR"}
+)
+_DIXON_COMPATIBLE: Final = frozenset({"T1", "T2", "PD", "DIXON"})
+_NO_AGENT: Final = frozenset({"none", "no", "off", "0", "n a", "na"})
+_ANONYMISED = re.compile(r"anon|unknown|removed|deident|^0+$|^x+$", re.IGNORECASE)
+
+_PLANE_WORDS: Final[dict[str, re.Pattern[str]]] = {
+    "axial": re.compile(r"(?<![a-z])(?:ax|axial|tra|trans|transversal|transverse)(?![a-z])"),
+    "coronal": re.compile(r"(?<![a-z])(?:cor|coronal|koronar)(?![a-z])"),
+    "sagittal": re.compile(r"(?<![a-z])(?:sag|sagittal|sagital)(?![a-z])"),
+}
+_ACQ_ENTITY = re.compile(r"_acq-([A-Za-z0-9]+)")
+_CE_ENTITY = re.compile(r"_ce-([A-Za-z0-9]+)")
+
+# Body regions named by BodyPartExamined and by descriptions.
+_REGION_WORDS: Final[dict[str, re.Pattern[str]]] = {
+    "head": re.compile(
+        r"(?<![a-z])(?:head|brain|skull|cranial|cerebral|iac|iams|schaedel|kopf)(?![a-z])"
+    ),
+    "cervical": re.compile(r"(?<![a-z])(?:c ?spine|cspine|csp|cervical|hws|neck)(?![a-z])"),
+    "thoracic": re.compile(r"(?<![a-z])(?:t ?spine|tspine|tsp|thoracic spine|bws)(?![a-z])"),
+    "lumbar": re.compile(r"(?<![a-z])(?:l ?spine|lspine|lsp|lumbar|lws)(?![a-z])"),
+    "chest": re.compile(r"(?<![a-z])(?:chest|thorax|lung|lungs)(?![a-z])"),
+    "abdomen": re.compile(r"(?<![a-z])(?:abdomen|abd|liver|kidney|abdominal)(?![a-z])"),
+    "pelvis": re.compile(r"(?<![a-z])(?:pelvis|hip|hips|becken|prostate)(?![a-z])"),
+    "extremity": re.compile(
+        r"(?<![a-z])(?:knee|ankle|foot|feet|shoulder|elbow|wrist|hand)(?![a-z])"
+    ),
+}
+# Neighbouring regions: a series may show both, so a mismatch there is not obvious.
+_ADJACENT: Final = frozenset(
+    frozenset(pair)
+    for pair in (
+        ("head", "cervical"),
+        ("cervical", "thoracic"),
+        ("thoracic", "lumbar"),
+        ("lumbar", "pelvis"),
+        ("thoracic", "chest"),
+        ("chest", "abdomen"),
+        ("abdomen", "pelvis"),
+        ("lumbar", "abdomen"),
+    )
+)
+
+_ACTIONS: Final[dict[str, str]] = {
+    "sequence_name_vs_content": (
+        "Open the series and decide which label is right; rename or relabel it."
+    ),
+    "plane_name_vs_orientation": (
+        "Check the orientation in a viewer; the plane column follows the header geometry."
+    ),
+    "contrast_name_vs_tag": (
+        "Confirm with the protocol whether contrast was given; the contrast column "
+        "follows the evidence shown."
+    ),
+    "body_part_vs_description": (
+        "Check which body region the series shows; one of the two fields is wrong."
+    ),
+    "subject_id_vs_header": "Confirm which person this series belongs to before using it.",
+    "session_order_vs_dates": (
+        "Renumber the sessions or correct the dates; session_index follows the dates."
+    ),
+    "same_date_sessions": "Check whether these are one visit split in two folders.",
+    "sex_differs": "Check which value is right; the series may belong to different people.",
+    "age_backwards": (
+        "Check the dates and the age fields; the series may belong to different people."
+    ),
+    "placeholder_date": "Take the visit date from the clinical table, or ask who holds it.",
+    "protocol_outlier": "Decide whether this series may be pooled with the others of its protocol.",
+    "missing_sequence": "Check whether the scan was not acquired or not exported.",
+    "image_without_sidecar": (
+        "Re-export the series with its JSON sidecar (dcm2niix -b y) if dates or "
+        "parameters are needed."
+    ),
+    "sidecar_without_image": "Find the missing image or remove the orphaned sidecar.",
+    "empty_folder": "Check whether data is missing from this folder.",
+    "missing_instances": (
+        "Re-export the series; images are missing between the first and last instance."
+    ),
+    "mixed_orientation": (
+        "Check whether the series holds several stacks; split it before 3D processing."
+    ),
+    "irregular_slice_spacing": (
+        "Check for gaps or several stacks; resampling will interpolate across them."
+    ),
+    "duplicate_series": "Decide which copy to keep; nothing was removed.",
+    "nifti_vs_sidecar": (
+        "The NIfTI and its sidecar disagree; re-convert from DICOM or correct the sidecar."
+    ),
+    "qform_sform_mismatch": (
+        "The two NIfTI affines disagree; tools may place the image differently."
+    ),
+}
+
+
+@dataclass
+class CheckResult:
+    """Findings of :func:`check_index`.
+
+    Attributes:
+        findings: One row per finding, columns :data:`FINDING_COLUMNS`, sorted
+            by severity.
+        protocol_notes: One sentence per sequence group whose protocol varies
+            too much for single outliers (drift, several vendors ...).
+        n_series_checked: Series in the (filtered) index.
+    """
+
+    findings: pd.DataFrame
+    protocol_notes: list[str] = field(default_factory=lambda: [])
+    n_series_checked: int = 0
+
+
+class _Collector:
+    """Accumulates findings as plain records."""
+
+    def __init__(self) -> None:
+        self.records: list[dict[str, object]] = []
+
+    def add(
+        self,
+        severity: Severity,
+        kind: str,
+        what: str,
+        *,
+        row: Row | None = None,
+        subject: object = "",
+        session: object = "",
+        series: object = "",
+        path: object = "",
+        value_a: object = "",
+        value_b: object = "",
+    ) -> None:
+        if row is not None:
+            subject, session = row["subject_id"], row["session_id"]
+            series = row["series_description"] or Path(str(row["path"])).name
+            path = row["path"]
+        self.records.append(
+            {
+                "severity": severity,
+                "kind": kind,
+                "subject_id": subject,
+                "session_id": session,
+                "series": series,
+                "path": path,
+                "what": what,
+                "value_a": value_a,
+                "value_b": value_b,
+                "action": _ACTIONS.get(kind, ""),
+            }
+        )
+
+
+def _each(frame: pd.DataFrame) -> Iterable[Row]:
+    return cast("list[Row]", frame.to_dict("records"))
+
+
+def _images(frame: pd.DataFrame) -> pd.DataFrame:
+    """Anatomical image series: no localizers, masks or non-image objects."""
+    return rows(frame, (col(frame, "object_kind") == "image") & ~col(frame, "is_localizer"))
+
+
+def _params(row: Row) -> AcquisitionParams:
+    def number(key: str) -> float | None:
+        value = row[key]
+        return None if pd.isna(value) else float(value)
+
+    return AcquisitionParams(
+        tr_ms=number("tr_ms"),
+        te_ms=number("te_ms"),
+        ti_ms=number("ti_ms"),
+        scanning_sequence=str(row["scanning_sequence"]),
+    )
+
+
+def _compatible(a: str, b: str) -> bool:
+    return a == b or ({a, b} <= _DIXON_COMPATIBLE and "DIXON" in {a, b})
+
+
+# --------------------------------------------------------------------------- #
+# Name vs content
+# --------------------------------------------------------------------------- #
+
+
+def _name_label(row: Row) -> tuple[str, str]:
+    """Sequence named by the file or series name alone, and where it came from."""
+    if row["input_kind"] == "dicom":
+        texts = [("description", str(row["series_description"]))]
+        if not row["series_description"]:
+            texts.append(("protocol", str(row["protocol_name"])))
+        label = classify_sequence(texts, modality="MR").label
+        return label, f"series description '{row['series_description'] or row['protocol_name']}'"
+    if row["bids_suffix"]:
+        return classify_sequence([], bids_suffix=str(row["bids_suffix"])).label, (
+            f"BIDS suffix '{row['bids_suffix']}'"
+        )
+    if row["name_text"]:
+        label = classify_sequence([("filename", str(row["name_text"]))]).label
+        return label, f"file name '{row['name_text']}'"
+    return "unknown", ""
+
+
+def _check_sequence_names(images: pd.DataFrame, out: _Collector) -> None:
+    mr = rows(images, col(images, "modality").isin(["MR", ""]))
+    for row in _each(mr):
+        name, source = _name_label(row)
+        if name in _NOT_COMPARED:
+            continue
+        params = _params(row)
+        reasons: list[str] = []
+        content: list[str] = []
+        if row["input_kind"] != "dicom" and row["series_description"]:
+            described = classify_sequence(
+                [("description", str(row["series_description"]))], modality="MR", params=params
+            ).label
+            if described not in _NOT_COMPARED and not _compatible(name, described):
+                reasons.append(f"SeriesDescription '{row['series_description']}' says {described}")
+                content.append(described)
+        conflict = parameter_conflict(name, params)
+        if conflict is not None:
+            reasons.append(conflict)
+            content.append(conflict)
+        if reasons:
+            out.add(
+                "warning",
+                "sequence_name_vs_content",
+                f"{source} says {name}, but " + "; ".join(reasons),
+                row=row,
+                value_a=name,
+                value_b="; ".join(content),
+            )
+
+
+def _named_planes(row: Row) -> set[str]:
+    texts = [str(row["series_description"]), str(row["name_text"])]
+    entity = _ACQ_ENTITY.search(Path(str(row["path"])).name)
+    if entity is not None:
+        texts.append(entity.group(1))
+    text = normalise(" ".join(texts))
+    return {plane for plane, pattern in _PLANE_WORDS.items() if pattern.search(text)}
+
+
+def _check_plane_names(images: pd.DataFrame, out: _Collector) -> None:
+    for row in _each(images):
+        plane = str(row["plane"])
+        if plane not in {"axial", "coronal", "sagittal", "oblique"}:
+            continue
+        named = _named_planes(row)
+        if len(named) != 1:
+            continue
+        said = next(iter(named))
+        actual = str(row["plane_nearest"]) if plane == "oblique" else plane
+        if actual == said:
+            continue
+        geometry = (
+            f"oblique ({row['obliquity_deg']}° off), nearest plane {actual}"
+            if plane == "oblique"
+            else f"{plane} ({row['obliquity_deg']}° off)"
+            if not pd.isna(row["obliquity_deg"]) and row["obliquity_deg"] != ""
+            else plane
+        )
+        out.add(
+            "warning",
+            "plane_name_vs_orientation",
+            f"name says {said}, image orientation says {geometry}",
+            row=row,
+            value_a=said,
+            value_b=plane,
+        )
+
+
+def _check_contrast_names(images: pd.DataFrame, out: _Collector) -> None:
+    for row in _each(images):
+        agent = str(row["contrast_agent"])
+        if not agent:
+            continue  # tag absent: nothing to compare with
+        entity = _CE_ENTITY.search(Path(str(row["path"])).name)
+        texts = [("description", str(row["series_description"]))]
+        if not row["series_description"]:
+            texts += [("protocol", str(row["protocol_name"])), ("filename", str(row["name_text"]))]
+        named, evidence = classify_contrast(
+            texts,
+            modality=str(row["modality"]),
+            sequence=str(row["sequence"]),
+            ce_entity=entity.group(1) if entity else "",
+        )
+        empty = agent == EMPTY_TAG
+        says_none = normalise(agent) in _NO_AGENT
+        if named == "yes" and (empty or says_none):
+            out.add(
+                "info" if empty else "warning",
+                "contrast_name_vs_tag",
+                f"name says contrast ({evidence}), but ContrastBolusAgent is "
+                + ("present and empty" if empty else f"'{agent}'"),
+                row=row,
+                value_a="contrast",
+                value_b=agent,
+            )
+        elif named == "no" and not empty and not says_none:
+            out.add(
+                "warning",
+                "contrast_name_vs_tag",
+                f"name says no contrast ({evidence}), but ContrastBolusAgent is '{agent}'",
+                row=row,
+                value_a="no contrast",
+                value_b=agent,
+            )
+
+
+def _region(text: str) -> str | None:
+    found = {name for name, pattern in _REGION_WORDS.items() if pattern.search(normalise(text))}
+    return next(iter(found)) if len(found) == 1 else None
+
+
+def _check_body_part(images: pd.DataFrame, out: _Collector) -> None:
+    for row in _each(rows(images, col(images, "body_part") != "")):
+        tagged = _region(str(row["body_part"]))
+        described = _region(f"{row['series_description']} {row['protocol_name']}")
+        if tagged is None or described is None or tagged == described:
+            continue
+        if frozenset({tagged, described}) in _ADJACENT:
+            continue
+        out.add(
+            "warning",
+            "body_part_vs_description",
+            f"BodyPartExamined '{row['body_part']}' ({tagged}) vs description "
+            f"'{row['series_description']}' ({described})",
+            row=row,
+            value_a=row["body_part"],
+            value_b=row["series_description"],
+        )
+
+
+# --------------------------------------------------------------------------- #
+# Identity and dates
+# --------------------------------------------------------------------------- #
+
+
+def _id_key(text: object) -> str:
+    value = str(text).strip().lower()
+    value = value.removeprefix("sub-")
+    return re.sub(r"[^a-z0-9]", "", value)
+
+
+def _check_subject_ids(frame: pd.DataFrame, dataset_dir: Path | None, out: _Collector) -> None:
+    """Compare the folder-derived subject with the PatientID in the header."""
+    usable = rows(
+        frame,
+        (col(frame, "header_patient_id") != "")
+        & ~col(frame, "header_patient_id").str.contains(_ANONYMISED),
+    )
+    if usable.empty:
+        return
+    # A header value shared by several subjects is a placeholder, not an id.
+    owners = cast("pd.Series", usable.groupby("header_patient_id")["subject_id"].nunique())
+    shared = {str(key) for key, count in owners.items() if int(count) >= 3}
+    usable = rows(usable, ~col(usable, "header_patient_id").isin(list(shared)))
+    candidates: list[tuple[str, pd.Series]] = []
+    nifti = rows(usable, col(usable, "input_kind") != "dicom")
+    if len(nifti):
+        folder = col(nifti, "subject_id").str.split("/").str[-1]
+        candidates.append(("nifti", folder))
+    dicom = rows(usable, col(usable, "input_kind") == "dicom")
+    if len(dicom) and dataset_dir is not None:
+        root = dataset_dir
+        parts = [_relative_parts(str(path), root) for path in col(dicom, "path")]
+        best: pd.Series | None = None
+        best_rate = 0.0
+        for depth in (0, 1, 2):
+            folder = pd.Series(
+                [items[depth] if len(items) > depth else "" for items in parts], index=dicom.index
+            )
+            rate = float(
+                (folder.map(_id_key) == col(dicom, "header_patient_id").map(_id_key)).mean()
+            )
+            if rate > best_rate:
+                best, best_rate = folder, rate
+        if best is not None:
+            candidates.append(("dicom", best))
+    for kind, folder in candidates:
+        part = rows(usable, col(usable, "input_kind") != "dicom") if kind == "nifti" else dicom
+        match = folder.map(_id_key) == col(part, "header_patient_id").map(_id_key)
+        if len(part) < 3 or float(match.mean()) < MIN_ID_LAYOUT_MATCH:
+            continue  # folder names are not patient ids in this layout
+        wrong = rows(part.assign(_folder=folder), ~match)
+        for key, group in wrong.groupby(["subject_id", "session_id", "header_patient_id"]):
+            subject, session, header = cast("tuple[str, str, str]", key)
+            first = group.iloc[0]
+            out.add(
+                "error",
+                "subject_id_vs_header",
+                f"folder says subject '{first['_folder']}', PatientID in the "
+                f"{'sidecar' if kind == 'nifti' else 'DICOM header'} is '{header}' "
+                f"({len(group)} series)",
+                subject=subject,
+                session=session,
+                series=first["series_description"] or Path(str(first["path"])).name,
+                path=first["path"],
+                value_a=first["_folder"],
+                value_b=header,
+            )
+
+
+def _relative_parts(path: str, root: Path) -> tuple[str, ...]:
+    try:
+        return Path(path).relative_to(root).parts
+    except ValueError:
+        return Path(path).parts
+
+
+def _distinct_values(values: pd.Series) -> list[str]:
+    return sorted({str(value) for value in values if str(value)})
+
+
+def _sessions(frame: pd.DataFrame) -> pd.DataFrame:
+    """One row per subject-session with its date, label rank, sex and age values."""
+    assigned = rows(frame, col(frame, "session_id") != "")
+    table = (
+        assigned.groupby(["subject_id", "session_id"], sort=False)
+        .agg(
+            input_kind=("input_kind", "first"),
+            session_date=("session_date", "first"),
+            sexes=("sex", _distinct_values),
+            age=("age_at_scan", "min"),
+        )
+        .reset_index()
+    )
+    table["_label_rank"] = natural_rank(col(table, "session_id"))
+    return table
+
+
+def _check_dates(frame: pd.DataFrame, out: _Collector) -> None:
+    sessions = _sessions(frame)
+    for subject, group in sessions.groupby("subject_id", sort=False):
+        labelled = rows(group, col(group, "input_kind") != "dicom")
+        dated = rows(labelled, col(labelled, "session_date") != "")
+        if len(dated) >= 2:
+            records = dated.sort_values("_label_rank", kind="stable").to_dict("records")
+            for earlier, later in pairwise(records):
+                if str(later["session_date"]) < str(earlier["session_date"]):
+                    out.add(
+                        "warning",
+                        "session_order_vs_dates",
+                        f"{earlier['session_id']} is dated {earlier['session_date']}, after "
+                        f"{later['session_id']} dated {later['session_date']}",
+                        subject=subject,
+                        session=f"{earlier['session_id']}, {later['session_id']}",
+                        value_a=f"{earlier['session_id']}={earlier['session_date']}",
+                        value_b=f"{later['session_id']}={later['session_date']}",
+                    )
+            repeated = dated[dated.duplicated("session_date", keep=False)]
+            for date, same in repeated.groupby("session_date"):
+                names = ", ".join(sorted(map(str, same["session_id"]), key=natural_key))
+                out.add(
+                    "warning",
+                    "same_date_sessions",
+                    f"sessions {names} are all dated {date}",
+                    subject=subject,
+                    session=names,
+                    value_a=names,
+                    value_b=date,
+                )
+        sexes = sorted({sex for values in group["sexes"] for sex in values})
+        if len(sexes) > 1:
+            detail = "; ".join(
+                f"{record['session_id']}: {'/'.join(record['sexes'])}"
+                for record in group.to_dict("records")
+                if record["sexes"]
+            )
+            out.add(
+                "error",
+                "sex_differs",
+                f"sex differs between sessions ({detail})",
+                subject=subject,
+                value_a=sexes[0],
+                value_b=sexes[1],
+            )
+        aged = rows(group, (col(group, "session_date") != "") & col(group, "age").notna())
+        if len(aged) >= 2:
+            records = aged.sort_values("session_date").to_dict("records")
+            for earlier, later in pairwise(records):
+                if float(later["age"]) < float(earlier["age"]) - 0.5:
+                    out.add(
+                        "error",
+                        "age_backwards",
+                        f"age {later['age']:g} at {later['session_id']} ({later['session_date']}) "
+                        f"is lower than {earlier['age']:g} at {earlier['session_id']} "
+                        f"({earlier['session_date']})",
+                        subject=subject,
+                        session=f"{earlier['session_id']}, {later['session_id']}",
+                        value_a=earlier["age"],
+                        value_b=later["age"],
+                    )
+    placeholder = rows(frame, col(frame, "problems").str.contains("placeholder date"))
+    for key, group in placeholder.groupby(["subject_id", "session_id"]):
+        subject, session = cast("tuple[str, str]", key)
+        note = re.search(r"placeholder date [0-9-]+", " ".join(group["problems"]))
+        out.add(
+            "info",
+            "placeholder_date",
+            f"{note.group(0) if note else 'placeholder date'} in {len(group)} series; the "
+            "session has no usable date",
+            subject=subject,
+            session=session,
+        )
+
+
+# --------------------------------------------------------------------------- #
+# Protocol consistency
+# --------------------------------------------------------------------------- #
+
+
+def _protocol_frame(images: pd.DataFrame) -> pd.DataFrame:
+    original = rows(
+        images,
+        ~col(images, "is_derived")
+        & col(images, "modality").isin(["MR", "CT"])
+        & ~col(images, "sequence").isin(list(_NOT_COMPARED)),
+    ).copy()
+    voxels = original[["voxel_x_mm", "voxel_y_mm", "voxel_z_mm"]].astype(float)
+    # The two smallest voxel sizes are in-plane; their mean is the in-plane size.
+    smallest = pd.DataFrame(
+        [sorted(values)[:2] for values in voxels.to_numpy().tolist()], index=original.index
+    )
+    original["in_plane_mm"] = smallest.mean(axis=1) if len(original) else []
+    plane = col(original, "plane").where(
+        col(original, "plane") != "oblique", col(original, "plane_nearest")
+    )
+    original["_group"] = (
+        col(original, "modality")
+        + " "
+        + col(original, "sequence")
+        + col(original, "contrast").map({"yes": "+contrast"}).fillna("")
+        + " "
+        + plane
+    )
+    if col(original, "collection").ne("").any():
+        original["_group"] = col(original, "collection") + ": " + col(original, "_group")
+    return original
+
+
+def _check_protocol(images: pd.DataFrame, out: _Collector, notes: list[str]) -> None:
+    protocol = _protocol_frame(images)
+    for group_name, group in protocol.groupby("_group", sort=True):
+        if len(group) < MIN_PROTOCOL_GROUP:
+            continue
+        reasons: dict[object, list[str]] = {}
+        for column, (label, unit, relative, absolute) in _PROTOCOL_NUMERIC.items():
+            values = col(group, column).astype(float).dropna()
+            if len(values) < MIN_PROTOCOL_GROUP:
+                continue
+            median = float(values.median())
+            tolerance = max(absolute, relative * abs(median))
+            outlying = cast("pd.Series", values[(values - median).abs() > tolerance])
+            if outlying.empty:
+                continue
+            if len(outlying) / len(values) > MAX_OUTLIER_SHARE:
+                notes.append(
+                    f"{group_name}: {label} varies (median {median:.4g} {unit}, "
+                    f"{len(outlying)} of {len(values)} series outside ±{tolerance:.4g} {unit}, "
+                    f"range {values.min():.4g}-{values.max():.4g} {unit})"
+                )
+                continue
+            for index, value in outlying.items():
+                reasons.setdefault(index, []).append(
+                    f"{label} {value:.4g} {unit} vs median {median:.4g} {unit}"
+                )
+        for column, label in _PROTOCOL_CATEGORICAL.items():
+            texts = col(group, column).astype(str).replace({"nan": "", "<NA>": ""})
+            values = cast("pd.Series", texts[texts != ""])
+            if len(values) < MIN_PROTOCOL_GROUP:
+                continue
+            counts = values.value_counts()
+            if len(counts) < 2:
+                continue
+            mode, share = str(counts.index[0]), float(counts.iloc[0]) / len(values)
+            if share < 1 - MAX_OUTLIER_SHARE:
+                tally = ", ".join(f"{key} x{count}" for key, count in counts.head(4).items())
+                notes.append(f"{group_name}: {label} varies ({tally})")
+                continue
+            for index, value in cast("pd.Series", values[values != mode]).items():
+                reasons.setdefault(index, []).append(f"{label} {value} vs {mode} in the others")
+        vendors = (
+            col(group, "manufacturer").str.strip() + " " + col(group, "model").str.strip()
+        ).str.strip()
+        vendor_counts = vendors[vendors != ""].value_counts()
+        if len(vendor_counts) > 1:
+            tally = ", ".join(f"{key} x{count}" for key, count in vendor_counts.head(4).items())
+            more = f" and {len(vendor_counts) - 4} more" if len(vendor_counts) > 4 else ""
+            notes.append(f"{group_name}: {len(vendor_counts)} scanner models ({tally}{more})")
+        for index, items in reasons.items():
+            row = cast("Row", group.loc[index].to_dict())
+            out.add(
+                "info",
+                "protocol_outlier",
+                f"differs from the other {len(group) - 1} series of {group_name}: "
+                + "; ".join(items),
+                row=row,
+                value_a="; ".join(items),
+                value_b=f"{group_name} (n={len(group)})",
+            )
+
+
+# --------------------------------------------------------------------------- #
+# Completeness and series integrity
+# --------------------------------------------------------------------------- #
+
+
+def _check_missing_sequences(images: pd.DataFrame, out: _Collector) -> None:
+    assigned = rows(images, col(images, "session_id") != "")
+    keyed = assigned.assign(_collection=col(assigned, "collection"))
+    for collection, part in keyed.groupby("_collection", sort=True):
+        sessions = part[["subject_id", "session_id"]].drop_duplicates()
+        if len(sessions) < MIN_SESSIONS_FOR_COMPLETENESS:
+            continue
+        holding: dict[str, set[tuple[str, str]]] = {}
+        for record in part[["sequence", "subject_id", "session_id"]].itertuples(index=False):
+            holding.setdefault(str(record[0]), set()).add((str(record[1]), str(record[2])))
+        all_sessions = {
+            (str(subject), str(session))
+            for subject, session in zip(sessions["subject_id"], sessions["session_id"], strict=True)
+        }
+        for sequence, present in holding.items():
+            if str(sequence) in _NOT_COMPARED:
+                continue
+            share = len(present) / len(all_sessions)
+            if share < MIN_SESSION_SHARE or share == 1:
+                continue
+            for subject, session in sorted(all_sessions - present):
+                out.add(
+                    "warning",
+                    "missing_sequence",
+                    f"no {sequence} in this session, although {len(present)} of "
+                    f"{len(all_sessions)} sessions"
+                    + (f" in {collection}" if collection else "")
+                    + " have one",
+                    subject=subject,
+                    session=session,
+                    value_a=sequence,
+                    value_b=f"{share:.0%} of sessions",
+                )
+
+
+def _check_series_integrity(images: pd.DataFrame, out: _Collector) -> None:
+    gaps = rows(images, col(images, "instance_gaps").fillna(0) > 0)
+    for row in _each(gaps):
+        out.add(
+            "warning",
+            "missing_instances",
+            f"{int(row['instance_gaps'])} InstanceNumbers missing between the first and the "
+            f"last of {row['n_slices']} instances (images not exported, or vendor numbering "
+            "across echoes or b-values)",
+            row=row,
+            value_a=int(row["instance_gaps"]),
+            value_b=row["n_slices"],
+        )
+    mixed = rows(images, col(images, "n_orientations").fillna(1) > 1)
+    for row in _each(mixed):
+        out.add(
+            "warning",
+            "mixed_orientation",
+            f"instances lie in {int(row['n_orientations'])} different planes: "
+            f"{row['plane_evidence']}",
+            row=row,
+            value_a=int(row["n_orientations"]),
+            value_b=row["plane"],
+        )
+    spread = col(images, "slice_spacing_spread_mm").astype(float)
+    spacing = col(images, "voxel_z_mm").astype(float)
+    irregular = rows(images, (spread > 0.1) & (spread > 0.1 * spacing))
+    for row in _each(irregular):
+        out.add(
+            "info",
+            "irregular_slice_spacing",
+            f"distance between neighbouring slices varies by {row['slice_spacing_spread_mm']} mm "
+            f"(median {row['voxel_z_mm']} mm): gaps or several stacks in one series",
+            row=row,
+            value_a=row["slice_spacing_spread_mm"],
+            value_b=row["voxel_z_mm"],
+        )
+    issue_kinds = {
+        "spacing": "nifti_vs_sidecar",
+        "dimensions": "nifti_vs_sidecar",
+        "qform_sform": "qform_sform_mismatch",
+    }
+    for row in _each(rows(images, col(images, "header_issues") != "")):
+        for issue in str(row["header_issues"]).split(" | "):
+            head, _, detail = issue.partition(": ")
+            if head in issue_kinds:
+                out.add("error", issue_kinds[head], detail, row=row, value_a=head, value_b=detail)
+
+
+def _check_duplicates(images: pd.DataFrame, out: _Collector) -> None:
+    with_uid = rows(
+        images, (col(images, "series_uid") != "") & (col(images, "input_kind") != "dicom")
+    )
+    seen_paths: set[str] = set()
+    for uid, group in with_uid.groupby("series_uid"):
+        if len(group) < 2:
+            continue
+        seen_paths.update(map(str, group["path"]))
+        first = group.iloc[0]
+        out.add(
+            "warning",
+            "duplicate_series",
+            f"{len(group)} files carry the same SeriesInstanceUID: "
+            + ", ".join(Path(str(p)).name for p in group["path"]),
+            subject=first["subject_id"],
+            session=first["session_id"],
+            series=first["series_description"] or Path(str(first["path"])).name,
+            path=" ; ".join(map(str, group["path"])),
+            value_a=len(group),
+            value_b=uid,
+        )
+    keyed = rows(images, ~col(images, "path").astype(str).isin(seen_paths)).copy()
+    for column in ("voxel_x_mm", "voxel_y_mm", "voxel_z_mm"):
+        keyed[f"_{column}"] = col(keyed, column).astype(float).round(1)
+    keys = [
+        "subject_id",
+        "session_id",
+        "sequence",
+        "contrast",
+        "plane",
+        "is_derived",
+        "matrix",
+        "_voxel_x_mm",
+        "_voxel_y_mm",
+        "_voxel_z_mm",
+    ]
+    for _, group in keyed.groupby(keys, dropna=False):
+        if len(group) < 2:
+            continue
+        slices = cast("pd.Series", pd.to_numeric(col(group, "n_slices"), errors="coerce"))
+        if slices.notna().all() and float(slices.max()) > 1.05 * float(slices.min()):
+            continue
+        # Same protocol at another station (cervical and lumbar stacks) is not a copy.
+        centers = col(group, "center_mm").astype(str)
+        if (centers == "").any():
+            continue
+        points = pd.DataFrame(
+            [[float(value) for value in text.split(";")] for text in centers], index=group.index
+        )
+        if float((points.max() - points.min()).abs().max()) > DUPLICATE_CENTER_MM:
+            continue
+        first = group.iloc[0]
+        same_name = col(group, "series_description").nunique() == 1
+        studies = col(group, "study_uid")
+        in_studies = bool((studies != "").all()) and studies.nunique() == len(group)
+        out.add(
+            "warning" if same_name else "info",
+            "duplicate_series",
+            f"{len(group)} series with the same sequence, plane, position and geometry in one "
+            "session"
+            + (
+                ", each in a different study (StudyInstanceUID) on the same day: probably one "
+                "acquisition stored twice"
+                if in_studies
+                else ""
+            )
+            + ("" if same_name else " (different descriptions: possibly a repeat)")
+            + ": "
+            + ", ".join(
+                str(d) or Path(str(p)).name
+                for d, p in zip(group["series_description"], group["path"], strict=True)
+            ),
+            subject=first["subject_id"],
+            session=first["session_id"],
+            series=first["series_description"] or Path(str(first["path"])).name,
+            path=" ; ".join(map(str, group["path"])),
+            value_a=len(group),
+            value_b=f"{first['sequence']} {first['plane']}",
+        )
+
+
+def _check_files(frame: pd.DataFrame, problems: pd.DataFrame | None, out: _Collector) -> None:
+    lacking = (col(frame, "object_kind") == "image") & col(frame, "problems").str.contains(
+        "no JSON sidecar"
+    )
+    for row in _each(rows(frame, lacking)):
+        out.add(
+            "info",
+            "image_without_sidecar",
+            "BIDS image without a JSON sidecar: no dates, description or parameters",
+            row=row,
+        )
+    if problems is None or problems.empty:
+        return
+    kinds: dict[str, tuple[str, str]] = {
+        "sidecar_without_image": (
+            "sidecar_without_image",
+            "JSON sidecar without an image next to it",
+        ),
+        "session_without_images": ("empty_folder", "session folder without any image"),
+        "empty_folder": ("empty_folder", "empty folder"),
+    }
+    records = problems.to_dict("records")
+    # An empty session folder is reported once, not again for its empty subfolders.
+    sessions = [str(r["path"]) for r in records if r["kind"] == "session_without_images"]
+    for record in records:
+        inside = any(str(record["path"]).startswith(folder + "/") for folder in sessions)
+        if record["kind"] == "empty_folder" and inside:
+            continue
+        mapped = kinds.get(str(record["kind"]))
+        if mapped is not None:
+            out.add(
+                "info",
+                mapped[0],
+                mapped[1],
+                path=record["path"],
+                series=Path(str(record["path"])).name,
+            )
+
+
+def check_index(
+    frame: pd.DataFrame,
+    *,
+    problems: pd.DataFrame | None = None,
+    dataset_dir: Path | None = None,
+) -> CheckResult:
+    """Run every discrepancy rule over a series index.
+
+    Args:
+        frame: The index from ``load_index`` (optionally filtered to a collection).
+        problems: The index's ``index_problems.csv`` (files without images, empty
+            folders), or None.
+        dataset_dir: The indexed folder, used to compare folder names with
+            patient ids.
+
+    Returns:
+        A :class:`CheckResult` with one row per finding.
+    """
+    out = _Collector()
+    notes: list[str] = []
+    images = _images(frame)
+    _check_sequence_names(images, out)
+    _check_plane_names(images, out)
+    _check_contrast_names(images, out)
+    _check_body_part(images, out)
+    _check_subject_ids(frame, dataset_dir, out)
+    _check_dates(frame, out)
+    _check_protocol(images, out, notes)
+    _check_missing_sequences(images, out)
+    _check_series_integrity(images, out)
+    _check_duplicates(images, out)
+    _check_files(frame, problems, out)
+    findings = pd.DataFrame(out.records, columns=pd.Index(FINDING_COLUMNS))
+    if len(findings):
+        findings["_order"] = col(findings, "severity").map(SEVERITY_ORDER)
+        findings = findings.sort_values(
+            ["_order", "kind", "subject_id", "session_id"], kind="stable"
+        ).drop(columns="_order")
+    return CheckResult(findings.reset_index(drop=True), notes, len(frame))

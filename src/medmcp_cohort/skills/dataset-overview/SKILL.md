@@ -39,6 +39,7 @@ shown. If the tools cannot answer, say so and ask — do not fall back to a scri
 | "How many subjects in the cross-sectional part?" (folder with several collections) | `index_dataset` → `collections`; `summarize_dataset(collection=...)` |
 | "Only the coronal ones" / "only FLAIR" / "only the first session" | `select_series` |
 | "Who has T1 with contrast and FLAIR in one session?" | `select_series` with `require_in_session` |
+| "Is anything wrong / inconsistent?" / "Are the labels right?" | `check_dataset` (skill `dataset-audit`) |
 
 `summarize_dataset` and `select_series` accept the dataset folder in place of
 `index_path` once the folder has been indexed. If `<dataset_dir>/.medmcp/dataset_summary.json`
@@ -117,6 +118,15 @@ session), `subjects`, `collection`, `include_localizers`, `include_masks`,
   `availability_table_markdown` or `selected_table_markdown` as they are and
   give the CSV path for the full table.
 - **Be brief.** State the answer and the table path; do not narrate the steps.
+
+## Offer the consistency check
+
+The results of `index_dataset` and `summarize_dataset` end with the line "I can
+also check this dataset for inconsistencies (names vs. image headers, dates,
+protocol differences, missing scans) — want me to?". End your answer with it
+**once per dataset**, not after every call. Run `check_dataset` only when the
+user agrees; never run it unasked on a large dataset. See the `dataset-audit`
+skill for how to report its findings.
 
 ## Gotchas
 

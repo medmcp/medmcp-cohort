@@ -87,11 +87,25 @@ INDEX_COLUMNS: Final[tuple[str, ...]] = (
     "field_strength_t",
     "age_at_scan",
     "sex",
+    # Raw header fields kept for check_dataset, so it never re-reads the files.
+    "bids_suffix",
+    "name_text",
+    "protocol_name",
+    "scanning_sequence",
+    "contrast_agent",
+    "header_patient_id",
+    "matrix",
+    "plane_nearest",
+    "n_orientations",
+    "instance_gaps",
+    "slice_spacing_spread_mm",
+    "center_mm",
+    "header_issues",
     "problems",
 )
 
 #: Version of the index layout; bump when columns or their meaning change.
-INDEX_SCHEMA_VERSION: Final = 2
+INDEX_SCHEMA_VERSION: Final = 3
 #: Folder inside a dataset that holds the index and the tables derived from it.
 INDEX_DIRNAME: Final = ".medmcp"
 INDEX_FILENAME: Final = "series_index.csv"
@@ -144,7 +158,17 @@ _MASK_DIRS: Final = frozenset({"masks", "mask", "seg", "segmentation", "segmenta
 _ISO_DATE = re.compile(r"^(\d{4})-(\d{1,2})-(\d{1,2})")
 _COMPACT_DATE = re.compile(r"^(\d{4})(\d{2})(\d{2})")
 _GERMAN_DATE = re.compile(r"^(\d{1,2})\.(\d{1,2})\.(\d{4})")
-_FAST_TAGS: Final = ["SeriesInstanceUID", "ImageOrientationPatient", "ImagePositionPatient"]
+_FAST_TAGS: Final = [
+    "SeriesInstanceUID",
+    "ImageOrientationPatient",
+    "ImagePositionPatient",
+    "InstanceNumber",
+]
+#: ``contrast_agent`` value when the ContrastBolusAgent tag exists but is empty.
+EMPTY_TAG: Final = "(empty)"
+# A qform and sform further apart than this (mm at the field-of-view corners)
+# describe different positions of the same voxels.
+_QFORM_SFORM_TOLERANCE_MM: Final = 1.0
 
 
 @dataclass(frozen=True)
@@ -406,6 +430,7 @@ class _DicomSeries:
     files: list[Path] = field(default_factory=lambda: [])
     orientations: dict[Path, tuple[float, ...]] = field(default_factory=lambda: {})
     positions: list[tuple[float, ...]] = field(default_factory=lambda: [])
+    instance_numbers: list[int] = field(default_factory=lambda: [])
 
 
 def _floats(value: object, length: int) -> tuple[float, ...] | None:
@@ -439,15 +464,31 @@ def _dicom_value(ds: pydicom.Dataset, key: str, group: str = "", group_key: str 
     return value
 
 
-def _slice_spacing(series: _DicomSeries, iop: tuple[float, ...] | None) -> float | None:
-    """Median distance between neighbouring slice positions along the slice normal."""
+def _slice_spacing(
+    series: _DicomSeries, iop: tuple[float, ...] | None
+) -> tuple[float, float] | None:
+    """Median and spread (max - min) of the distances between neighbouring slices."""
     if iop is None or len(series.positions) < 2:
         return None
     normal = np.cross(np.asarray(iop[:3]), np.asarray(iop[3:]))
     along = np.unique(np.round(np.asarray(series.positions) @ normal, 3))
     if along.size < 2:
         return None
-    return float(np.median(np.diff(along)))
+    steps = np.diff(along)
+    return float(np.median(steps)), float(np.ptp(steps))
+
+
+def _center_text(point: np.ndarray) -> str:
+    """Centre of a stack in patient coordinates as ``x;y;z`` (mm, rounded)."""
+    return ";".join(f"{float(value):.0f}" for value in point[:3])
+
+
+def _instance_gaps(numbers: Sequence[int]) -> int | None:
+    """InstanceNumbers missing between the lowest and highest present one."""
+    unique = np.unique(np.asarray(numbers, dtype=int))
+    if unique.size < 2:
+        return None
+    return int(unique[-1] - unique[0] + 1 - unique.size)
 
 
 def _dicom_row(
@@ -574,12 +615,30 @@ def _dicom_row(
     between = _number(
         _dicom_value(ds, "SpacingBetweenSlices", "PixelMeasuresSequence", "SpacingBetweenSlices")
     )
-    measured = None if len(planes) > 1 else _slice_spacing(series, iop)  # planes: per instance
+    spacing_stats = None if len(planes) > 1 else _slice_spacing(series, iop)
+    measured = None if spacing_stats is None else spacing_stats[0]
+    if spacing_stats is not None:
+        row["slice_spacing_spread_mm"] = _round(spacing_stats[1])
     if spacing is not None:
         row["voxel_y_mm"], row["voxel_x_mm"] = _round(spacing[0]), _round(spacing[1])
     row["voxel_z_mm"] = _round(measured if measured is not None else between or thickness)
     row["slice_thickness_mm"] = _round(thickness)
     row["n_slices"] = int(n_frames) if enhanced and n_frames is not None else len(files)
+    rows_px, columns_px = _number(ds.get("Rows")), _number(ds.get("Columns"))
+    if rows_px and columns_px:
+        row["matrix"] = f"{int(rows_px)}x{int(columns_px)}"
+    row["protocol_name"] = protocol
+    row["scanning_sequence"] = _text(ds.get("ScanningSequence"))
+    agent_value = ds.get("ContrastBolusAgent")
+    row["contrast_agent"] = "" if agent_value is None else (_text(agent_value) or EMPTY_TAG)
+    row["header_patient_id"] = _text(ds.get("PatientID"))
+    row["plane_nearest"] = plane.nearest
+    row["n_orientations"] = max(1, len(planes))
+    if series.positions:
+        row["center_mm"] = _center_text(np.mean(np.asarray(series.positions), axis=0))
+    if not enhanced:
+        gaps = _instance_gaps(series.instance_numbers)
+        row["instance_gaps"] = "" if gaps is None else gaps
     if enhanced and len(files) > 1:
         row["n_slices"] = len(files) * int(n_frames or 0)
         notes.append(f"{len(files)} multi-frame files; n_slices assumes equal frame counts")
@@ -674,6 +733,9 @@ def _index_dicom(
         position = _floats(ds.get("ImagePositionPatient"), 3)
         if position is not None:
             series.positions.append(position)
+        number = _number(ds.get("InstanceNumber"))
+        if number is not None:
+            series.instance_numbers.append(int(number))
     return [_dicom_row(dataset, root, series, problems) for series in groups.values()]
 
 
@@ -757,6 +819,61 @@ def _load_sidecar(path: Path, problems: list[Problem]) -> dict[str, Any] | None:
         problems.append(Problem("unreadable_sidecar", str(path), type(exc).__name__))
         return None
     return cast("dict[str, Any]", loaded) if isinstance(loaded, dict) else None
+
+
+def _slice_axis(affine: np.ndarray, sidecar: dict[str, Any]) -> int:
+    """Voxel axis along which the slices were acquired (2 when unknown)."""
+    iop = _floats(sidecar.get("ImageOrientationPatientDICOM"), 6)
+    if iop is None:
+        return 2
+    normal = np.cross(np.asarray(iop[:3]), np.asarray(iop[3:]))
+    normal = normal * np.array([-1.0, -1.0, 1.0])  # DICOM LPS -> NIfTI RAS
+    directions = affine[:3, :3] / np.linalg.norm(affine[:3, :3], axis=0)
+    return int(np.argmax(np.abs(normal @ directions)))
+
+
+def _nifti_vs_sidecar(
+    image: nib.Nifti1Image, shape: tuple[int, ...], zooms: list[float], sidecar: dict[str, Any]
+) -> list[str]:
+    """Contradictions between a NIfTI header and its own sidecar or between its two affines.
+
+    Only fields that must agree are compared: SpacingBetweenSlices against the
+    voxel size along the slice axis, and ReconMatrixPE against the image size
+    along PhaseEncodingAxis. The slice axis is the voxel axis most parallel to
+    the slice normal of ``ImageOrientationPatientDICOM`` (dcm2niix reorients
+    coronal and sagittal volumes, so it is not always the third); without that
+    field the third axis is assumed. SliceThickness
+    is not compared, because overlapping or gapped slices make it differ from
+    the voxel spacing legitimately.
+    """
+    issues: list[str] = []
+    spacing = _number(sidecar.get("SpacingBetweenSlices"))
+    if spacing is not None and len(zooms) >= 3:
+        voxel = zooms[_slice_axis(np.asarray(image.affine, dtype=float), sidecar)]
+        if abs(spacing - voxel) > max(0.05, 0.05 * voxel):
+            issues.append(
+                f"spacing: sidecar SpacingBetweenSlices {spacing:g} mm vs NIfTI slice "
+                f"spacing {voxel:.3g} mm"
+            )
+    recon = _number(sidecar.get("ReconMatrixPE"))
+    axis = {"i": 0, "j": 1}.get(_text(sidecar.get("PhaseEncodingAxis")))
+    if recon is not None and axis is not None and len(shape) > axis and int(recon) != shape[axis]:
+        issues.append(
+            f"dimensions: sidecar ReconMatrixPE {int(recon)} vs NIfTI size {shape[axis]} "
+            f"along PhaseEncodingAxis {'ij'[axis]}"
+        )
+    header = image.header
+    qform, qcode = header.get_qform(coded=True)
+    sform, scode = header.get_sform(coded=True)
+    if qform is not None and sform is not None and int(qcode) > 0 and int(scode) > 0:
+        size = np.asarray([*shape[:3], 1, 1, 1][:3], dtype=float) - 1.0
+        corners = np.array(
+            [[i, j, k, 1.0] for i in (0, size[0]) for j in (0, size[1]) for k in (0, size[2])]
+        )
+        apart = float(np.max(np.linalg.norm((corners @ (qform - sform).T)[:, :3], axis=1)))
+        if apart > _QFORM_SFORM_TOLERANCE_MM:
+            issues.append(f"qform_sform: qform and sform place voxels up to {apart:.1f} mm apart")
+    return issues
 
 
 def _seconds_to_ms(value: object) -> float | None:
@@ -858,12 +975,19 @@ def _nifti_row(
 
     # ---- header --------------------------------------------------------------
     plane = PlaneResult("unknown", None, "NIfTI header could not be read")
+    issues: list[str] = []
     try:
         image = cast("nib.Nifti1Image", nib.load(str(path)))
         shape = tuple(int(size) for size in image.shape)
         zooms = [float(value) for value in image.header.get_zooms()[:3]]
         affine = np.asarray(image.affine, dtype=float)
         plane = plane_from_affine(affine, shape)
+        if len(shape) >= 2:
+            row["matrix"] = f"{shape[0]}x{shape[1]}"
+        if len(shape) >= 3:
+            middle_voxel = np.array([(size - 1) / 2 for size in shape[:3]] + [1.0])
+            row["center_mm"] = _center_text((affine @ middle_voxel)[:3])
+        issues.extend(_nifti_vs_sidecar(image, shape, zooms, sidecar))
         if len(zooms) >= 3:
             row["voxel_x_mm"], row["voxel_y_mm"], row["voxel_z_mm"] = (_round(z) for z in zooms)
             row["slice_thickness_mm"] = _round(max(zooms))
@@ -882,6 +1006,16 @@ def _nifti_row(
             cast("list[float]", iop), "ImageOrientationPatientDICOM in the JSON sidecar"
         )
     _apply_plane(row, plane)
+    row["plane_nearest"] = plane.nearest
+    row["n_orientations"] = 1
+    row["header_issues"] = " | ".join(issues)
+    row["bids_suffix"] = suffix if "sub" in entities else ""
+    row["name_text"] = "" if "sub" in entities else name_text.strip(" _-.")
+    row["protocol_name"] = _text(sidecar.get("ProtocolName"))
+    row["scanning_sequence"] = _text(sidecar.get("ScanningSequence"))
+    agent_value = sidecar.get("ContrastBolusAgent")
+    row["contrast_agent"] = "" if agent_value is None else (_text(agent_value) or EMPTY_TAG)
+    row["header_patient_id"] = _text(sidecar.get("PatientID"))
     acquisition = _text(sidecar.get("MRAcquisitionType")).upper()
     row["is_3d"] = {"3D": True, "2D": False}.get(acquisition, "" if plane.is_3d is None else True)
     thickness = _number(sidecar.get("SliceThickness"))

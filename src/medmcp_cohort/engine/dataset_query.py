@@ -74,6 +74,9 @@ _NUMERIC = (
     "ti_ms",
     "field_strength_t",
     "age_at_scan",
+    "n_orientations",
+    "instance_gaps",
+    "slice_spacing_spread_mm",
 )
 _SEQUENCE_BY_LOWER = {label.lower(): label for label in SEQUENCE_LABELS}
 _SEQUENCE_ALIASES = {"t1w": "T1", "t2w": "T2", "t2*": "T2star", "pdw": "PD", "fmri": "bold"}
