@@ -1,0 +1,1149 @@
+"""Build the series index of a dataset folder: one row per series.
+
+Walks a folder holding DICOM, NIfTI (with or without JSON sidecars), BIDS, or a
+mix, reads **headers only**, and returns one table with the same columns for
+every input kind. Subject, session and its date, sequence, contrast, plane,
+geometry and scanner are derived deterministically; every derived label carries
+an evidence string, and what cannot be derived stays ``unknown`` or empty.
+
+Nothing here loads pixel data: DICOM files are read with ``stop_before_pixels``
+and NIfTI files through their header. A file that cannot be read becomes a
+recorded problem, never an exception.
+"""
+
+from __future__ import annotations
+
+import csv
+import json
+import os
+import re
+from collections import Counter
+from collections.abc import Iterable, Sequence
+from dataclasses import dataclass, field
+from datetime import UTC, date, datetime
+from importlib.metadata import PackageNotFoundError, version
+from pathlib import Path
+from typing import Any, Final, cast
+
+import nibabel as nib
+import numpy as np
+import pandas as pd
+import pydicom
+from pydicom.multival import MultiValue
+
+from medmcp_cohort.engine.geometry import PlaneResult, plane_from_affine, plane_from_iop
+from medmcp_cohort.engine.series_rules import (
+    MR_LABELS,
+    AcquisitionParams,
+    classify_contrast,
+    classify_sequence,
+)
+
+#: Columns of ``series_index.csv``, in order. Other tools rely on these names.
+INDEX_COLUMNS: Final[tuple[str, ...]] = (
+    "dataset",
+    "subject_id",
+    "session_id",
+    "session_date",
+    "session_index",
+    "days_since_first_session",
+    "study_uid",
+    "series_uid",
+    "series_number",
+    "path",
+    "input_kind",
+    "modality",
+    "body_part",
+    "series_description",
+    "sequence",
+    "sequence_evidence",
+    "sequence_confidence",
+    "contrast",
+    "contrast_evidence",
+    "plane",
+    "plane_evidence",
+    "obliquity_deg",
+    "is_3d",
+    "voxel_x_mm",
+    "voxel_y_mm",
+    "voxel_z_mm",
+    "slice_thickness_mm",
+    "n_slices",
+    "tr_ms",
+    "te_ms",
+    "ti_ms",
+    "image_type",
+    "is_localizer",
+    "is_derived",
+    "manufacturer",
+    "model",
+    "field_strength_t",
+    "age_at_scan",
+    "sex",
+    "problems",
+)
+
+#: Version of the index layout; bump when columns or their meaning change.
+INDEX_SCHEMA_VERSION: Final = 1
+#: Folder inside a dataset that holds the index and the tables derived from it.
+INDEX_DIRNAME: Final = ".medmcp"
+INDEX_FILENAME: Final = "series_index.csv"
+SUMMARY_FILENAME: Final = "dataset_summary.json"
+
+# Dates at or before this year are de-identification placeholders (1900-01-01,
+# 1899-12-30 ...), not shifted real dates.
+_PLACEHOLDER_YEAR: Final = 1925
+_DICOM_SUFFIXES: Final = frozenset({".dcm", ".ima", ".dicom", ".dic"})
+_BIDS_DATATYPES: Final = frozenset(
+    {"anat", "func", "dwi", "fmap", "perf", "pet", "meg", "eeg", "ieeg", "beh", "micr", "nirs"}
+)
+_MR_DATATYPES: Final = frozenset({"anat", "func", "dwi", "fmap", "perf"})
+_DERIVED_DIRS: Final = frozenset({"derivatives", "derivative", "derived"})
+_DERIVED_ENTITIES: Final = frozenset({"desc", "space", "label", "res", "den", "from", "to"})
+_DERIVED_IMAGE_TYPES: Final = frozenset(
+    {"MPR", "REFORMATTED", "MIP", "MNIP", "MINIP", "SUB", "SUBTRACT", "SUBTRACTION"}
+)
+_DERIVED_MODALITIES: Final = frozenset({"SEG", "RTSTRUCT", "SR", "PR", "KO"})
+_MISSING: Final = frozenset({"", "n/a", "na", "nan", "none", "null"})
+_SESSION_DIR = re.compile(
+    r"^(?:ses|session|study|visit|tp|timepoint|time|week|month|scan|baseline|followup|fu|bl|"
+    r"t|v|m|w)[-_ ]?\d*$",
+    re.IGNORECASE,
+)
+_SESSION_IN_NAME = re.compile(
+    r"(?:^|[_-])((?:study|ses|session|tp|timepoint|visit|week)[-_]?\d+)(?=[_.-]|$)",
+    re.IGNORECASE,
+)
+_SUBJECT_IN_NAME = re.compile(
+    r"(?:^|[_-])((?:sub|subject|patient|pat|case|p)[-_]?\d+)(?=[_.-]|$)", re.IGNORECASE
+)
+_MASK_DIRS: Final = frozenset({"masks", "mask", "seg", "segmentation", "segmentations", "labels"})
+_ISO_DATE = re.compile(r"^(\d{4})-(\d{1,2})-(\d{1,2})")
+_COMPACT_DATE = re.compile(r"^(\d{4})(\d{2})(\d{2})")
+_GERMAN_DATE = re.compile(r"^(\d{1,2})\.(\d{1,2})\.(\d{4})")
+_FAST_TAGS: Final = ["SeriesInstanceUID", "ImageOrientationPatient", "ImagePositionPatient"]
+
+
+@dataclass(frozen=True)
+class Problem:
+    """Something in the dataset that could not be read or does not fit.
+
+    Attributes:
+        kind: Short machine-readable category (``unreadable_dicom`` ...).
+        path: The file or folder concerned.
+        detail: What was wrong.
+    """
+
+    kind: str
+    path: str
+    detail: str
+
+
+@dataclass
+class IndexBuild:
+    """The outcome of indexing one dataset folder.
+
+    Attributes:
+        frame: The series table with :data:`INDEX_COLUMNS`.
+        problems: Dataset-level problems (unreadable files, empty folders ...).
+        newest_mtime: Newest modification time seen in the folder, as an ISO
+            timestamp (UTC); lets a reader detect a stale index.
+        n_files: Number of files visited.
+    """
+
+    frame: pd.DataFrame
+    problems: list[Problem]
+    newest_mtime: str
+    n_files: int
+
+
+@dataclass
+class _Walk:
+    nifti: list[Path] = field(default_factory=lambda: [])
+    dicom: list[Path] = field(default_factory=lambda: [])
+    json_files: list[Path] = field(default_factory=lambda: [])
+    tsv_files: list[Path] = field(default_factory=lambda: [])
+    session_dirs: list[Path] = field(default_factory=lambda: [])
+    problems: list[Problem] = field(default_factory=lambda: [])
+    newest: float = 0.0
+    n_files: int = 0
+
+
+def parse_date(value: object) -> tuple[date | None, str]:
+    """Read a date from a DICOM, BIDS or free-text timestamp, tolerantly.
+
+    Only the date part is used, so malformed times such as
+    ``2025-09-01T13:21:0.530000`` (unpadded seconds) parse fine. Placeholder
+    dates (year 1925 or earlier, e.g. ``1900-01-01``) are rejected with a note.
+
+    Args:
+        value: The raw value (``YYYYMMDD``, ISO date or datetime, ``DD.MM.YYYY``).
+
+    Returns:
+        ``(date, note)``: the date or None, and a note explaining a rejection
+        (empty when the value was simply absent or parsed fine).
+    """
+    text = str(value).strip() if value is not None else ""
+    if text.lower() in _MISSING:
+        return None, ""
+    match = _ISO_DATE.match(text) or _COMPACT_DATE.match(text)
+    if match is not None:
+        year, month, day = (int(part) for part in match.groups())
+    else:
+        match = _GERMAN_DATE.match(text)
+        if match is None:
+            return None, f"unreadable date '{text}'"
+        day, month, year = (int(part) for part in match.groups())
+    try:
+        parsed = date(year, month, day)
+    except ValueError:
+        return None, f"unreadable date '{text}'"
+    if year <= _PLACEHOLDER_YEAR:
+        return None, f"placeholder date {parsed.isoformat()} ignored"
+    return parsed, ""
+
+
+def _first_date(candidates: Iterable[tuple[str, object]]) -> tuple[str, str]:
+    """Return the first usable date among *candidates* as ISO text, plus a note.
+
+    The note is empty when a date was found; otherwise it explains the first
+    rejected value (placeholder or unreadable), if any.
+    """
+    first_note = ""
+    for source, value in candidates:
+        parsed, note = parse_date(value)
+        if parsed is not None:
+            return parsed.isoformat(), ""
+        if note and not first_note:
+            first_note = f"{source}: {note}"
+    return "", first_note
+
+
+def natural_key(text: str) -> list[int | str]:
+    """Sort key ordering ``ses-2`` before ``ses-10``."""
+    return [int(part) if part.isdigit() else part.lower() for part in re.split(r"(\d+)", text)]
+
+
+def col(frame: pd.DataFrame, name: str) -> pd.Series:
+    """Return one column as a Series (pandas' own typing leaves it ambiguous)."""
+    return cast("pd.Series", frame[name])
+
+
+def rows(frame: pd.DataFrame, mask: pd.Series) -> pd.DataFrame:
+    """Return the rows where *mask* is true, as a DataFrame."""
+    return cast("pd.DataFrame", frame.loc[mask])
+
+
+def natural_rank(values: pd.Series) -> pd.Series:
+    """Rank the values of a string column in natural order (``ses-2`` < ``ses-10``)."""
+    ranks = {
+        value: rank
+        for rank, value in enumerate(sorted(values.astype(str).unique(), key=natural_key))
+    }
+    return values.astype(str).map(ranks)
+
+
+def _is_dicom_candidate(path: Path) -> bool:
+    """True for files worth opening as DICOM (by suffix, else by the DICM magic)."""
+    suffix = path.suffix.lower()
+    if suffix in _DICOM_SUFFIXES:
+        return True
+    if path.name.upper() == "DICOMDIR":
+        return False
+    if suffix and not suffix[1:].isdigit():
+        return False
+    try:
+        with path.open("rb") as handle:
+            handle.seek(128)
+            return handle.read(4) == b"DICM"
+    except OSError:
+        return False
+
+
+def _walk(root: Path) -> _Walk:
+    """Collect image, sidecar and table files under *root* (hidden folders skipped)."""
+    found = _Walk()
+    stack = [root]
+    while stack:
+        folder = stack.pop()
+        try:
+            entries = sorted(os.scandir(folder), key=lambda entry: entry.name)
+        except OSError as exc:
+            found.problems.append(Problem("unreadable_folder", str(folder), type(exc).__name__))
+            continue
+        if not entries and folder != root:
+            found.problems.append(Problem("empty_folder", str(folder), "folder holds no files"))
+        if folder.name.lower().startswith("ses-"):
+            found.session_dirs.append(folder)
+        for entry in entries:
+            path = Path(entry.path)
+            try:
+                is_dir = entry.is_dir(follow_symlinks=False)
+                found.newest = max(found.newest, entry.stat(follow_symlinks=False).st_mtime)
+            except OSError:
+                continue
+            if is_dir:
+                # .medmcp (our own output), .git, .datalad ... are never data.
+                if not entry.name.startswith("."):
+                    stack.append(path)
+                continue
+            if entry.name.startswith("."):
+                continue
+            found.n_files += 1
+            lower = entry.name.lower()
+            if lower.endswith((".nii", ".nii.gz")):
+                found.nifti.append(path)
+            elif lower.endswith(".json"):
+                found.json_files.append(path)
+            elif lower.endswith(".tsv"):
+                found.tsv_files.append(path)
+            elif _is_dicom_candidate(path):
+                found.dicom.append(path)
+    return found
+
+
+def _number(value: object) -> float | None:
+    """Convert a header value to float, or None when absent or not numeric."""
+    if value is None or isinstance(value, bool):
+        return None
+    try:
+        number = float(str(value).strip())
+    except (TypeError, ValueError):
+        return None
+    return number if np.isfinite(number) else None
+
+
+def _text(value: object) -> str:
+    """Render a DICOM/JSON value as text; multi-valued ones are backslash-joined."""
+    if value is None:
+        return ""
+    if isinstance(value, (list, tuple, MultiValue)):
+        return "\\".join(str(item) for item in cast("Iterable[object]", value))
+    return str(value).strip()
+
+
+def _age_years(value: object) -> float | None:
+    """Read an age in years from DICOM ``045Y``/``006M`` or a plain number.
+
+    A zero age is a de-identification placeholder far more often than a newborn,
+    so it is treated as missing.
+    """
+    text = _text(value).upper()
+    match = re.fullmatch(r"(\d+(?:\.\d+)?)\s*([YMWD]?)", text)
+    if match is None:
+        return None
+    amount = float(match.group(1))
+    divisor = {"": 1.0, "Y": 1.0, "M": 12.0, "W": 52.18, "D": 365.25}[match.group(2)]
+    years = round(amount / divisor, 2)
+    return years if years > 0 else None
+
+
+def _sex(value: object) -> str:
+    text = _text(value).upper()
+    if text in {"M", "MALE"}:
+        return "M"
+    if text in {"F", "FEMALE", "W"}:
+        return "F"
+    return "O" if text == "O" else ""
+
+
+def _empty_row(dataset: str) -> dict[str, object]:
+    row: dict[str, object] = dict.fromkeys(INDEX_COLUMNS, "")
+    row["dataset"] = dataset
+    row["_date"] = ""
+    return row
+
+
+def _apply_plane(row: dict[str, object], plane: PlaneResult) -> None:
+    row["plane"] = plane.plane
+    row["plane_evidence"] = plane.evidence
+    row["obliquity_deg"] = "" if plane.obliquity_deg is None else plane.obliquity_deg
+
+
+def _round(value: float | None, digits: int = 3) -> object:
+    return "" if value is None else round(value, digits)
+
+
+# --------------------------------------------------------------------------- #
+# DICOM
+# --------------------------------------------------------------------------- #
+
+
+@dataclass
+class _DicomSeries:
+    files: list[Path] = field(default_factory=lambda: [])
+    orientations: dict[Path, tuple[float, ...]] = field(default_factory=lambda: {})
+    positions: list[tuple[float, ...]] = field(default_factory=lambda: [])
+
+
+def _floats(value: object, length: int) -> tuple[float, ...] | None:
+    try:
+        values = tuple(float(str(item)) for item in cast("Iterable[object]", value))
+    except (TypeError, ValueError):
+        return None
+    return values if len(values) == length else None
+
+
+def _functional(ds: pydicom.Dataset, group: str, key: str) -> object:
+    """Read *key* from an enhanced multi-frame functional group (shared, then per-frame)."""
+    for name in ("SharedFunctionalGroupsSequence", "PerFrameFunctionalGroupsSequence"):
+        try:
+            groups = ds.get(name)
+            if not groups:
+                continue
+            items = groups[0].get(group)
+            if items and key in items[0]:
+                return items[0][key].value
+        except (AttributeError, IndexError, KeyError, TypeError):
+            continue
+    return None
+
+
+def _dicom_value(ds: pydicom.Dataset, key: str, group: str = "", group_key: str = "") -> object:
+    """Read a top-level tag, falling back to an enhanced functional group."""
+    value = ds.get(key)
+    if value is None and group:
+        value = _functional(ds, group, group_key or key)
+    return value
+
+
+def _slice_spacing(series: _DicomSeries, iop: tuple[float, ...] | None) -> float | None:
+    """Median distance between neighbouring slice positions along the slice normal."""
+    if iop is None or len(series.positions) < 2:
+        return None
+    normal = np.cross(np.asarray(iop[:3]), np.asarray(iop[3:]))
+    along = np.unique(np.round(np.asarray(series.positions) @ normal, 3))
+    if along.size < 2:
+        return None
+    return float(np.median(np.diff(along)))
+
+
+def _dicom_row(dataset: str, series: _DicomSeries, problems: list[Problem]) -> dict[str, object]:
+    """Describe one DICOM series from a representative instance."""
+    row = _empty_row(dataset)
+    row["input_kind"] = "dicom"
+    files = sorted(series.files)
+    folders = {str(path.parent) for path in files}
+    row["path"] = next(iter(folders)) if len(folders) == 1 else os.path.commonpath(sorted(folders))
+    notes: list[str] = []
+    if len(folders) > 1:
+        notes.append(f"series spread over {len(folders)} folders")
+
+    # The middle instance (by file name) represents the series, as in the
+    # reference implementation. A series that mixes orientations (multi-plane
+    # scouts, angulated stacks) is represented by its most frequent plane; with
+    # no majority the middle instance decides.
+    plane_of = {
+        orientation: plane_from_iop(orientation).plane
+        for orientation in set(series.orientations.values())
+    }
+    file_planes = {
+        path: plane_of[series.orientations[path]] for path in files if path in series.orientations
+    }
+    planes = Counter(file_planes.values())
+    middle = files[len(files) // 2]
+    mixed_note = ""
+    if len(planes) > 1:
+        (top, top_count), (_, second_count) = planes.most_common(2)
+        tally = ", ".join(f"{name} x{count}" for name, count in sorted(planes.items()))
+        if top_count > second_count:
+            majority = [path for path in files if file_planes.get(path) == top]
+            middle = majority[len(majority) // 2]
+            mixed_note = f"the series mixes orientations ({tally}); the most frequent is reported"
+        else:
+            mixed_note = (
+                f"the series mixes orientations ({tally}) without a majority; the middle "
+                "instance is reported"
+            )
+    ds: pydicom.Dataset | None = None
+    for candidate in dict.fromkeys((middle, files[0], files[-1])):
+        try:
+            ds = pydicom.dcmread(candidate, stop_before_pixels=True)
+            break
+        except Exception as exc:  # any unreadable header is recorded, never raised
+            problems.append(Problem("unreadable_dicom", str(candidate), type(exc).__name__))
+    if ds is None:
+        row["sequence"], row["sequence_confidence"] = "unknown", "low"
+        row["sequence_evidence"] = "header could not be read"
+        row["contrast"], row["contrast_evidence"] = "unknown", "header could not be read"
+        row["plane"], row["plane_evidence"] = "unknown", "header could not be read"
+        row["n_slices"] = len(files)
+        row["problems"] = "DICOM header could not be read"
+        return row
+
+    modality = _text(ds.get("Modality")).upper()
+    description = _text(ds.get("SeriesDescription"))
+    protocol = _text(ds.get("ProtocolName"))
+    sequence_name = _text(ds.get("SequenceName") or ds.get("PulseSequenceName"))
+    image_type = tuple(part for part in _text(ds.get("ImageType")).split("\\"))
+    n_frames = _number(ds.get("NumberOfFrames"))
+    enhanced = n_frames is not None and n_frames > 1
+
+    row["subject_id"] = _text(ds.get("PatientID")) or _text(ds.get("PatientName"))
+    if not row["subject_id"]:
+        notes.append("no PatientID")
+    row["study_uid"] = _text(ds.get("StudyInstanceUID"))
+    row["series_uid"] = _text(ds.get("SeriesInstanceUID"))
+    if not row["series_uid"]:
+        notes.append("no SeriesInstanceUID; grouped by folder")
+    row["series_number"] = _round(_number(ds.get("SeriesNumber")), 0)
+    row["modality"] = modality
+    row["body_part"] = _text(ds.get("BodyPartExamined"))
+    row["series_description"] = description
+    row["image_type"] = "\\".join(image_type)
+    row["manufacturer"] = _text(ds.get("Manufacturer"))
+    row["model"] = _text(ds.get("ManufacturerModelName"))
+    row["field_strength_t"] = _round(_number(ds.get("MagneticFieldStrength")))
+    row["age_at_scan"] = _round(_age_years(ds.get("PatientAge")), 2)
+    row["sex"] = _sex(ds.get("PatientSex"))
+
+    row["_date"], date_note = _first_date(
+        (key, ds.get(key))
+        for key in ("StudyDate", "AcquisitionDate", "AcquisitionDateTime", "SeriesDate")
+    )
+    row["session_id"] = row["_date"] or row["study_uid"]
+    if not row["_date"]:
+        notes.append(date_note or "no study date")
+
+    tr = _number(
+        _dicom_value(ds, "RepetitionTime", "MRTimingAndRelatedParametersSequence", "RepetitionTime")
+    )
+    te = _number(_dicom_value(ds, "EchoTime", "MREchoSequence", "EffectiveEchoTime"))
+    ti = _number(ds.get("InversionTime"))
+    row["tr_ms"], row["te_ms"], row["ti_ms"] = _round(tr), _round(te), _round(ti or None)
+
+    iop = _floats(
+        _dicom_value(
+            ds, "ImageOrientationPatient", "PlaneOrientationSequence", "ImageOrientationPatient"
+        ),
+        6,
+    )
+    plane = plane_from_iop(
+        iop,
+        "ImageOrientationPatient, enhanced multi-frame functional groups"
+        if enhanced and ds.get("ImageOrientationPatient") is None
+        else "ImageOrientationPatient",
+    )
+    _apply_plane(row, plane)
+    if mixed_note:
+        row["plane_evidence"] = f"{plane.evidence}; {mixed_note}"
+        notes.append("series mixes several orientations")
+
+    acquisition = _text(ds.get("MRAcquisitionType") or ds.get("VolumetricProperties")).upper()
+    row["is_3d"] = {"3D": True, "2D": False}.get(acquisition, "")
+    spacing = _floats(_dicom_value(ds, "PixelSpacing", "PixelMeasuresSequence", "PixelSpacing"), 2)
+    thickness = _number(
+        _dicom_value(ds, "SliceThickness", "PixelMeasuresSequence", "SliceThickness")
+    )
+    between = _number(
+        _dicom_value(ds, "SpacingBetweenSlices", "PixelMeasuresSequence", "SpacingBetweenSlices")
+    )
+    measured = None if len(planes) > 1 else _slice_spacing(series, iop)
+    if spacing is not None:
+        row["voxel_y_mm"], row["voxel_x_mm"] = _round(spacing[0]), _round(spacing[1])
+    row["voxel_z_mm"] = _round(measured if measured is not None else between or thickness)
+    row["slice_thickness_mm"] = _round(thickness)
+    row["n_slices"] = int(n_frames) if enhanced and n_frames is not None else len(files)
+    if enhanced and len(files) > 1:
+        row["n_slices"] = len(files) * int(n_frames or 0)
+        notes.append(f"{len(files)} multi-frame files; n_slices assumes equal frame counts")
+
+    texts = [("description", description), ("protocol", protocol), ("sequence name", sequence_name)]
+    label = classify_sequence(
+        texts,
+        modality=modality,
+        params=AcquisitionParams(
+            tr_ms=tr,
+            te_ms=te,
+            ti_ms=ti,
+            scanning_sequence=_text(ds.get("ScanningSequence")),
+            image_type=image_type,
+            kernel=_text(ds.get("ConvolutionKernel")),
+        ),
+    )
+    row["sequence"], row["sequence_evidence"] = label.label, label.evidence
+    row["sequence_confidence"] = label.confidence
+    agent = ds.get("ContrastBolusAgent")
+    # The protocol name is often the exam protocol ("HEAD + GAD") shared by every
+    # series of the study, so it is only read when there is no description.
+    row["contrast"], row["contrast_evidence"] = classify_contrast(
+        texts[:1] if description else texts[1:2],
+        modality=modality,
+        sequence=label.label,
+        agent=None if agent is None else _text(agent),
+    )
+    kinds = {part.upper() for part in image_type}
+    row["is_localizer"] = label.label in {"localizer", "calibration"}
+    row["is_derived"] = bool(
+        image_type[:1] == ("DERIVED",)
+        or image_type[1:2] == ("SECONDARY",)
+        or kinds & _DERIVED_IMAGE_TYPES
+        or modality in _DERIVED_MODALITIES
+        or label.label in {"ADC", "segmentation"}
+    )
+    row["problems"] = "; ".join(notes)
+    return row
+
+
+def _index_dicom(
+    dataset: str, paths: Sequence[Path], problems: list[Problem]
+) -> list[dict[str, object]]:
+    """Group DICOM files by SeriesInstanceUID and describe each series."""
+    groups: dict[str, _DicomSeries] = {}
+    for path in paths:
+        try:
+            ds = pydicom.dcmread(path, stop_before_pixels=True, specific_tags=_FAST_TAGS)
+        except Exception as exc:  # a bad file is recorded and skipped
+            problems.append(Problem("unreadable_dicom", str(path), type(exc).__name__))
+            continue
+        uid = _text(ds.get("SeriesInstanceUID")) or f"folder:{path.parent}"
+        series = groups.setdefault(uid, _DicomSeries())
+        series.files.append(path)
+        orientation = _floats(ds.get("ImageOrientationPatient"), 6)
+        if orientation is not None:
+            series.orientations[path] = orientation
+        position = _floats(ds.get("ImagePositionPatient"), 3)
+        if position is not None:
+            series.positions.append(position)
+    return [_dicom_row(dataset, series, problems) for series in groups.values()]
+
+
+# --------------------------------------------------------------------------- #
+# NIfTI / BIDS
+# --------------------------------------------------------------------------- #
+
+
+@dataclass
+class _Tables:
+    """BIDS tables found in the dataset, keyed for lookup per image."""
+
+    scans: dict[str, dict[str, str]] = field(default_factory=lambda: {})
+    sessions: dict[tuple[str, str], dict[str, str]] = field(default_factory=lambda: {})
+    participants: dict[str, dict[str, str]] = field(default_factory=lambda: {})
+
+
+def _read_tsv(path: Path, problems: list[Problem]) -> list[dict[str, str]]:
+    try:
+        with path.open(newline="", encoding="utf-8-sig") as handle:
+            return [
+                {str(key): str(value or "") for key, value in record.items() if key}
+                for record in csv.DictReader(handle, delimiter="\t")
+            ]
+    except (OSError, UnicodeDecodeError, csv.Error) as exc:
+        problems.append(Problem("unreadable_table", str(path), type(exc).__name__))
+        return []
+
+
+def _load_tables(paths: Sequence[Path], problems: list[Problem]) -> _Tables:
+    tables = _Tables()
+    for path in paths:
+        name = path.name.lower()
+        if name.endswith("_scans.tsv"):
+            for record in _read_tsv(path, problems):
+                if record.get("filename"):
+                    tables.scans[str((path.parent / record["filename"]).resolve())] = record
+        elif name.endswith("_sessions.tsv"):
+            for record in _read_tsv(path, problems):
+                if record.get("session_id"):
+                    tables.sessions[(path.parent.name, record["session_id"])] = record
+        elif name == "participants.tsv":
+            for record in _read_tsv(path, problems):
+                participant = record.get("participant_id", "")
+                if participant:
+                    key = participant if participant.startswith("sub-") else f"sub-{participant}"
+                    tables.participants[key] = record
+    return tables
+
+
+def _strip_nifti_suffix(name: str) -> str:
+    lower = name.lower()
+    return name[:-7] if lower.endswith(".nii.gz") else name[:-4]
+
+
+def _bids_entities(stem: str) -> tuple[dict[str, str], str]:
+    """Split a BIDS file stem into its ``key-value`` entities and the suffix."""
+    entities: dict[str, str] = {}
+    suffix = ""
+    for part in stem.split("_"):
+        key, dash, value = part.partition("-")
+        if dash and key.isalnum() and value:
+            entities[key] = value
+        else:
+            suffix = part
+    return entities, suffix
+
+
+def _remove_token(text: str, token: str) -> str:
+    """Remove the first whole-token occurrence of *token* from a file stem."""
+    if not token:
+        return text
+    pattern = re.compile(rf"(?<![A-Za-z0-9]){re.escape(token)}(?![A-Za-z0-9])", re.IGNORECASE)
+    return pattern.sub(" ", text, count=1)
+
+
+def _load_sidecar(path: Path, problems: list[Problem]) -> dict[str, Any] | None:
+    try:
+        loaded = json.loads(path.read_text(encoding="utf-8-sig"))
+    except (OSError, UnicodeDecodeError, json.JSONDecodeError) as exc:
+        problems.append(Problem("unreadable_sidecar", str(path), type(exc).__name__))
+        return None
+    return cast("dict[str, Any]", loaded) if isinstance(loaded, dict) else None
+
+
+def _seconds_to_ms(value: object) -> float | None:
+    number = _number(value)
+    return None if number is None else round(number * 1000.0, 3)
+
+
+def _nifti_row(
+    dataset: str,
+    root: Path,
+    path: Path,
+    sidecars: set[Path],
+    tables: _Tables,
+    problems: list[Problem],
+) -> dict[str, object]:
+    """Describe one NIfTI image from its header, name, sidecar and BIDS tables."""
+    row = _empty_row(dataset)
+    row["path"] = str(path)
+    notes: list[str] = []
+    stem = _strip_nifti_suffix(path.name)
+    folders = path.relative_to(root).parts[:-1]
+    entities, suffix = _bids_entities(stem) if stem.startswith("sub-") else ({}, "")
+    subject_dirs = [i for i, part in enumerate(folders) if re.fullmatch(r"sub-[A-Za-z0-9]+", part)]
+    is_bids = "sub" in entities or bool(subject_dirs)
+    row["input_kind"] = "bids" if is_bids else "nifti"
+
+    sidecar_path = path.with_name(f"{stem}.json")
+    sidecar: dict[str, Any] = {}
+    if sidecar_path in sidecars:
+        sidecar = _load_sidecar(sidecar_path, problems) or {}
+        if not sidecar:
+            notes.append("sidecar could not be read")
+    elif is_bids:
+        notes.append("no JSON sidecar")
+
+    # ---- subject, session, derived ------------------------------------------
+    derived = any(part.lower() in _DERIVED_DIRS for part in folders)
+    session = ""
+    subject_dir = ""
+    name_text = stem
+    if is_bids:
+        subject = f"sub-{entities['sub']}" if "sub" in entities else folders[subject_dirs[-1]]
+        session_dir = next((part for part in folders if part.lower().startswith("ses-")), "")
+        session = f"ses-{entities['ses']}" if "ses" in entities else session_dir
+        below = folders[subject_dirs[-1] + 1 :] if subject_dirs else folders[-1:]
+        extra = [
+            part
+            for part in below
+            if not part.lower().startswith("ses-") and part.lower() not in _BIDS_DATATYPES
+        ]
+        if extra:
+            derived = True
+            notes.append(f"in non-BIDS folder '{'/'.join(extra)}'")
+        if _DERIVED_ENTITIES & set(entities):
+            derived = True
+        if "sub" not in entities:
+            notes.append("file name is not BIDS")
+        datatype = next((part for part in reversed(folders) if part in _BIDS_DATATYPES), "")
+    else:
+        datatype = ""
+        parents = list(folders)
+        while parents and parents[-1].lower() in _DERIVED_DIRS | _MASK_DIRS:
+            derived = True
+            parents.pop()
+        subject = parents[-1] if parents else ""
+        subject_dir = "/".join(parents)
+        if len(parents) >= 2 and _SESSION_DIR.fullmatch(parents[-1]):
+            remainder = _remove_token(_remove_token(stem, parents[-2]), parents[-1])
+            # "P1/T1/P1_T1_FLAIR.nii.gz": T1 is a timepoint folder. In
+            # "sub1/T1/image.nii.gz" the folder names the sequence instead.
+            if classify_sequence([("filename", remainder)]).label != "unknown" or not re.fullmatch(
+                r"[tT][12]", parents[-1]
+            ):
+                subject, session = parents[-2], parents[-1]
+                subject_dir = "/".join(parents[:-1])
+                name_text = remainder
+        if not session:
+            in_name = _SESSION_IN_NAME.search(stem)
+            if in_name is not None:
+                session = in_name.group(1)
+            name_text = _remove_token(_remove_token(stem, subject), session)
+        if not subject:
+            in_file = _SUBJECT_IN_NAME.search(stem)
+            subject = in_file.group(1) if in_file is not None else root.name
+            source = "the file name" if in_file is not None else "the dataset folder name"
+            notes.append(f"no subject folder; subject taken from {source}")
+            name_text = _remove_token(_remove_token(stem, subject), session)
+    row["subject_id"], row["session_id"] = subject, session
+    row["_subject_dir"] = subject_dir
+
+    # ---- header --------------------------------------------------------------
+    plane = PlaneResult("unknown", None, "NIfTI header could not be read")
+    try:
+        image = cast("nib.Nifti1Image", nib.load(str(path)))
+        shape = tuple(int(size) for size in image.shape)
+        zooms = [float(value) for value in image.header.get_zooms()[:3]]
+        affine = np.asarray(image.affine, dtype=float)
+        plane = plane_from_affine(affine, shape)
+        if len(zooms) >= 3:
+            row["voxel_x_mm"], row["voxel_y_mm"], row["voxel_z_mm"] = (_round(z) for z in zooms)
+            row["slice_thickness_mm"] = _round(max(zooms))
+        if len(shape) >= 3:
+            row["n_slices"] = shape[2]
+        if len(shape) > 3 and shape[3] > 1:
+            notes.append(f"4D file with {shape[3]} volumes")
+    except Exception as exc:  # truncated, missing annex content, not NIfTI ...
+        problems.append(Problem("unreadable_nifti", str(path), type(exc).__name__))
+        notes.append(f"NIfTI header could not be read ({type(exc).__name__})")
+
+    # ---- sidecar and tables --------------------------------------------------
+    iop = sidecar.get("ImageOrientationPatientDICOM")
+    if isinstance(iop, list) and len(cast("list[object]", iop)) == 6:
+        plane = plane_from_iop(
+            cast("list[float]", iop), "ImageOrientationPatientDICOM in the JSON sidecar"
+        )
+    _apply_plane(row, plane)
+    acquisition = _text(sidecar.get("MRAcquisitionType")).upper()
+    row["is_3d"] = {"3D": True, "2D": False}.get(acquisition, "" if plane.is_3d is None else True)
+    thickness = _number(sidecar.get("SliceThickness"))
+    if thickness is not None:
+        row["slice_thickness_mm"] = _round(thickness)
+
+    scan = tables.scans.get(str(path.resolve()), {})
+    session_record = tables.sessions.get((subject, session), {})
+    participant = tables.participants.get(subject, {})
+    candidates = [
+        ("sidecar AcquisitionDateTime", sidecar.get("AcquisitionDateTime")),
+        ("sidecar AcquisitionDate", sidecar.get("AcquisitionDate")),
+        ("sidecar StudyDate", sidecar.get("StudyDate")),
+        ("scans.tsv acq_time", scan.get("acq_time")),
+        ("sessions.tsv acq_time", session_record.get("acq_time")),
+    ]
+    row["_date"], date_note = _first_date(candidates)
+    if date_note:
+        notes.append(date_note)
+
+    tr = _seconds_to_ms(sidecar.get("RepetitionTime"))
+    te = _seconds_to_ms(sidecar.get("EchoTime"))
+    ti = _seconds_to_ms(sidecar.get("InversionTime"))
+    row["tr_ms"], row["te_ms"], row["ti_ms"] = _round(tr), _round(te), _round(ti or None)
+    description = _text(sidecar.get("SeriesDescription"))
+    image_type = tuple(_text(sidecar.get("ImageType")).split("\\")) if sidecar else ()
+    row["series_description"] = description
+    row["image_type"] = "\\".join(image_type)
+    row["study_uid"] = _text(sidecar.get("StudyInstanceUID"))
+    row["series_uid"] = _text(sidecar.get("SeriesInstanceUID"))
+    row["series_number"] = _round(_number(sidecar.get("SeriesNumber")), 0)
+    row["body_part"] = _text(sidecar.get("BodyPartExamined"))
+    row["manufacturer"] = _text(sidecar.get("Manufacturer"))
+    row["model"] = _text(sidecar.get("ManufacturersModelName"))
+    row["field_strength_t"] = _round(_number(sidecar.get("MagneticFieldStrength")))
+    age = (
+        _age_years(session_record.get("age"))
+        or _age_years(participant.get("age"))
+        or _age_years(sidecar.get("PatientAge"))
+    )
+    row["age_at_scan"] = _round(age, 2)
+    row["sex"] = _sex(participant.get("sex")) or _sex(sidecar.get("PatientSex"))
+
+    # ---- labels --------------------------------------------------------------
+    modality = _text(sidecar.get("Modality")).upper()
+    if not modality and datatype:
+        modality = "MR" if datatype in _MR_DATATYPES else "PT" if datatype == "pet" else ""
+    texts = [("description", description), ("protocol", _text(sidecar.get("ProtocolName")))]
+    if not is_bids or "sub" not in entities:
+        texts.append(("filename", name_text))
+        if folders and folders[-1] != subject and folders[-1] != session:
+            texts.append(("folder", folders[-1]))
+    label = classify_sequence(
+        texts,
+        modality=modality,
+        bids_suffix=suffix,
+        params=AcquisitionParams(
+            tr_ms=tr,
+            te_ms=te,
+            ti_ms=ti,
+            scanning_sequence=_text(sidecar.get("ScanningSequence")),
+            image_type=image_type,
+        ),
+    )
+    row["sequence"], row["sequence_evidence"] = label.label, label.evidence
+    row["sequence_confidence"] = label.confidence
+    if not modality:
+        modality = (
+            "MR"
+            if label.label in MR_LABELS
+            else {"CT": "CT", "PET": "PT", "XR": "CR"}.get(label.label, "")
+        )
+    row["modality"] = modality
+    agent = sidecar.get("ContrastBolusAgent")
+    row["contrast"], row["contrast_evidence"] = classify_contrast(
+        texts[:1] if description else texts[1:],
+        modality=modality,
+        sequence=label.label,
+        ce_entity=entities.get("ce", ""),
+        agent=None if agent is None else _text(agent),
+    )
+    kinds = {part.upper() for part in image_type}
+    row["is_localizer"] = label.label in {"localizer", "calibration"}
+    row["is_derived"] = bool(
+        derived
+        or label.label in {"segmentation", "ADC"}
+        or "DERIVED" in kinds
+        or kinds & _DERIVED_IMAGE_TYPES
+    )
+    row["problems"] = "; ".join(notes)
+    return row
+
+
+# --------------------------------------------------------------------------- #
+# Sessions
+# --------------------------------------------------------------------------- #
+
+
+def _disambiguate_subjects(frame: pd.DataFrame) -> None:
+    """Keep same-named subject folders in different branches apart.
+
+    ``cross_sectional/patient01`` and ``longitudinal/patient01`` are different
+    people; their subject id becomes the folder path relative to the dataset.
+    """
+    plain = col(frame, "input_kind") == "nifti"
+    if not plain.any():
+        return
+    branches = cast("pd.Series", rows(frame, plain).groupby("subject_id")["_subject_dir"].nunique())
+    clashing = [str(name) for name, count in branches.items() if count > 1]
+    if clashing:
+        mask = plain & col(frame, "subject_id").isin(clashing) & (col(frame, "_subject_dir") != "")
+        frame.loc[mask, "subject_id"] = frame.loc[mask, "_subject_dir"]
+
+
+def _any_label(labels: pd.Series) -> bool:
+    return bool((labels != "").any())
+
+
+def _all_dated(dates: pd.Series) -> bool:
+    return bool(dates.notna().all())
+
+
+def _add_note(frame: pd.DataFrame, mask: pd.Series, note: str) -> None:
+    """Append *note* to the ``problems`` cell of the rows selected by *mask*."""
+    existing = cast("pd.Series", col(frame, "problems")[mask]).astype(str)
+    frame.loc[mask, "problems"] = (existing + "; " + note).str.removeprefix("; ")
+
+
+def _assign_sessions(frame: pd.DataFrame) -> None:
+    """Fill session_date, session_index and days_since_first_session in place.
+
+    A session is a distinct study date (fallback: StudyInstanceUID) per subject
+    for DICOM, and the session label for BIDS and plain folders. Sessions are
+    numbered by date when every session of the subject has one, otherwise by
+    label order. Day differences are computed by pandas.
+    """
+    labelled = frame.groupby("subject_id")["session_id"].transform(_any_label)
+    frame.loc[~labelled, "session_id"] = "1"
+    orphans = col(frame, "session_id") == ""
+    _add_note(frame, orphans, "not assigned to a session")
+
+    dated = rows(frame, ~orphans).assign(_when=pd.to_datetime(col(frame, "_date"), errors="coerce"))
+    sessions = (
+        dated.groupby(["subject_id", "session_id"], sort=False)["_when"]
+        .agg(session_when="min", n_dates="nunique")
+        .reset_index()
+    )
+    if sessions.empty:
+        return
+    all_dated = sessions.groupby("subject_id")["session_when"].transform(_all_dated)
+    sessions["_label_key"] = natural_rank(col(sessions, "session_id"))
+    by_label = sessions.sort_values("_label_key", kind="stable")
+    by_date = by_label.sort_values("session_when", kind="stable")
+    ordered = pd.concat(
+        [
+            rows(by_date, all_dated.loc[by_date.index]),
+            rows(by_label, ~all_dated.loc[by_label.index]),
+        ]
+    )
+    ordered["session_index"] = ordered.groupby("subject_id").cumcount() + 1
+    first = ordered.groupby("subject_id")["session_when"].transform("min")
+    ordered["days_since_first_session"] = (col(ordered, "session_when") - first).dt.days
+    ordered["session_date"] = col(ordered, "session_when").dt.strftime("%Y-%m-%d")
+
+    merged = frame[["subject_id", "session_id"]].merge(
+        ordered[
+            [
+                "subject_id",
+                "session_id",
+                "session_date",
+                "session_index",
+                "days_since_first_session",
+                "n_dates",
+            ]
+        ],
+        on=["subject_id", "session_id"],
+        how="left",
+    )
+    merged.index = frame.index
+    frame["session_date"] = col(merged, "session_date").fillna("")
+    frame["session_index"] = col(merged, "session_index").astype("Int64")
+    frame["days_since_first_session"] = col(merged, "days_since_first_session").astype("Int64")
+    spread = col(merged, "n_dates").fillna(0) > 1
+    _add_note(frame, spread, "session holds several dates; the earliest is used")
+
+
+def build_series_index(dataset_dir: str | Path) -> IndexBuild:
+    """Index a dataset folder: one row per DICOM series or NIfTI image.
+
+    Args:
+        dataset_dir: Folder holding DICOM, NIfTI (+JSON sidecars), BIDS, or a mix.
+
+    Returns:
+        An :class:`IndexBuild` with the series table and the recorded problems.
+
+    Raises:
+        NotADirectoryError: If *dataset_dir* is not a folder.
+    """
+    root = Path(dataset_dir).resolve()
+    if not root.is_dir():
+        raise NotADirectoryError(f"dataset folder not found: {root}")
+    found = _walk(root)
+    problems = found.problems
+
+    dataset = root.name
+    description = root / "dataset_description.json"
+    if description in found.json_files:
+        named = (_load_sidecar(description, problems) or {}).get("Name")
+        if isinstance(named, str) and named.strip():
+            dataset = named.strip()
+
+    records = _index_dicom(dataset, found.dicom, problems)
+    sidecars = set(found.json_files)
+    tables = _load_tables(found.tsv_files, problems)
+    records.extend(
+        _nifti_row(dataset, root, path, sidecars, tables, problems) for path in found.nifti
+    )
+
+    # Sidecars whose image is missing: a BIDS-named JSON with no sibling data file.
+    for path in found.json_files:
+        stem = path.name[:-5]
+        if not stem.startswith("sub-") or stem.endswith(("_scans", "_sessions")):
+            continue
+        siblings = [other for other in path.parent.glob(f"{stem}.*") if other != path]
+        if not siblings:
+            problems.append(Problem("sidecar_without_image", str(path), "no image next to it"))
+
+    frame = pd.DataFrame(
+        records, columns=pd.Index([*INDEX_COLUMNS, "_date", "_subject_dir"])
+    ).fillna("")
+    if not frame.empty:
+        _disambiguate_subjects(frame)
+        _assign_sessions(frame)
+        with_images = {
+            (str(subject), str(session))
+            for subject, session in zip(
+                col(frame, "subject_id"), col(frame, "session_id"), strict=True
+            )
+        }
+        for folder in found.session_dirs:
+            if (folder.parent.name, folder.name) not in with_images:
+                problems.append(
+                    Problem("session_without_images", str(folder), "session folder has no image")
+                )
+        frame["_series_sort"] = pd.to_numeric(col(frame, "series_number"), errors="coerce")
+        frame["_subject_key"] = natural_rank(col(frame, "subject_id"))
+        frame = frame.sort_values(
+            ["_subject_key", "session_index", "_series_sort", "path"], kind="stable"
+        ).reset_index(drop=True)
+    else:
+        frame["session_index"] = col(frame, "session_index").astype("Int64")
+    newest = datetime.fromtimestamp(found.newest, tz=UTC).isoformat(timespec="seconds")
+    index = cast("pd.DataFrame", frame[list(INDEX_COLUMNS)]).copy()
+    return IndexBuild(index, problems, newest, found.n_files)
+
+
+def _counts(series: pd.Series) -> dict[str, int]:
+    """Value counts as a plain ``{value: n}`` dict, most frequent first."""
+    return {str(key): int(value) for key, value in series.value_counts().items()}
+
+
+def stack_version() -> str:
+    """Installed version of this stack, recorded with every index."""
+    try:
+        return version("medmcp-cohort")
+    except PackageNotFoundError:
+        return "unknown"
+
+
+def summarise_index(
+    build: IndexBuild, dataset_dir: str | Path, index_path: str | Path
+) -> dict[str, Any]:
+    """Condense an index into the compact summary stored as ``dataset_summary.json``.
+
+    The keys are a stable contract: the MedMCP core reads this file to tell the
+    model what a folder contains. All counts come from pandas.
+
+    Args:
+        build: The outcome of :func:`build_series_index`.
+        dataset_dir: The indexed folder.
+        index_path: Where ``series_index.csv`` was written.
+
+    Returns:
+        A JSON-serialisable dict (see the README for the key list).
+    """
+    frame = build.frame
+    sessions = rows(frame, col(frame, "session_id") != "").drop_duplicates(
+        subset=["subject_id", "session_id"]
+    )
+    dated = rows(sessions, col(sessions, "session_date") != "")
+    per_subject = sessions.groupby("subject_id").size()
+    known = col(frame, "sequence") != "unknown"
+    problem_counts = Counter(problem.kind for problem in build.problems)
+    examples: dict[str, list[str]] = {}
+    for problem in build.problems:
+        bucket = examples.setdefault(problem.kind, [])
+        if len(bucket) < 3:
+            bucket.append(problem.path)
+    return {
+        "schema_version": INDEX_SCHEMA_VERSION,
+        "tool": "medmcp-cohort index_dataset",
+        "tool_version": stack_version(),
+        "created": datetime.now(tz=UTC).isoformat(timespec="seconds"),
+        "dataset": str(col(frame, "dataset").iloc[0]) if len(frame) else Path(dataset_dir).name,
+        "dataset_dir": str(Path(dataset_dir).resolve()),
+        "index_path": str(index_path),
+        "newest_mtime": build.newest_mtime,
+        "n_files_seen": build.n_files,
+        "n_subjects": int(col(frame, "subject_id").nunique()),
+        "n_sessions": len(sessions),
+        "n_series": len(frame),
+        "sessions_per_subject": (
+            {
+                "min": int(per_subject.min()),
+                "median": float(per_subject.median()),
+                "max": int(per_subject.max()),
+            }
+            if len(per_subject)
+            else {}
+        ),
+        "n_subjects_with_2plus_sessions": int((per_subject >= 2).sum()),
+        "input_kinds": _counts(col(frame, "input_kind")),
+        "modalities": _counts(col(frame, "modality").replace("", "unknown")),
+        "sequences": _counts(col(frame, "sequence")),
+        "planes": _counts(col(frame, "plane")),
+        "contrast": _counts(col(frame, "contrast")),
+        "date_coverage": f"{len(dated)} sessions with a usable date / {len(sessions)} sessions",
+        "n_sessions_with_date": len(dated),
+        "first_session_date": str(col(dated, "session_date").min()) if len(dated) else None,
+        "last_session_date": str(col(dated, "session_date").max()) if len(dated) else None,
+        "n_unknown_sequence": int((~known).sum()),
+        "n_low_confidence_sequence": int(
+            (known & (col(frame, "sequence_confidence") == "low")).sum()
+        ),
+        "n_unknown_plane": int((col(frame, "plane") == "unknown").sum()),
+        "n_unknown_contrast": int((col(frame, "contrast") == "unknown").sum()),
+        "n_localizer": int((col(frame, "is_localizer") == True).sum()),  # noqa: E712  # object column
+        "n_derived": int((col(frame, "is_derived") == True).sum()),  # noqa: E712  # object column
+        "n_series_with_problems": int((col(frame, "problems") != "").sum()),
+        "n_problems": len(build.problems),
+        "problems": dict(problem_counts.most_common()),
+        "problem_examples": examples,
+    }

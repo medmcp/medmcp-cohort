@@ -17,7 +17,18 @@ import pytest
 from medmcp_cohort import engine
 
 # Imported by the engine submodules, never needed to describe a tool's schema.
-HEAVY = ("ehrapy", "anndata", "pandas", "statsmodels", "holoviews", "panel", "bokeh")
+HEAVY = (
+    "ehrapy",
+    "anndata",
+    "pandas",
+    "statsmodels",
+    "holoviews",
+    "panel",
+    "bokeh",
+    "pydicom",
+    "nibabel",
+    "numpy",
+)
 
 
 def test_importing_server_does_not_load_the_analysis_stack() -> None:
