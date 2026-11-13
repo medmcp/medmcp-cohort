@@ -18,7 +18,9 @@ For ANY question about a folder's contents, sessions, dates, sequences,
 orientation, contrast or selection:
 
 1. `index_dataset(dataset_dir)` — once per folder.
-2. `summarize_dataset(index_path)` and/or `select_series(index_path, criteria)`.
+2. `summarize_dataset(index_path)` and/or `select_series(index_path, criteria)` —
+   one call each. Each result is complete; do not repeat the call, and do not
+   open or reformat the CSV files it wrote.
 
 Never answer these by listing folders, reading headers or JSON sidecars, or
 writing a script (`ls`, `find`, `cat`, Python, nibabel, pydicom). The tools read
@@ -34,6 +36,7 @@ shown. If the tools cannot answer, say so and ask — do not fall back to a scri
 | "How far apart are the sessions?" / "Time between session 1 and 2?" / "Follow-up interval?" | `summarize_dataset` → `interval_days_*`, `intervals_path` |
 | "Which sessions does each subject have, and when?" | `summarize_dataset` → `sessions_path` |
 | "Who has which scans?" / "What is missing?" | `summarize_dataset(require=[...])` → `availability_path`, `missing_path` |
+| "How many subjects in the cross-sectional part?" (folder with several collections) | `index_dataset` → `collections`; `summarize_dataset(collection=...)` |
 | "Only the coronal ones" / "only FLAIR" / "only the first session" | `select_series` |
 | "Who has T1 with contrast and FLAIR in one session?" | `select_series` with `require_in_session` |
 
@@ -56,8 +59,10 @@ index_dataset(dataset_dir="/data/study")
 summarize_dataset(index_path="/data/study")
 ```
 
-Report `interval_days_by_session_pair` exactly as returned and give
-`intervals_path` as the table.
+Report `interval_days_first_to_second` (first to second session) and
+`interval_days_all_consecutive` exactly as returned, say which is which, paste
+`intervals_table_markdown` as the table and give `intervals_path` for the file.
+Always add the `dates.note` sentence (sessions without a date are left out).
 
 "Select only the coronal series."
 
@@ -74,7 +79,8 @@ select_series(index_path="/data/study",
 
 Other criteria: `sequence`, `contrast` (`"yes"`/`"no"`), `modality`, `is_3d`,
 `min_slice_thickness_mm` / `max_slice_thickness_mm`, `session_index` (1 = first
-session), `subjects`, `include_localizers`, `include_derived`, `unknown_policy`.
+session), `subjects`, `collection`, `include_localizers`, `include_masks`,
+`exclude_derived`, `unknown_policy`.
 
 ## Reporting
 
@@ -83,19 +89,33 @@ session), `subjects`, `include_localizers`, `include_derived`, `unknown_policy`.
   a file name or from what is usual.
 - **No contrast tag is not "no contrast".** Only series with `contrast = yes`
   count as enhanced; say how many are unknown.
-- **No dates, no interval.** If `intervals_available` is false, say the time
-  between sessions cannot be determined and repeat `interval_note`, which names
-  where dates could come from (clinical table, sidecars). Never estimate.
+- **Several collections in one folder.** If `collections` is not empty, the
+  folder holds separate datasets (e.g. `cross_sectional/raw` and
+  `longitudinal/raw`). Say so and answer per collection; if the question names
+  one, give that collection's counts, not the totals. Equally named subjects in
+  two collections are different people.
+- **No dates, no interval — but name the tables.** If `intervals_available` is
+  false, say the time between sessions cannot be determined from the image
+  metadata and repeat `dates.note`. It names the clinical tables in the folder
+  that may hold dates or intervals (e.g. `patient_info.csv`, column
+  `days_between_studies`). Then use medmcp-stats `describe_table` on that column
+  or ask the user which column holds the visit dates. Never estimate, and never
+  stop at "cannot be determined" when a table is named.
+- **Some dates missing.** Statistics cover only sessions with a date; say how
+  many were left out (`dates.note`).
 - **Numbers come from the tools.** Quote counts and statistics as returned; do
   not add, average or convert them yourself.
-- **Say what was left out.** `select_series` drops localizers and derived series
-  (reformats such as coronal MPRs, maps, masks) by default and drops unknown
-  values. Report `dropped_as_unknown` and
-  `n_matching_if_localizers_and_derived_included`, and offer the re-run with
-  `include_derived` / `include_localizers` / `unknown_policy`.
+- **Say what was left out.** Repeat the `summary` sentence of `select_series`.
+  Reformatted series (coronal MPR, "COR BODY") are selected and marked
+  `is_derived`; localizers, masks and non-image objects are held back and
+  counted (`n_localizers_held_back`, `n_masks_held_back`); unknown values are
+  dropped (`dropped_as_unknown`). Offer `include_localizers`, `include_masks`,
+  `exclude_derived` or `unknown_policy` when the user wants it differently.
 - **Low confidence is flagged.** Mention `n_low_confidence_sequence`; the index
   column `sequence_evidence` says why each label was given.
-- **Tables are files.** Point to the CSV paths; show previews only as "first rows".
+- **Tables come ready.** Paste `intervals_table_markdown`,
+  `availability_table_markdown` or `selected_table_markdown` as they are and
+  give the CSV path for the full table.
 - **Be brief.** State the answer and the table path; do not narrate the steps.
 
 ## Gotchas
@@ -105,7 +125,8 @@ session), `subjects`, `include_localizers`, `include_derived`, `unknown_policy`.
   intervals are valid even when the calendar dates are not.
 - Placeholder dates (year 1925 or earlier, e.g. `1900-01-01`) are ignored.
 - `oblique` means the slice normal is more than 30° from every anatomical axis.
-  An isotropic 3D NIfTI without sidecar has plane `unknown`.
+  An isotropic 3D NIfTI without sidecar has plane `unknown`. A multi-plane
+  localizer has plane `mixed`.
 - Outputs go to `<dataset_dir>/.medmcp/` unless `output_dir` is given; pass
   `output_dir` when the dataset folder is read-only.
 - After selecting, hand `selection_path` (the manifest CSV) to the pipeline or

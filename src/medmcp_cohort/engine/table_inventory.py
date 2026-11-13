@@ -1,0 +1,264 @@
+"""Inventory of tabular files (CSV/TSV/XLSX) lying in a dataset folder.
+
+Clinical tables often hold what the image headers lack: visit dates, days
+between studies, age at scan. This module only *lists* such tables — path, row
+count, column names and which columns look like a subject id, a date, a time
+span or a visit label — so that a summary can point at them. It never computes
+anything from their values and never decides which column is the right one.
+
+Only the header and a handful of rows are read. Semicolon delimiters, a title
+row above the header and two-row headers are tolerated.
+"""
+
+from __future__ import annotations
+
+import csv
+import re
+from collections.abc import Sequence
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Final
+
+#: At most this many tables are described; further ones are only counted.
+MAX_TABLES: Final = 40
+#: Rows are only counted for files up to this size.
+MAX_COUNT_BYTES: Final = 50 * 1024 * 1024
+#: Columns kept per table.
+MAX_COLUMNS: Final = 80
+TABLE_SUFFIXES: Final = (".csv", ".tsv", ".tab", ".xlsx", ".xls")
+
+_SAMPLE_LINES: Final = 8
+_DELIMITERS: Final = (",", ";", "\t", "|")
+# BIDS tables the index already consumes, or that describe signals, not visits.
+_BIDS_CONSUMED = re.compile(
+    r"(?:^participants|_scans|_sessions|_events|_channels|_electrodes|_physio|_stim|"
+    r"_coordsystem|_bold|_dwi|_blood|_aslcontext)\.tsv$",
+    re.IGNORECASE,
+)
+_ROLE_PATTERNS: Final[dict[str, re.Pattern[str]]] = {
+    "subject": re.compile(
+        r"^(?:id|ids|pid|mrn|subject|subjects|sub|patient|patienten|pat|participant|proband|"
+        r"case|name)(?:$|[ _-]?(?:id|nr|no|number|code|name)$)|subject[ _-]?id|patient[ _-]?id|"
+        r"participant[ _-]?id",
+        re.IGNORECASE,
+    ),
+    "date": re.compile(
+        r"date|datum|acq[ _-]?time|birth|geburt|\bdob\b|untersuchung|exam", re.IGNORECASE
+    ),
+    "time": re.compile(
+        r"days?(?![a-z])|tage?(?![a-z])|interval|intervall|months?(?![a-z])|monate?(?![a-z])|"
+        r"weeks?(?![a-z])|wochen?(?![a-z])|years?(?![a-z])|jahre?(?![a-z])|duration|dauer|"
+        r"since|between|follow[ _-]?up|(?<![a-z])fu(?![a-z])|(?<![a-z])age(?![a-z])|"
+        r"(?<![a-z])alter(?![a-z])|time|zeit|delay|onset",
+        re.IGNORECASE,
+    ),
+    "session": re.compile(
+        r"visit|session|(?<![a-z])ses(?![a-z])|time[ _-]?point|(?<![a-z])tp(?![a-z])|"
+        r"wave|baseline|termin",
+        re.IGNORECASE,
+    ),
+}
+
+
+@dataclass
+class TableInfo:
+    """What one tabular file looks like from its first rows.
+
+    Attributes:
+        path: Path relative to the dataset folder.
+        n_rows: Data rows (header excluded), or None when not counted.
+        columns: Column names (truncated to :data:`MAX_COLUMNS`).
+        delimiter: Detected delimiter (``,``, ``;``, ``tab``) or ``xlsx``.
+        header_rows: 1, or 2 when the header spans two rows.
+        subject_columns: Columns that look like a subject id.
+        date_columns: Columns that look like a date.
+        time_columns: Columns that look like a time span or age (days, months,
+            interval, age ...).
+        session_columns: Columns that look like a visit or timepoint label.
+        note: Anything unusual (unreadable, title row skipped ...).
+    """
+
+    path: str
+    n_rows: int | None = None
+    columns: list[str] = field(default_factory=lambda: [])
+    delimiter: str = ""
+    header_rows: int = 1
+    subject_columns: list[str] = field(default_factory=lambda: [])
+    date_columns: list[str] = field(default_factory=lambda: [])
+    time_columns: list[str] = field(default_factory=lambda: [])
+    session_columns: list[str] = field(default_factory=lambda: [])
+    note: str = ""
+
+    def as_record(self) -> dict[str, object]:
+        """Flatten to one CSV row (lists joined with ``; ``)."""
+        return {
+            "path": self.path,
+            "n_rows": "" if self.n_rows is None else self.n_rows,
+            "n_columns": len(self.columns),
+            "delimiter": self.delimiter,
+            "header_rows": self.header_rows,
+            "subject_columns": "; ".join(self.subject_columns),
+            "date_columns": "; ".join(self.date_columns),
+            "time_columns": "; ".join(self.time_columns),
+            "session_columns": "; ".join(self.session_columns),
+            "columns": "; ".join(self.columns),
+            "note": self.note,
+        }
+
+    def as_summary(self) -> dict[str, object]:
+        """Compact form for ``dataset_summary.json`` (all column names are in tables.csv)."""
+        return {
+            "path": self.path,
+            "n_rows": self.n_rows,
+            "n_columns": len(self.columns),
+            "subject_columns": self.subject_columns,
+            "date_columns": self.date_columns,
+            "time_columns": self.time_columns,
+            "session_columns": self.session_columns,
+        }
+
+
+def is_inventory_candidate(path: Path) -> bool:
+    """True for a tabular file that is not a BIDS table the index already reads."""
+    name = path.name.lower()
+    if not name.endswith(TABLE_SUFFIXES) or name.startswith("~$"):
+        return False
+    return _BIDS_CONSUMED.search(name) is None
+
+
+def _is_number(text: str) -> bool:
+    try:
+        float(text.replace(",", "."))
+    except ValueError:
+        return False
+    return True
+
+
+def _header_from_rows(rows: Sequence[Sequence[str]]) -> tuple[list[str], int, str]:
+    """Pick the header among the first rows; returns (columns, header_rows, note).
+
+    A leading row with a single filled cell is a title and is skipped. When the
+    row under the header is also all text and the header has gaps (merged group
+    labels), the two rows are combined into ``"group sub"`` names.
+    """
+    cleaned = [[cell.strip() for cell in row] for row in rows]
+    cleaned = [row for row in cleaned if any(row)]
+    if not cleaned:
+        return [], 1, "empty table"
+    note = ""
+    width = max(len(row) for row in cleaned)
+    start = 0
+    while start < len(cleaned) - 1 and width > 1 and sum(1 for c in cleaned[start] if c) <= 1:
+        start += 1
+        note = "title row above the header skipped"
+    top = cleaned[start] + [""] * (width - len(cleaned[start]))
+    below = cleaned[start + 1] if start + 1 < len(cleaned) else []
+    below = list(below) + [""] * (width - len(below))
+    gaps = sum(1 for cell in top if not cell)
+    below_is_text = bool(below) and all(not _is_number(cell) for cell in below if cell)
+    if gaps and below_is_text and sum(1 for cell in below if cell) > sum(1 for c in top if c):
+        columns: list[str] = []
+        group = ""
+        for upper, lower in zip(top, below, strict=True):
+            group = upper or group
+            columns.append(" ".join(part for part in (group, lower) if part) or "unnamed")
+        return columns, 2, (note + "; " if note else "") + "two-row header combined"
+    return [cell or f"unnamed_{i + 1}" for i, cell in enumerate(top)], 1, note
+
+
+def _read_text_table(path: Path, info: TableInfo) -> list[list[str]]:
+    with path.open(newline="", encoding="utf-8-sig", errors="replace") as handle:
+        lines = [line for _, line in zip(range(_SAMPLE_LINES), handle, strict=False)]
+    if not lines:
+        return []
+    counts = {delimiter: sum(line.count(delimiter) for line in lines) for delimiter in _DELIMITERS}
+    delimiter = (
+        "\t" if path.suffix.lower() in {".tsv", ".tab"} else max(counts, key=counts.__getitem__)
+    )
+    info.delimiter = "tab" if delimiter == "\t" else delimiter
+    if path.stat().st_size <= MAX_COUNT_BYTES:
+        with path.open("rb") as handle:
+            total = sum(1 for line in handle if line.strip())
+        info.n_rows = total
+    return [list(row) for row in csv.reader(lines, delimiter=delimiter)]
+
+
+def _read_excel(path: Path, info: TableInfo) -> list[list[str]]:
+    # Imported here: openpyxl is only needed when a workbook is present.
+    from openpyxl import load_workbook
+
+    workbook = load_workbook(path, read_only=True, data_only=True)
+    try:
+        sheet = workbook.worksheets[0]
+        info.delimiter = "xlsx"
+        if len(workbook.worksheets) > 1:
+            info.note = f"first of {len(workbook.worksheets)} sheets ('{sheet.title}')"
+        info.n_rows = sheet.max_row
+        rows: list[list[str]] = []
+        for row in sheet.iter_rows(min_row=1, max_row=_SAMPLE_LINES, values_only=True):
+            rows.append(["" if cell is None else str(cell) for cell in row])
+        return rows
+    finally:
+        workbook.close()
+
+
+def describe_table(path: Path, root: Path) -> TableInfo:
+    """Describe one tabular file from its first rows; never raises.
+
+    Args:
+        path: The table file.
+        root: The dataset folder, for the relative path.
+
+    Returns:
+        A :class:`TableInfo`; unreadable files carry a note and no columns.
+    """
+    info = TableInfo(path=str(path.relative_to(root)))
+    try:
+        if path.suffix.lower() == ".xls":
+            info.note = "legacy .xls not read; open it with medmcp-stats describe_table"
+            return info
+        rows = (
+            _read_excel(path, info)
+            if path.suffix.lower() == ".xlsx"
+            else _read_text_table(path, info)
+        )
+    except Exception as exc:  # a broken table is listed, not fatal
+        info.note = f"could not be read ({type(exc).__name__})"
+        return info
+    columns, header_rows, note = _header_from_rows(rows)
+    info.header_rows = header_rows
+    info.note = "; ".join(part for part in (info.note, note) if part)
+    if info.n_rows is not None:
+        skipped = header_rows + (1 if "title row" in note else 0)
+        info.n_rows = max(0, info.n_rows - skipped)
+    info.columns = columns[:MAX_COLUMNS]
+    if len(columns) > MAX_COLUMNS:
+        info.note = "; ".join(
+            part
+            for part in (info.note, f"{len(columns)} columns, first {MAX_COLUMNS} listed")
+            if part
+        )
+    for column in info.columns:
+        if _ROLE_PATTERNS["subject"].search(column):
+            info.subject_columns.append(column)
+        elif _ROLE_PATTERNS["date"].search(column):
+            info.date_columns.append(column)
+        elif _ROLE_PATTERNS["time"].search(column):
+            info.time_columns.append(column)
+        elif _ROLE_PATTERNS["session"].search(column):
+            info.session_columns.append(column)
+    return info
+
+
+def inventory_tables(paths: Sequence[Path], root: Path) -> list[TableInfo]:
+    """Describe up to :data:`MAX_TABLES` tabular files, shallowest paths first.
+
+    Args:
+        paths: Candidate table files found in the dataset folder.
+        root: The dataset folder.
+
+    Returns:
+        One :class:`TableInfo` per described table.
+    """
+    ordered = sorted(paths, key=lambda path: (len(path.relative_to(root).parts), str(path)))
+    return [describe_table(path, root) for path in ordered[:MAX_TABLES]]

@@ -539,18 +539,103 @@ def test_dicom_placeholder_date_falls_back_to_study_uid(tmp_path: Path) -> None:
     assert frame["problems"].str.contains("placeholder date 1900-01-01 ignored").all()
 
 
-def test_mixed_orientation_series_reports_majority(tmp_path: Path) -> None:
-    """A stack with one stray orientation is labelled by its most frequent plane."""
+def _set_orientation(path: Path, iop: list[float]) -> None:
+    ds = pydicom.dcmread(path)
+    ds.ImageOrientationPatient = iop
+    ds.save_as(path, enforce_file_format=True)
+
+
+def test_one_stray_instance_does_not_change_the_plane(tmp_path: Path) -> None:
+    """A stack where nearly every instance shares a plane keeps it, with the tally."""
     root = tmp_path / "d"
-    uid = _write_series(root / "s", patient="P1", study_date="20200101", description="T2 ax", n=4)
-    stray = pydicom.dcmread(root / "s" / "002.dcm")
-    stray.ImageOrientationPatient = CORONAL
-    stray.save_as(root / "s" / "002.dcm", enforce_file_format=True)
+    _write_series(root / "s", patient="P1", study_date="20200101", description="T2 ax", n=12)
+    _set_orientation(root / "s" / "002.dcm", CORONAL)
     row = build_series_index(root).frame.iloc[0]
-    assert row["series_uid"] == uid
     assert row["plane"] == "axial"
-    assert "mixes orientations" in row["plane_evidence"]
+    assert "92% of the instances share this plane (axial x11, coronal x1)" in row["plane_evidence"]
     assert "mixes several orientations" in row["problems"]
+
+
+def test_multi_plane_localizer_is_mixed(tmp_path: Path) -> None:
+    """A three-plane scout has no single plane; a vote would present a guess as fact."""
+    root = tmp_path / "d"
+    _write_series(root / "s", patient="P1", study_date="20200101", description="3-pl LOC", n=5)
+    _set_orientation(root / "s" / "000.dcm", CORONAL)
+    _set_orientation(root / "s" / "001.dcm", SAGITTAL)
+    row = build_series_index(root).frame.iloc[0]
+    assert bool(row["is_localizer"])
+    assert (row["plane"], row["obliquity_deg"]) == ("mixed", "")
+    assert row["plane_evidence"] == (
+        "multi-plane localizer: instances are axial x3, coronal x1, sagittal x1"
+    )
+
+
+def test_series_without_dominant_plane_is_mixed(tmp_path: Path) -> None:
+    """Half axial, half coronal images in one series are not called either."""
+    root = tmp_path / "d"
+    _write_series(root / "s", patient="P1", study_date="20200101", description="T2 tse", n=4)
+    _set_orientation(root / "s" / "000.dcm", CORONAL)
+    _set_orientation(root / "s" / "001.dcm", CORONAL)
+    row = build_series_index(root).frame.iloc[0]
+    assert row["plane"] == "mixed"
+    assert "no plane holds 90%" in row["plane_evidence"]
+
+
+def test_angulated_stacks_stay_one_plane(tmp_path: Path) -> None:
+    """Disc-parallel axial stacks tilted beyond 30 degrees are still an axial series."""
+    root = tmp_path / "d"
+    _write_series(root / "s", patient="P1", study_date="20200101", description="T2 AX LSP", n=6)
+    _set_orientation(root / "s" / "005.dcm", _tilted(35.0))
+    row = build_series_index(root).frame.iloc[0]
+    assert row["plane"] == "axial"
+    assert "angulated stacks: 1 of 6 instances" in row["plane_evidence"]
+
+
+def test_object_kind_separates_masks_and_reports_from_images(tmp_path: Path) -> None:
+    """SEG objects are masks, structured reports are non-image, reformats are images."""
+    root = tmp_path / "d"
+    _write_series(
+        root / "img",
+        description="T1 cor MPR",
+        iop=CORONAL,
+        patient="P1",
+        study_date="20200101",
+        ImageType=["DERIVED", "SECONDARY", "MPR"],
+    )
+    day = "20200101"
+    _write_series(
+        root / "seg",
+        patient="P1",
+        study_date=day,
+        description="AI segmentation",
+        n=1,
+        Modality="SEG",
+    )
+    _write_series(
+        root / "sr", patient="P1", study_date=day, description="Dose Report", n=1, Modality="SR"
+    )
+    _write_series(root / "shot", patient="P1", study_date=day, description="Screen Save", n=1)
+    frame = build_series_index(root).frame.set_index("series_description")
+    assert frame["object_kind"].to_dict() == {
+        "T1 cor MPR": "image",
+        "AI segmentation": "mask",
+        "Dose Report": "non_image",
+        "Screen Save": "non_image",
+    }
+    assert bool(frame.loc["T1 cor MPR", "is_derived"])
+    assert frame.loc["AI segmentation", "sequence"] == "segmentation"
+
+    out = tmp_path / "work"
+    index_dataset(root, out)
+    default = select_series(out, {}, output_dir=out)
+    assert default["n_selected_series"] == 1
+    assert (default["n_selected_derived"], default["n_masks_held_back"]) == (1, 3)
+    assert "of which 1 are derived" in default["summary"]
+    assert "3 matching masks / non-image objects held back" in default["summary"]
+    everything = select_series(out, {"include_masks": True}, output_dir=out)
+    assert everything["n_selected_series"] == 4
+    originals = select_series(out, {"exclude_derived": True}, output_dir=out)
+    assert originals["n_selected_series"] == 0
 
 
 # --------------------------------------------------------------------------- #
@@ -642,7 +727,8 @@ def test_timepoint_folders_and_tokens(tmp_path: Path) -> None:
         _write_nifti(root / "b" / "patient01" / f"{study}_T1W.nii.gz")
     _write_nifti(root / "b" / "patient01" / "gt.nii.gz")
     frame = build_series_index(root).frame
-    p1 = _where(frame, "subject_id", "P1")
+    assert _distinct(frame, "collection") == ["a", "b"]
+    p1 = _where(frame, "subject_id", "a/P1")
     assert _distinct(p1, "session_id") == ["T1", "T2"]
     assert _distinct(_where(p1, "session_id", "T1"), "sequence") == [
         "FLAIR",
@@ -650,7 +736,7 @@ def test_timepoint_folders_and_tokens(tmp_path: Path) -> None:
         "T2",
         "segmentation",
     ]
-    other = _where(frame, "subject_id", "patient01")
+    other = _where(frame, "subject_id", "b/patient01")
     assert _distinct(other, "session_id") == ["", "study1", "study2"]
     unassigned = _where(other, "session_id", "").iloc[0]
     assert unassigned["sequence"] == "segmentation"
@@ -719,8 +805,17 @@ def test_index_dataset_writes_into_dot_medmcp_by_default(tmp_path: Path) -> None
         "n_unknown_sequence",
         "n_low_confidence_sequence",
         "n_problems",
+        "object_kinds",
+        "collections",
+        "collections_note",
+        "n_tables",
+        "tables",
+        "tables_path",
     ):
         assert key in summary
+    assert summary["schema_version"] == 2
+    assert summary["object_kinds"] == {"image": 8, "mask": 1}
+    assert (summary["collections"], summary["n_tables"]) == ({}, 0)
     assert summary["n_subjects"] == first["n_subjects"] == 3
     assert summary["date_coverage"] == "3 sessions with a usable date / 5 sessions"
     assert summary["sequences"] == {"T1": 4, "FLAIR": 2, "T2": 1, "segmentation": 1, "bold": 1}
@@ -750,7 +845,30 @@ def test_summarize_dataset_intervals_and_requirements(tmp_path: Path) -> None:
         "min": 100.0,
         "max": 100.0,
     }
-    assert list(result.get("interval_days_by_session_pair", {})) == ["session 1 -> 2"]
+    assert result["interval_days_first_to_second"] == result["interval_days_all_consecutive"]
+    assert list(result["interval_days_by_session_pair"] or {}) == ["session 1 -> 2"]
+    assert result["dates"] == {
+        "sessions_total": 5,
+        "sessions_with_date": 3,
+        "sessions_without_date": 2,
+        "subjects_total": 3,
+        "subjects_with_interval": 1,
+        "n_intervals": 1,
+        "note": (
+            "2 of 5 sessions have no date in their metadata and are left out of the "
+            "intervals: sub-03 ses-01, sub-03 ses-02."
+        ),
+        "tables_that_may_hold_dates": [],
+    }
+    assert str(result["dates"]["note"]) in result["_render"]
+    assert result["intervals_table_markdown"].splitlines() == [
+        "| subject_id | from_session | to_session | from_date | to_date | interval_days |",
+        "|---|---|---|---|---|---|",
+        "| sub-01 | ses-01 | ses-02 | 2025-09-01 | 2025-12-10 | 100 |",
+    ]
+    assert "| sub-02 | ses-01 | 2024-02-02 |" in result["availability_table_markdown"]
+    undated = pd.read_csv(result["sessions_without_date_path"])
+    assert undated["session_id"].tolist() == ["ses-01", "ses-02"]
     assert "2 of 5 sessions have no usable date" in result["interval_note"]
     intervals = pd.read_csv(result["intervals_path"])
     assert intervals.to_dict("records") == [
@@ -769,7 +887,7 @@ def test_summarize_dataset_intervals_and_requirements(tmp_path: Path) -> None:
     assert result.get("n_sessions_with_all_required") == 2
     assert result.get("n_subjects_with_all_required_in_one_session") == 1
     assert result.get("n_subjects_without_a_complete_session") == 2
-    missing = pd.read_csv(result.get("missing_path", ""))
+    missing = pd.read_csv(str(result["missing_path"]))
     assert set(missing["subject_id"]) == {"sub-02", "sub-03"}
     availability = pd.read_csv(result["availability_path"])
     first = _where(_where(availability, "subject_id", "sub-01"), "session_id", "ses-01").iloc[0]
@@ -789,7 +907,11 @@ def test_summarize_says_when_there_are_no_dates(tmp_path: Path) -> None:
     index_dataset(root, out)
     result = summarize_dataset(out / "series_index.csv", output_dir=out)
     assert result["intervals_available"] is False
-    assert "interval_days_all_consecutive" not in result
+    assert result["interval_days_all_consecutive"] is None
+    assert result["interval_days_first_to_second"] is None
+    assert result["intervals_table_markdown"] == ""
+    assert str(result["dates"]["note"]).startswith("No dates in the image metadata (2 sessions")
+    assert "No dates in the image metadata" in result["_render"]
     assert "0 of 2 sessions have a usable date" in result["interval_note"]
     assert "placeholder" in result["interval_note"]
     assert "clinical table" in result["interval_note"]
@@ -803,26 +925,41 @@ def test_select_series_flow_and_defaults(tmp_path: Path) -> None:
     index_dataset(root, out)
 
     coronal = select_series(out, {"plane": ["coronal"]}, output_dir=out)
-    assert coronal["n_selected_series"] == 1  # the enhanced T1; the coronal MPR is derived
-    assert coronal["n_matching_if_localizers_and_derived_included"] == 2
-    assert "1 more series match" in coronal["_render"]
+    # The enhanced T1 and the coronal reformat (MPR): reformats are selected by default.
+    assert coronal["n_selected_series"] == 2
+    assert coronal["n_selected_derived"] == 1
+    assert coronal["n_localizers_held_back"] == 0
+    assert coronal["summary"] == (
+        "2 series selected from 1 subjects (1 sessions), of which 1 are derived "
+        "(reformatted or vendor-processed) images."
+    )
+    assert coronal["summary"] in coronal["_render"]
     steps = {step["criterion"]: step for step in coronal["flow"]}
     assert steps["all series in the index"]["series_left"] == 7
     assert steps["exclude localizers and calibration scans"]["series_removed"] == 1
-    assert steps["exclude derived series (reformats, maps, masks)"]["series_removed"] == 1
-    assert steps["plane in ['coronal']"]["series_left"] == 1
+    assert steps["plane in ['coronal']"]["series_left"] == 2
     manifest = pd.read_csv(coronal["selection_path"])
     assert list(manifest.columns) == list(INDEX_COLUMNS)
-    assert manifest["series_description"].tolist() == ["3D T1 MPRAGE"]
+    assert sorted(manifest["series_description"]) == ["3D T1 MPRAGE", "T2 TSE cor MPR"]
+    assert sorted(manifest["is_derived"]) == [False, True]
+    assert "| T2 TSE cor MPR |" in coronal["selected_table_markdown"]
     assert json.loads(Path(coronal["criteria_path"]).read_text())["criteria"] == {
         "plane": ["coronal"]
     }
 
-    with_derived = select_series(
-        out, {"plane": ["coronal"], "include_derived": True}, output_dir=out, name="cor all"
+    originals = select_series(
+        out, {"plane": ["coronal"], "exclude_derived": True}, output_dir=out, name="cor orig"
     )
-    assert with_derived["n_selected_series"] == 2
-    assert Path(with_derived["selection_path"]).name == "cor_all_series.csv"
+    assert originals["n_selected_series"] == 1
+    assert Path(originals["selection_path"]).name == "cor_orig_series.csv"
+
+    axial = select_series(out, {"plane": ["axial"]}, output_dir=out)
+    assert axial["n_localizers_held_back"] == 1
+    assert "1 matching localizers held back" in axial["summary"]
+    with_scouts = select_series(
+        out, {"plane": ["axial"], "include_localizers": True}, output_dir=out
+    )
+    assert with_scouts["n_selected_series"] == axial["n_selected_series"] + 1
 
 
 def test_select_series_unknown_policy(tmp_path: Path) -> None:
@@ -841,7 +978,7 @@ def test_select_series_unknown_policy(tmp_path: Path) -> None:
     assert lenient["n_selected_series"] == 3
     assert lenient["dropped_as_unknown"] == {}
     is_3d = select_series(out, {"is_3d": True}, output_dir=out)
-    assert is_3d["selected_preview"][0]["series_description"] == "t1_mprage_sag"
+    assert "| t1_mprage_sag |" in is_3d["selected_table_markdown"]
     assert is_3d["dropped_as_unknown"]["is_3d"] >= 1
     thin = select_series(out, {"max_slice_thickness_mm": 1.5}, output_dir=out)
     assert thin["n_selected_series"] == 1
@@ -870,7 +1007,7 @@ def test_select_series_errors_name_valid_values(tmp_path: Path) -> None:
     """Invalid criteria fail with the list of valid values."""
     root = _bids_tree(tmp_path / "bids")
     index_dataset(root)
-    with pytest.raises(ValueError, match="axial, coronal, sagittal, oblique"):
+    with pytest.raises(ValueError, match="axial, coronal, sagittal, oblique, mixed"):
         select_series(root, {"plane": ["frontal"]})  # type: ignore[list-item]
     with pytest.raises(ValueError, match="Valid sequences: T1, T2, FLAIR"):
         select_series(root, {"require_in_session": ["T3"]})
@@ -909,3 +1046,178 @@ def test_tools_are_registered_with_annotations() -> None:
     schema = tools["select_series"].parameters
     assert "coronal" in json.dumps(schema)
     assert "FLAIR" in json.dumps(schema)
+
+
+# --------------------------------------------------------------------------- #
+# Collections, clinical tables, MCP layer
+# --------------------------------------------------------------------------- #
+
+
+def _two_collections(root: Path) -> Path:
+    """A folder like open_ms_data: a cross-sectional and a longitudinal branch."""
+    for patient in ("patient01", "patient02", "patient03"):
+        _write_nifti(root / "cross_sectional" / "raw" / patient / "FLAIR.nii.gz")
+    for patient in ("patient01", "patient02"):
+        for study in ("study1", "study2"):
+            _write_nifti(root / "longitudinal" / "raw" / patient / f"{study}_FLAIR.nii.gz")
+    (root / "longitudinal" / "patient_info.csv").write_text(
+        "patient_id;sex;days_between_studies;age\n1;F;312;41,5\n2;M;340;38,0\n"
+    )
+    (root / "cross_sectional" / "patient_info.csv").write_text(
+        "patient_id,age,sex,edss\n1,41,F,2.0\n2,38,M,1.5\n3,29,F,0\n"
+    )
+    return root
+
+
+def test_collections_are_reported_and_subjects_kept_apart(tmp_path: Path) -> None:
+    """Totals across branches are flagged; equally named subjects are not merged."""
+    root = _two_collections(tmp_path / "data")
+    result = index_dataset(root)
+    assert result["n_subjects"] == 5  # not 3: patient01 exists in both branches
+    assert result["collections"] == {
+        "cross_sectional/raw": {
+            "n_subjects": 3,
+            "n_sessions": 3,
+            "n_series": 3,
+            "max_sessions_per_subject": 1,
+        },
+        "longitudinal/raw": {
+            "n_subjects": 2,
+            "n_sessions": 4,
+            "n_series": 4,
+            "max_sessions_per_subject": 2,
+        },
+    }
+    assert result["collections_note"].startswith("This folder holds 2 separate collections")
+    assert "totals across them are rarely what is asked" in result["collections_note"]
+    assert result["collections_note"] in result["_render"]
+    frame = load_index(root)
+    assert "longitudinal/raw/patient01" in set(frame["subject_id"])
+    assert "cross_sectional/raw/patient01" in set(frame["subject_id"])
+
+    whole = summarize_dataset(root)
+    assert whole["n_subjects"] == 5
+    assert "totals across them" in whole["collections_note"]
+    cross = summarize_dataset(root, collection="cross_sectional")
+    assert (cross["n_subjects"], cross["n_sessions"]) == (3, 3)
+    assert cross["sessions_per_subject"] == {"1 session(s)": 3}
+    assert cross["collection"] == "cross_sectional"
+    longitudinal = summarize_dataset(root, collection="longitudinal/raw")
+    assert (longitudinal["n_subjects"], longitudinal["n_sessions"]) == (2, 4)
+    picked = select_series(root, {"collection": "longitudinal", "session_index": [1]})
+    assert picked["n_selected_series"] == 2
+    with pytest.raises(
+        ValueError, match="Valid collections: cross_sectional/raw, longitudinal/raw"
+    ):
+        summarize_dataset(root, collection="pilot")
+
+
+def test_single_branch_and_derivatives_are_not_collections(tmp_path: Path) -> None:
+    """One branch gives no collection; a BIDS derivatives tree is the same people."""
+    root = tmp_path / "bids"
+    _write_nifti(root / "sub-01" / "anat" / "sub-01_T1w.nii.gz")
+    _write_nifti(root / "derivatives" / "pipe" / "sub-01" / "anat" / "sub-01_desc-brain_T1w.nii.gz")
+    result = index_dataset(root)
+    assert result["collections"] == {}
+    assert result["collections_note"] == ""
+    assert (result["n_subjects"], result["n_series"]) == (1, 2)
+    frame = load_index(root)
+    assert set(frame["collection"]) == {""}
+    with pytest.raises(ValueError, match="single collection"):
+        summarize_dataset(root, collection="derivatives")
+
+
+def test_clinical_tables_are_listed_and_pointed_at(tmp_path: Path) -> None:
+    """Tables are inventoried from their header; without image dates they are named."""
+    root = _two_collections(tmp_path / "data")
+    result = index_dataset(root)
+    assert result["n_tables"] == 2
+    by_path = {table["path"]: table for table in result["tables"]}
+    info = by_path["longitudinal/patient_info.csv"]
+    assert info["n_rows"] == 2
+    assert info["subject_columns"] == ["patient_id"]
+    assert info["time_columns"] == ["days_between_studies", "age"]
+    listed = pd.read_csv(str(result["tables_path"]), keep_default_na=False)
+    row = listed[listed["path"] == "longitudinal/patient_info.csv"].iloc[0]
+    assert row["delimiter"] == ";"
+    assert row["columns"] == "patient_id; sex; days_between_studies; age"
+
+    summary = summarize_dataset(root, collection="longitudinal")
+    assert summary["intervals_available"] is False
+    note = str(summary["dates"]["note"])
+    assert note.startswith("No dates in the image metadata (4 sessions, none with a date).")
+    assert "longitudinal/patient_info.csv (columns: days_between_studies, age)" in note
+    assert "describe_table" in note
+    assert "Nothing was computed from these tables" in note
+    assert "cross_sectional/patient_info.csv" not in note
+    assert summary["dates"]["tables_that_may_hold_dates"] == ["longitudinal/patient_info.csv"]
+    assert note in summary["_render"]
+    assert summary["interval_days_all_consecutive"] is None  # nothing computed from the table
+
+
+def test_table_inventory_header_shapes(tmp_path: Path) -> None:
+    """Title rows, two-row headers, German names and BIDS tables are handled."""
+    from openpyxl import Workbook
+
+    from medmcp_cohort.engine.table_inventory import (
+        describe_table,
+        is_inventory_candidate,
+    )
+
+    titled = tmp_path / "klinik.csv"
+    titled.write_text("Studie XY;;\nPatID;Untersuchungsdatum;Tage seit Baseline\n1;01.02.2020;0\n")
+    info = describe_table(titled, tmp_path)
+    assert info.columns == ["PatID", "Untersuchungsdatum", "Tage seit Baseline"]
+    assert info.date_columns == ["Untersuchungsdatum"]
+    assert info.time_columns == ["Tage seit Baseline"]
+    assert info.n_rows == 1
+    assert "title row" in info.note
+
+    workbook = Workbook()
+    sheet = workbook.active
+    assert sheet is not None
+    sheet.append(["ID", "Visit 1", None, "Visit 2", None])
+    sheet.append([None, "Date", "EDSS", "Date", "EDSS"])
+    sheet.append([1, "2020-01-01", 2.0, "2021-01-01", 2.5])
+    workbook.save(tmp_path / "visits.xlsx")
+    info = describe_table(tmp_path / "visits.xlsx", tmp_path)
+    assert info.header_rows == 2
+    assert info.columns == ["ID", "Visit 1 Date", "Visit 1 EDSS", "Visit 2 Date", "Visit 2 EDSS"]
+    assert info.date_columns == ["Visit 1 Date", "Visit 2 Date"]
+    assert info.subject_columns == ["ID"]
+
+    (tmp_path / "broken.xlsx").write_bytes(b"not a workbook")
+    assert "could not be read" in describe_table(tmp_path / "broken.xlsx", tmp_path).note
+    assert not is_inventory_candidate(tmp_path / "participants.tsv")
+    assert not is_inventory_candidate(tmp_path / "sub-01_ses-01_scans.tsv")
+    assert is_inventory_candidate(tmp_path / "clinical.tsv")
+
+
+async def test_tools_validate_over_mcp_without_optional_arguments(tmp_path: Path) -> None:
+    """Called through FastMCP with only the required arguments, every result validates.
+
+    The first rehearsal failed exactly here: summarize_dataset without ``require``
+    returned a result the output schema rejected, so the model retried four times.
+    """
+    from medmcp_cohort.server import mcp
+
+    root = _bids_tree(tmp_path / "bids")
+
+    async def call(name: str, **arguments: object) -> dict[str, object]:
+        content, structured = cast(
+            "tuple[list[object], dict[str, object]]", await mcp.call_tool(name, arguments)
+        )
+        text = json.loads(cast("str", getattr(content[0], "text", "{}")))
+        assert "_render" in text
+        return structured
+
+    indexed = await call("index_dataset", dataset_dir=str(root))
+    assert indexed["n_series"] == 9
+    summary = await call("summarize_dataset", index_path=str(root))
+    assert summary["required"] is None
+    assert summary["missing_path"] is None
+    with_requirement = await call("summarize_dataset", index_path=str(root), require=["FLAIR"])
+    assert with_requirement["required"] == ["FLAIR"]
+    selected = await call("select_series", index_path=str(root), criteria={})
+    assert selected["n_selected_series"] == 8
+    assert selected["n_masks_held_back"] == 1

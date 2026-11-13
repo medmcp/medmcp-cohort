@@ -3,12 +3,13 @@
 from __future__ import annotations
 
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, Literal, NotRequired, TypedDict, cast
+from typing import TYPE_CHECKING, Literal, TypedDict, cast
 
 if TYPE_CHECKING:
     import pandas as pd
 
-_MAX_PREVIEW = 10
+_MAX_TABLE_ROWS = 60
+_MAX_AVAILABILITY_ROWS = 40
 _MAX_SUBJECTS = 60
 
 SequenceName = Literal[
@@ -35,7 +36,7 @@ SequenceName = Literal[
     "other",
     "unknown",
 ]
-PlaneName = Literal["axial", "coronal", "sagittal", "oblique"]
+PlaneName = Literal["axial", "coronal", "sagittal", "oblique", "mixed"]
 UnknownField = Literal[
     "sequence", "contrast", "plane", "modality", "is_3d", "slice_thickness_mm", "session_index"
 ]
@@ -77,7 +78,16 @@ class IndexDatasetResult(TypedDict):
         n_unknown_plane: Series without a derivable plane.
         n_unknown_contrast: Series without evidence for or against contrast.
         n_localizer: Localizer and calibration series.
-        n_derived: Derived series (reformats, maps, masks).
+        n_derived: Derived series (reformats, vendor-processed images, maps).
+        object_kinds: Series per kind: ``image``, ``mask`` (segmentations) and
+            ``non_image`` (reports, dose records, screenshots).
+        collections: Subjects, sessions and series per collection when subjects
+            lie under several branches of the folder (empty otherwise).
+        collections_note: Plain sentence about the collections, or empty.
+        n_tables: Tabular files (CSV/TSV/XLSX) found in the folder.
+        tables: The first of them: path, rows, columns, and which columns look
+            like a subject id, a date, a time span or a visit label.
+        tables_path: CSV listing all described tables, or None when there are none.
         n_series_with_problems: Series carrying a note in their ``problems`` column.
         n_problems: Dataset-level problems recorded.
         problems: Dataset-level problems per kind.
@@ -116,6 +126,12 @@ class IndexDatasetResult(TypedDict):
     n_unknown_contrast: int
     n_localizer: int
     n_derived: int
+    object_kinds: dict[str, int]
+    collections: dict[str, dict[str, int]]
+    collections_note: str
+    n_tables: int
+    tables: list[dict[str, object]]
+    tables_path: str | None
     n_series_with_problems: int
     n_problems: int
     problems: dict[str, int]
@@ -155,7 +171,10 @@ def index_dataset(dataset_dir: Path, output_dir: Path | None = None) -> IndexDat
     Walks a folder holding DICOM, NIfTI (with or without JSON sidecars), BIDS or
     a mix, reads headers only (no pixel data), and writes ``series_index.csv``:
     one row per series with subject, session, session date, sequence, contrast,
-    plane, voxel size, scanner, age and sex. Every derived label has an evidence
+    plane, voxel size, scanner, age and sex. If the folder holds several
+    collections (e.g. ``cross_sectional/`` and ``longitudinal/``) the counts are
+    also given per collection. Clinical tables (CSV/TSV/XLSX) found in the folder
+    are listed with their columns, not analysed. Every derived label has an evidence
     column; what cannot be derived is ``unknown``, never guessed. Unreadable
     files are recorded, not fatal.
 
@@ -183,6 +202,7 @@ def index_dataset(dataset_dir: Path, output_dir: Path | None = None) -> IndexDat
         INDEX_DIRNAME,
         INDEX_FILENAME,
         SUMMARY_FILENAME,
+        TABLES_FILENAME,
         build_series_index,
         summarise_index,
     )
@@ -206,43 +226,79 @@ def index_dataset(dataset_dir: Path, output_dir: Path | None = None) -> IndexDat
             ),
             out_dir / "index_problems.csv",
         )
+    tables_path = out_dir / TABLES_FILENAME
+    if build.tables:
+        _save_csv(pd.DataFrame([table.as_record() for table in build.tables]), tables_path)
+    elif tables_path.is_file():
+        tables_path.unlink()  # a stale inventory must not outlive a re-index
+    summary["tables_path"] = str(tables_path.resolve()) if build.tables else None
     summary_path = out_dir / SUMMARY_FILENAME
     summary["summary_path"] = str(summary_path.resolve())
     summary["problems_path"] = None if problems_path is None else str(problems_path.resolve())
     summary_path.write_text(json.dumps(summary, indent=1) + "\n", encoding="utf-8")
 
-    empty = summary["n_series"] == 0
-    render = "DISPLAY RULES — follow exactly:\n" + (
-        "No DICOM or NIfTI image was found in this folder. Say so and ask for the "
-        "right folder; do not search by shell.\n"
-        if empty
-        else "Answer from these numbers only: n_subjects, n_sessions (timepoints), "
-        "n_series, the sequences and planes counts, contrast counts and "
-        "date_coverage. Say 'unknown' for unknown values "
-        "(n_unknown_sequence, n_unknown_plane, n_unknown_contrast) and mention "
-        "n_low_confidence_sequence and any problems; never fill gaps yourself.\n"
-        "Do NOT list folders, read headers or write a script: the table is "
-        "index_path.\n"
-        "NEXT ACTION: for sessions per subject, dates, time between sessions, an "
-        "availability table or missing scans call summarize_dataset(index_path); to "
-        "pick series (only coronal, only FLAIR, T1 with contrast and FLAIR in one "
-        "session) call select_series(index_path, criteria)."
-    )
+    if summary["n_series"] == 0:
+        render = (
+            "DISPLAY RULES — follow exactly:\n"
+            "No DICOM or NIfTI image was found in this folder. Say so and ask for the "
+            "right folder; do not search by shell.\n"
+        )
+    else:
+        collections = (
+            f"COLLECTIONS — say this first: {summary['collections_note']} Give the counts "
+            "per collection from 'collections'. If the question names one of them (e.g. "
+            "'the cross sectional dataset'), answer with that collection's counts, not "
+            "the totals.\n"
+            if summary["collections"]
+            else ""
+        )
+        render = (
+            "DISPLAY RULES — follow exactly:\n" + collections + "Answer from these numbers "
+            "only: n_subjects, n_sessions (timepoints), n_series, the sequences and planes "
+            "counts, contrast counts and date_coverage. Say 'unknown' for unknown values "
+            "(n_unknown_sequence, n_unknown_plane, n_unknown_contrast) and mention "
+            "n_low_confidence_sequence and any problems; never fill gaps yourself.\n"
+            "Do NOT list folders, read headers or write a script: the table is "
+            "index_path.\n"
+            "'tables' lists clinical tables found in the folder; dates, intervals and "
+            "scores may be in them (medmcp-stats describe_table reads them).\n"
+            "NEXT ACTION: for sessions per subject, dates, time between sessions, an "
+            "availability table or missing scans call summarize_dataset(index_path) once; "
+            "to pick series (only coronal, only FLAIR, T1 with contrast and FLAIR in one "
+            "session) call select_series(index_path, criteria)."
+        )
     return IndexDatasetResult(**summary, _render=render)  # type: ignore[typeddict-item]
 
 
 class SummarizeDatasetResult(TypedDict):
     """Dataset description derived from the series index.
 
+    Every key is always present; a value that does not apply is None.
+
     Attributes:
         index_path: The index the summary was computed from.
+        collection: The collection the figures are restricted to, or None.
+        collections: Subjects, sessions and series per collection when the folder
+            holds several (empty for a single-branch folder).
+        collections_note: What the figures cover when there are collections.
         n_subjects: Distinct subjects.
-        n_sessions: Distinct subject-sessions.
+        n_sessions: Distinct subject-sessions (timepoints, visits).
         n_series: Series in the index.
         sessions_per_subject: How many subjects have 1, 2, 3 ... sessions.
         n_subjects_with_2plus_sessions: Subjects with at least two sessions.
-        n_sessions_with_date: Sessions with a usable date.
-        n_sessions_without_date: Sessions without one.
+        dates: Date coverage, to be reported with every interval: sessions in
+            total and with a date, subjects with at least one interval, a note
+            naming the sessions left out for lack of a date, and the tables in
+            the folder that may hold dates.
+        intervals_available: False when no interval between sessions can be computed.
+        interval_note: What the intervals mean, or why there are none and where
+            dates could come from.
+        interval_days_first_to_second: n, mean, median, min, max of the days
+            between each subject's first and second session (pandas ``describe``).
+        interval_days_all_consecutive: The same over all pairs of consecutive sessions.
+        interval_days_by_session_pair: The same per pair ("session 1 -> 2").
+        intervals_table_markdown: The per-subject interval table, ready to show.
+        availability_table_markdown: Subject x session x sequence, ready to show.
         sequences: Series per sequence (``+contrast`` marks enhanced series).
         planes: Series per plane.
         modalities: Series per modality.
@@ -252,16 +308,10 @@ class SummarizeDatasetResult(TypedDict):
         n_unknown_plane: Series with unknown plane.
         n_unknown_contrast: Series with unknown contrast.
         n_series_not_in_a_session: Series that could not be assigned to a session.
-        intervals_available: False when no interval between sessions can be computed.
-        interval_note: What the intervals mean, or why there are none and where
-            dates could come from.
-        interval_days_all_consecutive: n, mean, median, min, max over all pairs of
-            consecutive sessions (pandas ``describe``).
-        interval_days_by_session_pair: The same per pair ("session 1 -> 2").
-        intervals_preview: First rows of the per-subject interval table.
         sessions_path: CSV with one row per subject-session (date, index, series).
         availability_path: CSV subject x session x sequence (series counts).
         intervals_path: CSV with one row per pair of consecutive sessions.
+        sessions_without_date_path: CSV listing the sessions without a date.
         required: The parsed ``require`` list.
         n_sessions_with_all_required: Sessions holding every required sequence.
         n_sessions_missing_required: Sessions lacking at least one.
@@ -270,18 +320,26 @@ class SummarizeDatasetResult(TypedDict):
         sessions_with_each_required: Sessions holding each required sequence.
         requirement_note: How contrast is counted.
         missing_path: CSV listing each session and what it lacks.
-        missing_preview: First rows of that table.
         _render: Mandatory display instructions for this result.
     """
 
     index_path: str
+    collection: str | None
+    collections: dict[str, dict[str, int]]
+    collections_note: str
     n_subjects: int
     n_sessions: int
     n_series: int
     sessions_per_subject: dict[str, int]
     n_subjects_with_2plus_sessions: int
-    n_sessions_with_date: int
-    n_sessions_without_date: int
+    dates: dict[str, int | str | list[str]]
+    intervals_available: bool
+    interval_note: str
+    interval_days_first_to_second: dict[str, int | float] | None
+    interval_days_all_consecutive: dict[str, int | float] | None
+    interval_days_by_session_pair: dict[str, dict[str, int | float]] | None
+    intervals_table_markdown: str
+    availability_table_markdown: str
     sequences: dict[str, int]
     planes: dict[str, int]
     modalities: dict[str, int]
@@ -291,67 +349,79 @@ class SummarizeDatasetResult(TypedDict):
     n_unknown_plane: int
     n_unknown_contrast: int
     n_series_not_in_a_session: int
-    intervals_available: bool
-    interval_note: str
-    interval_days_all_consecutive: NotRequired[dict[str, int | float]]
-    interval_days_by_session_pair: NotRequired[dict[str, dict[str, int | float]]]
-    intervals_preview: list[dict[str, Any]]
     sessions_path: str
     availability_path: str
     intervals_path: str
-    required: NotRequired[list[str]]
-    n_sessions_with_all_required: NotRequired[int]
-    n_sessions_missing_required: NotRequired[int]
-    n_subjects_with_all_required_in_one_session: NotRequired[int]
-    n_subjects_without_a_complete_session: NotRequired[int]
-    sessions_with_each_required: NotRequired[dict[str, int]]
-    requirement_note: NotRequired[str]
-    missing_path: NotRequired[str]
-    missing_preview: NotRequired[list[dict[str, Any]]]
+    sessions_without_date_path: str
+    required: list[str] | None
+    n_sessions_with_all_required: int | None
+    n_sessions_missing_required: int | None
+    n_subjects_with_all_required_in_one_session: int | None
+    n_subjects_without_a_complete_session: int | None
+    sessions_with_each_required: dict[str, int] | None
+    requirement_note: str | None
+    missing_path: str | None
     _render: str
 
 
 def summarize_dataset(
     index_path: Path,
     require: list[str] | None = None,
+    collection: str | None = None,
     output_dir: Path | None = None,
 ) -> SummarizeDatasetResult:
     """Use this when asked how many sessions, how far apart they are, or which scans are missing.
 
     Answers, from the series index only: how many subjects and sessions
     (timepoints, visits) and on which dates; the time between sessions / how far
-    apart session 1 and 2 are / follow-up interval, per subject and on average;
-    which sequences each subject and session has (availability table, contrast
-    marked); how many axial, coronal and sagittal series; which scanners and
-    modalities; and which subjects or sessions are missing a required scan.
-    Statistics (n, mean, median, min, max) come from pandas, never from you.
+    apart session 1 and 2 are / average duration between timepoints / follow-up
+    interval, per subject (as a ready table) and on average; which sequences
+    each subject and session has (availability table, contrast marked); how many
+    axial, coronal and sagittal series; which scanners and modalities; and which
+    subjects or sessions are missing a required scan. Statistics (n, mean,
+    median, min, max) come from pandas, never from you.
 
-    If no session has a usable date it says so and names where dates could come
-    from; it never invents an interval.
+    Only ``index_path`` is needed; call it once. Sessions without a date are
+    left out of the intervals and named in ``dates``. If the images carry no
+    dates at all it says so, never invents an interval, and names the clinical
+    tables in the folder that may hold the dates.
 
     Args:
-        index_path: The ``series_index.csv`` written by ``index_dataset``, or the
-            dataset folder itself (its ``.medmcp/`` index is used).
-        require: Sequences every session should have, e.g.
+        index_path: The dataset folder that was indexed (its ``.medmcp/`` index
+            is used), or the ``series_index.csv`` written by ``index_dataset``.
+        require: Optional. Sequences every session should have, e.g.
             ``["FLAIR", "T1+contrast"]``. Append ``+contrast`` for
             contrast-enhanced, ``-contrast`` for explicitly unenhanced.
-        output_dir: Folder for the tables. Default: next to the index
-            (``<dataset_dir>/.medmcp/``). Writing outside it is not permitted.
+        collection: Optional. Restrict to one collection when the folder holds
+            several (names are in the ``collections`` of the index summary),
+            e.g. ``"cross_sectional/raw"`` or just ``"cross_sectional"``.
+        output_dir: Optional; leave it out. Folder for the tables, by default
+            next to the index (``<dataset_dir>/.medmcp/``). Writing outside it is
+            not permitted.
 
     Returns:
-        A :class:`SummarizeDatasetResult`: small figures plus the paths of the
-        tables (sessions, availability, intervals, missing).
+        A :class:`SummarizeDatasetResult`: figures, the interval and availability
+        tables as markdown, and the paths of the full CSV tables.
 
     Raises:
         FileNotFoundError: If there is no index yet; run ``index_dataset`` first.
-        ValueError: If ``require`` names an unknown sequence (valid names listed).
+        ValueError: If ``require`` names an unknown sequence or ``collection``
+            does not exist (valid names are listed).
     """
     # Imported here, not at module scope: this pulls in pandas, and importing it
     # eagerly would slow every startup handshake.
-    from medmcp_cohort.engine.dataset_query import load_index, resolve_index_path, summarize_index
+    from medmcp_cohort.engine.dataset_query import (
+        load_index,
+        load_tables,
+        markdown_table,
+        resolve_index_path,
+        summarize_index,
+    )
 
     source = resolve_index_path(index_path)
-    summary = summarize_index(load_index(source), require or [])
+    summary = summarize_index(
+        load_index(source), require or [], tables=load_tables(source), collection=collection
+    )
     out_dir = _writable_dir(
         Path(output_dir) if output_dir is not None else source.parent,
         "Pass output_dir=<a writable workspace folder> to summarize_dataset.",
@@ -365,34 +435,57 @@ def summarize_dataset(
     facts["intervals_path"] = str(
         _save_csv(summary.intervals, out_dir / "session_intervals.csv").resolve()
     )
-    preview_columns = ["subject_id", "from_session", "to_session", "interval_days"]
-    facts["intervals_preview"] = (
-        cast("pd.DataFrame", summary.intervals[preview_columns])
-        .head(_MAX_PREVIEW)
-        .to_dict("records")
+    facts["sessions_without_date_path"] = str(
+        _save_csv(summary.undated, out_dir / "sessions_without_date.csv").resolve()
     )
-    if require:
-        facts["missing_path"] = str(
-            _save_csv(summary.missing, out_dir / "missing_required.csv").resolve()
-        )
-        facts["missing_preview"] = summary.missing.astype(str).head(_MAX_PREVIEW).to_dict("records")
+    interval_columns = [
+        "subject_id",
+        "from_session",
+        "to_session",
+        "from_date",
+        "to_date",
+        "interval_days",
+    ]
+    facts["intervals_table_markdown"] = (
+        markdown_table(cast("pd.DataFrame", summary.intervals[interval_columns]), _MAX_TABLE_ROWS)
+        if len(summary.intervals)
+        else ""
+    )
+    facts["availability_table_markdown"] = markdown_table(
+        summary.availability.drop(columns="session_index"), _MAX_AVAILABILITY_ROWS
+    )
+    facts["missing_path"] = (
+        str(_save_csv(summary.missing, out_dir / "missing_required.csv").resolve())
+        if require
+        else None
+    )
+    dates_note = str(facts["dates"]["note"])
     facts["_render"] = (
-        "DISPLAY RULES — follow exactly:\n"
-        "Report n_subjects, n_sessions and sessions_per_subject. Quote statistics "
-        "exactly as returned (interval_days_*: n, mean, median, min, max, in days); do "
-        "NOT compute, average or convert anything yourself.\n"
+        "DISPLAY RULES — follow exactly. This one result is complete: do NOT call "
+        "summarize_dataset again, and do NOT open the CSV files, use the shell or write a "
+        "script to reformat them.\n"
+        + (
+            f"COLLECTIONS — say this first: {facts['collections_note']}\n"
+            if facts["collections_note"]
+            else ""
+        )
+        + f"DATES — say this with any statement about dates or intervals: {dates_note}\n"
+        "Report n_subjects, n_sessions and sessions_per_subject. Quote statistics exactly "
+        "as returned, in days: interval_days_first_to_second (first to second session) "
+        "and interval_days_all_consecutive (all pairs of consecutive sessions); name which "
+        "one you quote. Do NOT compute, average or convert anything yourself.\n"
+        "If a table is asked for, paste intervals_table_markdown (or "
+        "availability_table_markdown) exactly as it is and give the CSV path "
+        "(intervals_path / availability_path) for the rest.\n"
         "If intervals_available is false, say that the time between sessions cannot be "
-        "determined and repeat interval_note (it names where dates could come from). "
-        "Never estimate an interval.\n"
-        "For per-subject values point to intervals_path / sessions_path / "
-        "availability_path (CSV tables the user can open); show intervals_preview only "
-        "as the first rows, marked as such.\n"
+        "determined from the image metadata and repeat the DATES sentence, including the "
+        "tables it names; never estimate an interval and do not stop without naming them.\n"
         "Report unknown counts as unknown (n_unknown_sequence, n_unknown_plane, "
-        "n_unknown_contrast) and mention n_low_confidence_sequence. If 'required' is "
-        "present, report n_subjects_with_all_required_in_one_session and "
+        "n_unknown_contrast) and mention n_low_confidence_sequence. If 'required' is not "
+        "null, report n_subjects_with_all_required_in_one_session and "
         "n_sessions_missing_required and repeat requirement_note.\n"
         "NEXT ACTION: to pick series or subjects by sequence, contrast, plane or "
-        "session call select_series(index_path, criteria); do not filter by script."
+        "session call select_series(index_path, criteria)."
     )
     return SummarizeDatasetResult(**facts)  # type: ignore[typeddict-item]
 
@@ -405,19 +498,25 @@ class SeriesCriteria(TypedDict, total=False):
         contrast: ``"yes"`` for contrast-enhanced, ``"no"`` for explicitly
             unenhanced series.
         plane: Keep series in one of these planes (orientation), e.g.
-            ``["coronal"]``. ``oblique`` is more than 30 degrees off every axis.
+            ``["coronal"]``. ``oblique`` is more than 30 degrees off every axis;
+            ``mixed`` is a series holding several planes (multi-plane localizer).
         modality: Keep these DICOM modalities, e.g. ``["MR"]`` or ``["CT"]``.
         is_3d: True for 3D acquisitions, False for 2D.
         min_slice_thickness_mm: Smallest slice thickness to keep.
         max_slice_thickness_mm: Largest slice thickness to keep.
         session_index: Keep these sessions per subject; 1 is the first session.
         subjects: Keep only these subject ids.
+        collection: Keep only this collection, when the folder holds several.
         require_in_session: Keep only series from sessions that hold ALL of
             these, e.g. ``["T1+contrast", "FLAIR"]`` (``+contrast`` /
             ``-contrast`` after the sequence).
-        include_localizers: Keep localizers/scouts (excluded by default).
-        include_derived: Keep derived series such as reformats (MPR), maps and
-            masks (excluded by default).
+        include_localizers: Keep localizers, scouts and topograms (excluded by
+            default).
+        include_masks: Keep segmentation masks and non-image objects such as
+            reports, dose records and screenshots (excluded by default).
+        exclude_derived: Drop derived image series such as reformats (MPR) and
+            vendor-processed images. They are kept by default, because a
+            reformatted coronal series is what clinicians call "the coronal".
         unknown_policy: Per field, ``"exclude"`` (default) or ``"include"`` series
             whose value is unknown, e.g. ``{"contrast": "include"}``.
     """
@@ -431,9 +530,11 @@ class SeriesCriteria(TypedDict, total=False):
     max_slice_thickness_mm: float
     session_index: list[int]
     subjects: list[str]
+    collection: str
     require_in_session: list[str]
     include_localizers: bool
-    include_derived: bool
+    include_masks: bool
+    exclude_derived: bool
     unknown_policy: dict[UnknownField, Literal["exclude", "include"]]
 
 
@@ -441,40 +542,47 @@ class SelectSeriesResult(TypedDict):
     """Result of selecting series from the index.
 
     Attributes:
+        summary: One sentence with the counts, to be repeated to the user.
         selection_path: CSV manifest of the selected series (index rows, with paths).
         criteria_path: JSON file with the criteria as applied, for reproducibility.
         index_path: The index the selection was made from.
         n_selected_series: Selected series.
         n_selected_sessions: Sessions with at least one selected series.
         n_selected_subjects: Subjects with at least one selected series.
+        n_selected_derived: Selected series that are derived images (reformats,
+            vendor-processed); ``is_derived`` in the manifest marks them.
+        n_localizers_held_back: Localizers that match the criteria but are
+            excluded by default.
+        n_masks_held_back: Masks and non-image objects that match the criteria
+            but are excluded by default.
         flow: One entry per criterion: series/sessions/subjects left, how many it
             removed and how many of those were dropped as unknown.
         dropped_as_unknown: Series dropped because a value was unknown, per field.
-        n_matching_if_localizers_and_derived_included: Series that would match
-            without the default exclusion of localizers and derived series.
         n_sessions_if_unknown_contrast_counted: Sessions that would satisfy
             ``require_in_session`` if unknown contrast counted, or None.
         n_low_confidence_selected: Selected series whose sequence label is
             low-confidence.
         selected_subjects: Subject ids with a selected series (truncated).
-        selected_preview: First selected series (subject, session, sequence,
-            contrast, plane, description).
+        selected_table_markdown: The selected series as a table, ready to show.
         _render: Mandatory display instructions for this result.
     """
 
+    summary: str
     selection_path: str
     criteria_path: str
     index_path: str
     n_selected_series: int
     n_selected_sessions: int
     n_selected_subjects: int
+    n_selected_derived: int
+    n_localizers_held_back: int
+    n_masks_held_back: int
     flow: list[dict[str, object]]
     dropped_as_unknown: dict[str, int]
-    n_matching_if_localizers_and_derived_included: int
     n_sessions_if_unknown_contrast_counted: int | None
     n_low_confidence_selected: int
     selected_subjects: list[str]
-    selected_preview: list[dict[str, Any]]
+    selected_table_markdown: str
     _render: str
 
 
@@ -491,23 +599,26 @@ def select_series(
     session", "only the first session / baseline", "thin slices only", "3D only",
     "which subjects have both ...". Filters the series index by structured
     criteria (sequence, contrast, plane / orientation, modality, 3D, slice
-    thickness, session, subjects) and writes a manifest CSV of the selected
-    series. Never filter by shell or script.
+    thickness, session, subjects, collection) and writes a manifest CSV of the
+    selected series. Never filter by shell or script.
 
-    Localizers and derived series (reformats, maps, masks) are excluded unless
-    ``include_localizers`` / ``include_derived`` is true; the result says how
-    many would otherwise match. Series whose value is unknown are excluded and
-    counted unless ``unknown_policy`` says ``include`` for that field.
+    Reformatted and vendor-processed image series (MPR, "COR BODY") are selected
+    like any other and marked ``is_derived``. Localizers / scouts / topograms and
+    non-image objects (segmentation masks, reports, screenshots) are held back
+    unless ``include_localizers`` / ``include_masks`` is true; the result says
+    how many. Series whose value is unknown are excluded and counted unless
+    ``unknown_policy`` says ``include`` for that field.
 
     Args:
-        index_path: The ``series_index.csv`` written by ``index_dataset``, or the
-            dataset folder itself (its ``.medmcp/`` index is used).
+        index_path: The dataset folder that was indexed (its ``.medmcp/`` index
+            is used), or the ``series_index.csv`` written by ``index_dataset``.
         criteria: The conditions, e.g. ``{"plane": ["coronal"]}`` or
             ``{"sequence": ["T1"], "contrast": "yes", "require_in_session":
             ["T1+contrast", "FLAIR"]}``.
-        output_dir: Folder for the manifest. Default: next to the index
-            (``<dataset_dir>/.medmcp/``). Writing outside it is not permitted.
-        name: Base name of the manifest file (default ``"selection"``).
+        output_dir: Optional; leave it out. Folder for the manifest, by default
+            next to the index (``<dataset_dir>/.medmcp/``). Writing outside it is
+            not permitted.
+        name: Optional base name of the manifest file (default ``"selection"``).
 
     Returns:
         A :class:`SelectSeriesResult` with the manifest path and a step-by-step
@@ -524,6 +635,7 @@ def select_series(
 
     from medmcp_cohort.engine.dataset_query import (
         load_index,
+        markdown_table,
         resolve_index_path,
         select_from_index,
     )
@@ -545,51 +657,64 @@ def select_series(
     )
     sessions = selected[["subject_id", "session_id"]].drop_duplicates()
     subjects = list(dict.fromkeys(selected["subject_id"].astype(str)))
-    preview_columns = [
+    table_columns = [
         "subject_id",
         "session_id",
         "sequence",
         "contrast",
         "plane",
+        "is_derived",
         "series_description",
     ]
-    preview = cast("pd.DataFrame", selected[preview_columns]).head(_MAX_PREVIEW).to_dict("records")
-    hidden = selection.n_matching_if_localizers_and_derived_included - len(selected)
+    n_derived = int(selected["is_derived"].sum())
+    held = [
+        f"{count} matching {what} held back"
+        for count, what in (
+            (selection.n_localizers_held_back, "localizers"),
+            (selection.n_masks_held_back, "masks / non-image objects"),
+        )
+        if count
+    ]
+    sentence = (
+        f"{len(selected)} series selected from {len(subjects)} subjects "
+        f"({len(sessions)} sessions), of which {n_derived} are derived (reformatted or "
+        "vendor-processed) images" + ("; " + "; ".join(held) if held else "") + "."
+    )
     return SelectSeriesResult(
+        summary=sentence,
         selection_path=str(manifest.resolve()),
         criteria_path=str(criteria_path.resolve()),
         index_path=str(source.resolve()),
         n_selected_series=len(selected),
         n_selected_sessions=len(sessions),
         n_selected_subjects=len(subjects),
+        n_selected_derived=n_derived,
+        n_localizers_held_back=selection.n_localizers_held_back,
+        n_masks_held_back=selection.n_masks_held_back,
         flow=selection.flow,
         dropped_as_unknown=selection.dropped_unknown,
-        n_matching_if_localizers_and_derived_included=(
-            selection.n_matching_if_localizers_and_derived_included
-        ),
         n_sessions_if_unknown_contrast_counted=selection.n_sessions_if_unknown_contrast_counted,
         n_low_confidence_selected=int((selected["sequence_confidence"] == "low").sum()),
         selected_subjects=subjects[:_MAX_SUBJECTS],
-        selected_preview=preview,
+        selected_table_markdown=markdown_table(
+            cast("pd.DataFrame", selected[table_columns]), _MAX_TABLE_ROWS
+        ),
         _render=(
-            "DISPLAY RULES — follow exactly:\n"
-            "Report n_selected_series, n_selected_sessions and n_selected_subjects, then "
-            "the flow: for each criterion how many series it removed. The full list is "
-            "selection_path (a CSV the user can open); selected_preview and "
-            "selected_subjects are only the first entries.\n"
+            "DISPLAY RULES — follow exactly. This one result is complete: do NOT call the "
+            "tool again with the same criteria, open the CSV, use the shell or write a "
+            "script.\n"
+            f"SAY THIS SENTENCE: {sentence}\n"
+            "If a list is asked for, paste selected_table_markdown as it is and give "
+            "selection_path for the full manifest. selected_subjects answers 'which "
+            "subjects'.\n"
+            "Derived series (is_derived) are reformats such as coronal MPRs; they are "
+            "included on purpose. Offer exclude_derived=true for original acquisitions "
+            "only, include_localizers=true for held-back localizers, include_masks=true "
+            "for masks.\n"
             "Always state dropped_as_unknown: these series were left out because the "
             "value is unknown, not because it is known to differ. Offer to re-run with "
             "unknown_policy {'<field>': 'include'} if the user wants them.\n"
-            + (
-                f"IMPORTANT: {hidden} more series match but are localizers or derived "
-                "series (reformats, maps, masks), excluded by default. Say so, and "
-                "re-run with include_localizers / include_derived set to true if the "
-                "user wants them (reformatted coronal or sagittal series are derived).\n"
-                if hidden > 0
-                else ""
-            )
-            + "Mention n_low_confidence_selected when it is not 0. Do NOT re-filter, "
-            "count or list files by shell or script.\n"
+            "Mention n_low_confidence_selected when it is not 0.\n"
             "NEXT ACTION: hand selection_path to the pipeline or batch step the user "
             "asked for, or ask the user to confirm the selection."
         ),

@@ -38,10 +38,16 @@ from medmcp_cohort.engine.series_rules import (
     classify_contrast,
     classify_sequence,
 )
+from medmcp_cohort.engine.table_inventory import (
+    TableInfo,
+    inventory_tables,
+    is_inventory_candidate,
+)
 
 #: Columns of ``series_index.csv``, in order. Other tools rely on these names.
 INDEX_COLUMNS: Final[tuple[str, ...]] = (
     "dataset",
+    "collection",
     "subject_id",
     "session_id",
     "session_date",
@@ -75,6 +81,7 @@ INDEX_COLUMNS: Final[tuple[str, ...]] = (
     "image_type",
     "is_localizer",
     "is_derived",
+    "object_kind",
     "manufacturer",
     "model",
     "field_strength_t",
@@ -84,10 +91,13 @@ INDEX_COLUMNS: Final[tuple[str, ...]] = (
 )
 
 #: Version of the index layout; bump when columns or their meaning change.
-INDEX_SCHEMA_VERSION: Final = 1
+INDEX_SCHEMA_VERSION: Final = 2
 #: Folder inside a dataset that holds the index and the tables derived from it.
 INDEX_DIRNAME: Final = ".medmcp"
 INDEX_FILENAME: Final = "series_index.csv"
+TABLES_FILENAME: Final = "tables.csv"
+#: Tables listed in the summary JSON; ``tables.csv`` holds all described ones.
+MAX_SUMMARY_TABLES: Final = 8
 SUMMARY_FILENAME: Final = "dataset_summary.json"
 
 # Dates at or before this year are de-identification placeholders (1900-01-01,
@@ -104,6 +114,19 @@ _DERIVED_IMAGE_TYPES: Final = frozenset(
     {"MPR", "REFORMATTED", "MIP", "MNIP", "MINIP", "SUB", "SUBTRACT", "SUBTRACTION"}
 )
 _DERIVED_MODALITIES: Final = frozenset({"SEG", "RTSTRUCT", "SR", "PR", "KO"})
+_MASK_MODALITIES: Final = frozenset({"SEG", "RTSTRUCT"})
+_NON_IMAGE_MODALITIES: Final = frozenset(
+    {"SR", "PR", "KO", "DOC", "REG", "RTPLAN", "RTDOSE", "RTRECORD", "PLAN", "AU", "ECG"}
+)
+_SECONDARY_CAPTURE_UID: Final = "1.2.840.10008.5.1.4.1.1.7"
+_NON_IMAGE_NAME = re.compile(
+    r"dose[ _-]?(?:report|info|record|sr)|patient[ _-]?protocol|exam[ _-]?summary|"
+    r"screen[ _-]?(?:save|shot|capture)|phoenix ?zip ?report",
+    re.IGNORECASE,
+)
+_NON_IMAGE_TYPES: Final = frozenset({"SCREEN SAVE", "DOSE_INFO", "DOSE", "REPORT"})
+#: A plane must hold at least this share of a series' instances to name the series.
+_DOMINANT_PLANE_SHARE: Final = 0.9
 _MISSING: Final = frozenset({"", "n/a", "na", "nan", "none", "null"})
 _SESSION_DIR = re.compile(
     r"^(?:ses|session|study|visit|tp|timepoint|time|week|month|scan|baseline|followup|fu|bl|"
@@ -146,6 +169,9 @@ class IndexBuild:
     Attributes:
         frame: The series table with :data:`INDEX_COLUMNS`.
         problems: Dataset-level problems (unreadable files, empty folders ...).
+        tables: Tabular files found in the folder (clinical tables), described
+            from their header rows only.
+        n_tables_found: All tabular files found, including those not described.
         newest_mtime: Newest modification time seen in the folder, as an ISO
             timestamp (UTC); lets a reader detect a stale index.
         n_files: Number of files visited.
@@ -155,10 +181,13 @@ class IndexBuild:
     problems: list[Problem]
     newest_mtime: str
     n_files: int
+    tables: list[TableInfo] = field(default_factory=lambda: [])
+    n_tables_found: int = 0
 
 
 @dataclass
 class _Walk:
+    tables: list[Path] = field(default_factory=lambda: [])
     nifti: list[Path] = field(default_factory=lambda: [])
     dicom: list[Path] = field(default_factory=lambda: [])
     json_files: list[Path] = field(default_factory=lambda: [])
@@ -291,6 +320,8 @@ def _walk(root: Path) -> _Walk:
                 continue
             found.n_files += 1
             lower = entry.name.lower()
+            if is_inventory_candidate(path):
+                found.tables.append(path)
             if lower.endswith((".nii", ".nii.gz")):
                 found.nifti.append(path)
             elif lower.endswith(".json"):
@@ -351,6 +382,7 @@ def _empty_row(dataset: str) -> dict[str, object]:
     row: dict[str, object] = dict.fromkeys(INDEX_COLUMNS, "")
     row["dataset"] = dataset
     row["_date"] = ""
+    row["_collection"] = ""
     return row
 
 
@@ -418,7 +450,9 @@ def _slice_spacing(series: _DicomSeries, iop: tuple[float, ...] | None) -> float
     return float(np.median(np.diff(along)))
 
 
-def _dicom_row(dataset: str, series: _DicomSeries, problems: list[Problem]) -> dict[str, object]:
+def _dicom_row(
+    dataset: str, root: Path, series: _DicomSeries, problems: list[Problem]
+) -> dict[str, object]:
     """Describe one DICOM series from a representative instance."""
     row = _empty_row(dataset)
     row["input_kind"] = "dicom"
@@ -430,31 +464,31 @@ def _dicom_row(dataset: str, series: _DicomSeries, problems: list[Problem]) -> d
         notes.append(f"series spread over {len(folders)} folders")
 
     # The middle instance (by file name) represents the series, as in the
-    # reference implementation. A series that mixes orientations (multi-plane
-    # scouts, angulated stacks) is represented by its most frequent plane; with
-    # no majority the middle instance decides.
-    plane_of = {
-        orientation: plane_from_iop(orientation).plane
+    # reference implementation. When a series holds several planes, the header
+    # is read from its most frequent one; whether that plane also names the
+    # series is decided further down (a multi-plane localizer is "mixed").
+    geometry = {
+        orientation: plane_from_iop(orientation)
         for orientation in set(series.orientations.values())
     }
-    file_planes = {
-        path: plane_of[series.orientations[path]] for path in files if path in series.orientations
-    }
-    planes = Counter(file_planes.values())
+    oriented = [path for path in files if path in series.orientations]
+    # Tilted stacks of one series stay one plane: instances are grouped by the
+    # anatomical plane nearest to their slice normal, however steep the tilt.
+    nearest = {path: geometry[series.orientations[path]].nearest for path in oriented}
+    labels = {path: geometry[series.orientations[path]].plane for path in oriented}
+    planes = Counter(nearest.values())
     middle = files[len(files) // 2]
-    mixed_note = ""
-    if len(planes) > 1:
-        (top, top_count), (_, second_count) = planes.most_common(2)
-        tally = ", ".join(f"{name} x{count}" for name, count in sorted(planes.items()))
-        if top_count > second_count:
-            majority = [path for path in files if file_planes.get(path) == top]
-            middle = majority[len(majority) // 2]
-            mixed_note = f"the series mixes orientations ({tally}); the most frequent is reported"
-        else:
-            mixed_note = (
-                f"the series mixes orientations ({tally}) without a majority; the middle "
-                "instance is reported"
-            )
+    tally = ", ".join(f"{name} x{count}" for name, count in sorted(planes.items()))
+    dominant_share = 1.0
+    if len(planes) > 1 or len(set(labels.values())) > 1:
+        top = planes.most_common(1)[0][0]
+        dominant_share = planes[top] / sum(planes.values())
+        top_label = Counter(
+            label for path, label in labels.items() if nearest[path] == top
+        ).most_common(1)[0][0]
+        majority = [path for path in oriented if labels[path] == top_label]
+        middle = majority[len(majority) // 2]
+    n_steep = sum(1 for label in labels.values() if label == "oblique")
     ds: pydicom.Dataset | None = None
     for candidate in dict.fromkeys((middle, files[0], files[-1])):
         try:
@@ -467,6 +501,7 @@ def _dicom_row(dataset: str, series: _DicomSeries, problems: list[Problem]) -> d
         row["sequence_evidence"] = "header could not be read"
         row["contrast"], row["contrast_evidence"] = "unknown", "header could not be read"
         row["plane"], row["plane_evidence"] = "unknown", "header could not be read"
+        row["object_kind"] = "image"
         row["n_slices"] = len(files)
         row["problems"] = "DICOM header could not be read"
         return row
@@ -482,6 +517,10 @@ def _dicom_row(dataset: str, series: _DicomSeries, problems: list[Problem]) -> d
     row["subject_id"] = _text(ds.get("PatientID")) or _text(ds.get("PatientName"))
     if not row["subject_id"]:
         notes.append("no PatientID")
+    # Branch above the patient folder, when the tree has one named after the id.
+    above = files[0].parent.relative_to(root).parts
+    if row["subject_id"] in above:
+        row["_collection"] = "/".join(above[: above.index(str(row["subject_id"]))])
     row["study_uid"] = _text(ds.get("StudyInstanceUID"))
     row["series_uid"] = _text(ds.get("SeriesInstanceUID"))
     if not row["series_uid"]:
@@ -525,9 +564,6 @@ def _dicom_row(dataset: str, series: _DicomSeries, problems: list[Problem]) -> d
         else "ImageOrientationPatient",
     )
     _apply_plane(row, plane)
-    if mixed_note:
-        row["plane_evidence"] = f"{plane.evidence}; {mixed_note}"
-        notes.append("series mixes several orientations")
 
     acquisition = _text(ds.get("MRAcquisitionType") or ds.get("VolumetricProperties")).upper()
     row["is_3d"] = {"3D": True, "2D": False}.get(acquisition, "")
@@ -538,7 +574,7 @@ def _dicom_row(dataset: str, series: _DicomSeries, problems: list[Problem]) -> d
     between = _number(
         _dicom_value(ds, "SpacingBetweenSlices", "PixelMeasuresSequence", "SpacingBetweenSlices")
     )
-    measured = None if len(planes) > 1 else _slice_spacing(series, iop)
+    measured = None if len(planes) > 1 else _slice_spacing(series, iop)  # planes: per instance
     if spacing is not None:
         row["voxel_y_mm"], row["voxel_x_mm"] = _round(spacing[0]), _round(spacing[1])
     row["voxel_z_mm"] = _round(measured if measured is not None else between or thickness)
@@ -581,12 +617,45 @@ def _dicom_row(dataset: str, series: _DicomSeries, problems: list[Problem]) -> d
         or modality in _DERIVED_MODALITIES
         or label.label in {"ADC", "segmentation"}
     )
+    secondary_capture = _text(ds.get("SOPClassUID")).startswith(_SECONDARY_CAPTURE_UID)
+    if modality in _MASK_MODALITIES or label.label == "segmentation":
+        row["object_kind"] = "mask"
+    elif (
+        modality in _NON_IMAGE_MODALITIES
+        or (secondary_capture and modality in {"", "OT", "SC"})
+        or _NON_IMAGE_NAME.search(description)
+        or kinds & _NON_IMAGE_TYPES
+    ):
+        row["object_kind"] = "non_image"
+    else:
+        row["object_kind"] = "image"
+    if len(planes) > 1:
+        notes.append("series mixes several orientations")
+        if row["is_localizer"]:
+            row["plane"], row["obliquity_deg"] = "mixed", ""
+            row["plane_evidence"] = f"multi-plane localizer: instances are {tally}"
+        elif dominant_share < _DOMINANT_PLANE_SHARE:
+            row["plane"], row["obliquity_deg"] = "mixed", ""
+            row["plane_evidence"] = (
+                f"series mixes orientations ({tally}); no plane holds "
+                f"{_DOMINANT_PLANE_SHARE:.0%} of the instances"
+            )
+        else:
+            row["plane_evidence"] = (
+                f"{plane.evidence}; {dominant_share:.0%} of the instances share this plane "
+                f"({tally})"
+            )
+    elif 0 < n_steep < len(labels):
+        row["plane_evidence"] = (
+            f"{plane.evidence}; angulated stacks: {n_steep} of {len(labels)} instances are "
+            "tilted more than 30° from this plane"
+        )
     row["problems"] = "; ".join(notes)
     return row
 
 
 def _index_dicom(
-    dataset: str, paths: Sequence[Path], problems: list[Problem]
+    dataset: str, root: Path, paths: Sequence[Path], problems: list[Problem]
 ) -> list[dict[str, object]]:
     """Group DICOM files by SeriesInstanceUID and describe each series."""
     groups: dict[str, _DicomSeries] = {}
@@ -605,7 +674,7 @@ def _index_dicom(
         position = _floats(ds.get("ImagePositionPatient"), 3)
         if position is not None:
             series.positions.append(position)
-    return [_dicom_row(dataset, series, problems) for series in groups.values()]
+    return [_dicom_row(dataset, root, series, problems) for series in groups.values()]
 
 
 # --------------------------------------------------------------------------- #
@@ -776,7 +845,16 @@ def _nifti_row(
             notes.append(f"no subject folder; subject taken from {source}")
             name_text = _remove_token(_remove_token(stem, subject), session)
     row["subject_id"], row["session_id"] = subject, session
-    row["_subject_dir"] = subject_dir
+    if is_bids:
+        above_subject = list(folders[: subject_dirs[-1]]) if subject_dirs else []
+    else:
+        above_subject = subject_dir.split("/")[:-1] if subject_dir else []
+    # A derivatives tree holds the same people again, not another collection.
+    for position, part in enumerate(above_subject):
+        if part.lower() in _DERIVED_DIRS:
+            above_subject = above_subject[:position]
+            break
+    row["_collection"] = "/".join(above_subject)
 
     # ---- header --------------------------------------------------------------
     plane = PlaneResult("unknown", None, "NIfTI header could not be read")
@@ -893,6 +971,7 @@ def _nifti_row(
         or "DERIVED" in kinds
         or kinds & _DERIVED_IMAGE_TYPES
     )
+    row["object_kind"] = "mask" if label.label == "segmentation" else "image"
     row["problems"] = "; ".join(notes)
     return row
 
@@ -902,20 +981,24 @@ def _nifti_row(
 # --------------------------------------------------------------------------- #
 
 
-def _disambiguate_subjects(frame: pd.DataFrame) -> None:
-    """Keep same-named subject folders in different branches apart.
+def _assign_collections(frame: pd.DataFrame) -> None:
+    """Fill ``collection`` and keep subjects of different collections apart.
 
-    ``cross_sectional/patient01`` and ``longitudinal/patient01`` are different
-    people; their subject id becomes the folder path relative to the dataset.
+    A collection is the branch of the dataset folder above the subject folders
+    (``cross_sectional/raw``, ``longitudinal/raw``). With a single branch the
+    column stays empty. With several, folder-named subjects get the collection
+    as a prefix: ``cross_sectional/raw/patient01`` and
+    ``longitudinal/raw/patient01`` are different people. DICOM subjects keep
+    their PatientID, which identifies a person wherever the files lie.
     """
-    plain = col(frame, "input_kind") == "nifti"
-    if not plain.any():
+    raw = col(frame, "_collection").astype(str)
+    if raw.nunique() <= 1:
+        frame["collection"] = ""
         return
-    branches = cast("pd.Series", rows(frame, plain).groupby("subject_id")["_subject_dir"].nunique())
-    clashing = [str(name) for name, count in branches.items() if count > 1]
-    if clashing:
-        mask = plain & col(frame, "subject_id").isin(clashing) & (col(frame, "_subject_dir") != "")
-        frame.loc[mask, "subject_id"] = frame.loc[mask, "_subject_dir"]
+    frame["collection"] = raw.replace("", ".")
+    by_folder = (col(frame, "input_kind") != "dicom") & (raw != "")
+    prefixed = raw + "/" + col(frame, "subject_id").astype(str)
+    frame.loc[by_folder, "subject_id"] = prefixed[by_folder]
 
 
 def _any_label(labels: pd.Series) -> bool:
@@ -1015,7 +1098,7 @@ def build_series_index(dataset_dir: str | Path) -> IndexBuild:
         if isinstance(named, str) and named.strip():
             dataset = named.strip()
 
-    records = _index_dicom(dataset, found.dicom, problems)
+    records = _index_dicom(dataset, root, found.dicom, problems)
     sidecars = set(found.json_files)
     tables = _load_tables(found.tsv_files, problems)
     records.extend(
@@ -1032,10 +1115,10 @@ def build_series_index(dataset_dir: str | Path) -> IndexBuild:
             problems.append(Problem("sidecar_without_image", str(path), "no image next to it"))
 
     frame = pd.DataFrame(
-        records, columns=pd.Index([*INDEX_COLUMNS, "_date", "_subject_dir"])
+        records, columns=pd.Index([*INDEX_COLUMNS, "_date", "_collection"])
     ).fillna("")
     if not frame.empty:
-        _disambiguate_subjects(frame)
+        _assign_collections(frame)
         _assign_sessions(frame)
         with_images = {
             (str(subject), str(session))
@@ -1057,7 +1140,27 @@ def build_series_index(dataset_dir: str | Path) -> IndexBuild:
         frame["session_index"] = col(frame, "session_index").astype("Int64")
     newest = datetime.fromtimestamp(found.newest, tz=UTC).isoformat(timespec="seconds")
     index = cast("pd.DataFrame", frame[list(INDEX_COLUMNS)]).copy()
-    return IndexBuild(index, problems, newest, found.n_files)
+    tables = inventory_tables(found.tables, root)
+    return IndexBuild(index, problems, newest, found.n_files, tables, len(found.tables))
+
+
+def collection_breakdown(frame: pd.DataFrame) -> dict[str, dict[str, int]]:
+    """Subjects, sessions and series per collection; empty for a single-branch folder."""
+    breakdown: dict[str, dict[str, int]] = {}
+    names = sorted({str(name) for name in col(frame, "collection") if str(name)}, key=natural_key)
+    for name in names:
+        part = rows(frame, col(frame, "collection") == name)
+        sessions = rows(part, col(part, "session_id") != "").drop_duplicates(
+            subset=["subject_id", "session_id"]
+        )
+        per_subject = sessions.groupby("subject_id").size()
+        breakdown[name] = {
+            "n_subjects": int(col(part, "subject_id").nunique()),
+            "n_sessions": len(sessions),
+            "n_series": len(part),
+            "max_sessions_per_subject": int(per_subject.max()) if len(per_subject) else 0,
+        }
+    return breakdown
 
 
 def _counts(series: pd.Series) -> dict[str, int]:
@@ -1096,6 +1199,15 @@ def summarise_index(
     dated = rows(sessions, col(sessions, "session_date") != "")
     per_subject = sessions.groupby("subject_id").size()
     known = col(frame, "sequence") != "unknown"
+    collections = collection_breakdown(frame)
+    collections_note = (
+        f"This folder holds {len(collections)} separate collections "
+        f"({', '.join(collections)}); totals across them are rarely what is asked. Subject "
+        "ids carry the collection as a prefix, so equally named subjects of different "
+        "collections are counted as different people."
+        if collections
+        else ""
+    )
     problem_counts = Counter(problem.kind for problem in build.problems)
     examples: dict[str, list[str]] = {}
     for problem in build.problems:
@@ -1142,6 +1254,17 @@ def summarise_index(
         "n_unknown_contrast": int((col(frame, "contrast") == "unknown").sum()),
         "n_localizer": int((col(frame, "is_localizer") == True).sum()),  # noqa: E712  # object column
         "n_derived": int((col(frame, "is_derived") == True).sum()),  # noqa: E712  # object column
+        "object_kinds": _counts(col(frame, "object_kind")),
+        "collections": collections,
+        "collections_note": collections_note,
+        "n_tables": build.n_tables_found,
+        # Tables with date or time columns first: those are the ones asked about.
+        "tables": [
+            table.as_summary()
+            for table in sorted(
+                build.tables, key=lambda table: not (table.date_columns or table.time_columns)
+            )[:MAX_SUMMARY_TABLES]
+        ],
         "n_series_with_problems": int((col(frame, "problems") != "").sum()),
         "n_problems": len(build.problems),
         "problems": dict(problem_counts.most_common()),
