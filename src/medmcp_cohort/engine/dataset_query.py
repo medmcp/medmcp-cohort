@@ -19,13 +19,15 @@ from medmcp_cohort.engine.dataset_index import (
     INDEX_COLUMNS,
     INDEX_DIRNAME,
     INDEX_FILENAME,
+    TABLES_FILENAME,
     col,
+    collection_breakdown,
     natural_rank,
     rows,
 )
 from medmcp_cohort.engine.series_rules import SEQUENCE_LABELS
 
-PLANES: Final = ("axial", "coronal", "sagittal", "oblique")
+PLANES: Final = ("axial", "coronal", "sagittal", "oblique", "mixed")
 CONTRAST_VALUES: Final = ("yes", "no")
 UNKNOWN_POLICIES: Final = ("exclude", "include")
 #: Fields whose value can be unknown, and therefore take an ``unknown_policy``.
@@ -48,11 +50,16 @@ CRITERIA_KEYS: Final = (
     "max_slice_thickness_mm",
     "session_index",
     "subjects",
+    "collection",
     "require_in_session",
     "include_localizers",
-    "include_derived",
+    "include_masks",
+    "exclude_derived",
     "unknown_policy",
 )
+
+_MAX_LISTED = 12
+_MAX_HINT_TABLES = 4
 
 _NUMERIC = (
     "session_index",
@@ -129,8 +136,8 @@ def load_index(index_path: str | Path) -> pd.DataFrame:
     missing = [column for column in INDEX_COLUMNS if column not in frame.columns]
     if missing:
         raise ValueError(
-            f"{path} is not a series index (missing columns: {missing}). Create one with "
-            "index_dataset."
+            f"{path} is not a current series index (missing columns: {missing}). Re-run "
+            "index_dataset on the dataset folder."
         )
     for column in _NUMERIC:
         frame[column] = pd.to_numeric(frame[column], errors="coerce")
@@ -225,6 +232,7 @@ class DatasetSummary:
         intervals: One row per pair of consecutive dated sessions of a subject.
         missing: One row per session lacking a required sequence (empty when no
             requirement was given).
+        undated: One row per session without a usable date.
         facts: Small JSON-serialisable figures for the tool result.
     """
 
@@ -232,6 +240,7 @@ class DatasetSummary:
     availability: pd.DataFrame
     intervals: pd.DataFrame
     missing: pd.DataFrame
+    undated: pd.DataFrame
     facts: dict[str, Any] = field(default_factory=lambda: {})
 
 
@@ -259,13 +268,116 @@ def _tesla(value: object) -> str:
     return "" if pd.isna(cast("float", value)) else f" {cast('float', value):g}T"
 
 
-def summarize_index(frame: pd.DataFrame, require: Sequence[str] = ()) -> DatasetSummary:
+def filter_collection(frame: pd.DataFrame, collection: str | None) -> pd.DataFrame:
+    """Restrict the index to one collection (branch of the dataset folder).
+
+    Args:
+        frame: The index from :func:`load_index`.
+        collection: A collection name as listed in the summary
+            (``"longitudinal/raw"``) or its leading part (``"longitudinal"``);
+            None or empty keeps everything.
+
+    Returns:
+        The rows of that collection.
+
+    Raises:
+        ValueError: If the dataset has no such collection; valid names are listed.
+    """
+    if not collection or not collection.strip():
+        return frame
+    wanted = collection.strip().strip("/").lower()
+    names = sorted({str(name) for name in col(frame, "collection") if str(name)})
+    matching = [name for name in names if name.lower() == wanted] or [
+        name for name in names if name.lower().startswith(wanted + "/")
+    ]
+    if not matching:
+        raise ValueError(
+            f"no collection {collection!r} in this index. "
+            + (
+                f"Valid collections: {', '.join(names)}."
+                if names
+                else "This dataset is a single collection; omit the collection argument."
+            )
+        )
+    return rows(frame, col(frame, "collection").isin(matching))
+
+
+def markdown_table(frame: pd.DataFrame, max_rows: int) -> str:
+    """Render the first *max_rows* rows as a compact markdown table."""
+    shown = frame.head(max_rows)
+    header = "| " + " | ".join(str(name) for name in shown.columns) + " |"
+    rule = "|" + "---|" * len(shown.columns)
+    lines = [header, rule]
+    for record in shown.itertuples(index=False):
+        cells = ("" if pd.isna(value) else str(value) for value in record)
+        lines.append("| " + " | ".join(cells) + " |")
+    if len(frame) > max_rows:
+        lines.append(f"({len(frame) - max_rows} more rows in the CSV file)")
+    return "\n".join(lines)
+
+
+def load_tables(index_path: str | Path) -> pd.DataFrame | None:
+    """Read the table inventory written next to the index, if there is one."""
+    path = resolve_index_path(index_path).with_name(TABLES_FILENAME)
+    if not path.is_file():
+        return None
+    return pd.read_csv(path, dtype=str, keep_default_na=False)
+
+
+def _has_more_than_age(names: object) -> bool:
+    return any("age" not in name.lower() for name in str(names).split("; ") if name)
+
+
+def _tables_hint(tables: pd.DataFrame | None, collection: str | None) -> tuple[str, list[str]]:
+    """Name the tables in the folder that may hold dates or intervals."""
+    if tables is None or tables.empty:
+        return "", []
+    useful = rows(tables, (col(tables, "date_columns") != "") | (col(tables, "time_columns") != ""))
+    if collection:
+        branch = collection.strip("/").split("/")[0].lower()
+        near = rows(useful, col(useful, "path").str.lower().str.startswith(branch + "/"))
+        useful = near if len(near) else useful
+    if useful.empty:
+        return "", []
+    # A table whose only time-like column is an age says little about visit dates.
+    beyond_age = (col(useful, "date_columns") != "") | col(useful, "time_columns").map(
+        _has_more_than_age
+    )
+    if bool(beyond_age.any()):
+        useful = rows(useful, beyond_age)
+    parts: list[str] = []
+    for record in useful.head(_MAX_HINT_TABLES).to_dict("records"):
+        names = [n for n in f"{record['date_columns']}; {record['time_columns']}".split("; ") if n]
+        parts.append(f"{record['path']} (columns: {', '.join(names[:8])})")
+    more = (
+        f" and {len(useful) - _MAX_HINT_TABLES} more in tables.csv"
+        if len(useful) > _MAX_HINT_TABLES
+        else ""
+    )
+    hint = (
+        f"These tables in the folder may hold dates or intervals: {'; '.join(parts)}{more}. "
+        "Use medmcp-stats describe_table on that column, or ask the user which column holds "
+        "the visit dates. Nothing was computed from these tables."
+    )
+    return hint, [str(path) for path in useful["path"]]
+
+
+def summarize_index(
+    frame: pd.DataFrame,
+    require: Sequence[str] = (),
+    *,
+    tables: pd.DataFrame | None = None,
+    collection: str | None = None,
+) -> DatasetSummary:
     """Describe a dataset from its series index.
 
     Args:
         frame: The index from :func:`load_index`.
         require: Sequences every session should hold, e.g.
             ``["FLAIR", "T1+contrast"]``.
+        tables: The table inventory from :func:`load_tables`, used to point at
+            clinical tables when the images carry no dates.
+        collection: Restrict the summary to one collection of the folder.
 
     Returns:
         A :class:`DatasetSummary` with the tables and the summary figures.
@@ -274,6 +386,8 @@ def summarize_index(frame: pd.DataFrame, require: Sequence[str] = ()) -> Dataset
         ValueError: If a requirement names an unknown sequence.
     """
     requirements = [parse_requirement(item) for item in require]
+    all_collections = collection_breakdown(frame)
+    frame = filter_collection(frame, collection)
     assigned = rows(frame, col(frame, "session_id") != "").copy()
     enhanced = col(assigned, "contrast") == "yes"
     assigned["label"] = col(assigned, "sequence") + enhanced.map({True: "+contrast", False: ""})
@@ -371,9 +485,34 @@ def summarize_index(frame: pd.DataFrame, require: Sequence[str] = ()) -> Dataset
         "n_unknown_contrast": int((col(frame, "contrast") == "unknown").sum()),
         "n_series_not_in_a_session": int((col(frame, "session_id") == "").sum()),
     }
+    facts.update(
+        {
+            "collection": collection or None,
+            "collections": all_collections,
+            "collections_note": (
+                ""
+                if not all_collections
+                else f"These figures are for the collection '{collection}' only."
+                if collection
+                else f"This folder holds {len(all_collections)} separate collections "
+                f"({', '.join(all_collections)}); the figures here are totals across them, "
+                "which are rarely what is asked. Report the per-collection counts in "
+                "'collections', or call again with collection=<name>."
+            ),
+            "interval_days_all_consecutive": None,
+            "interval_days_first_to_second": None,
+            "interval_days_by_session_pair": None,
+        }
+    )
     if len(intervals):
         facts["intervals_available"] = True
         facts["interval_days_all_consecutive"] = _describe(col(intervals, "interval_days"))
+        first_pair = rows(
+            intervals,
+            (col(intervals, "from_session_index") == 1) & (col(intervals, "to_session_index") == 2),
+        )
+        if len(first_pair):
+            facts["interval_days_first_to_second"] = _describe(col(first_pair, "interval_days"))
         by_pair: dict[str, dict[str, float | int]] = {}
         pair_label = (
             "session "
@@ -404,6 +543,52 @@ def summarize_index(frame: pd.DataFrame, require: Sequence[str] = ()) -> Dataset
         if not single or n_dated < n_sessions:
             notes.append(_date_sources_note(frame, n_dated, n_sessions))
         facts["interval_note"] = " ".join(notes)
+
+    undated = cast(
+        "pd.DataFrame",
+        rows(sessions, col(sessions, "session_date") == "")[
+            ["subject_id", "session_id", "session_index", "n_series"]
+        ],
+    ).reset_index(drop=True)
+    listed = [
+        f"{subject} {session}"
+        for subject, session in zip(undated["subject_id"], undated["session_id"], strict=True)
+    ]
+    hint, hint_tables = _tables_hint(tables, collection)
+    if not len(undated):
+        dates_note = f"All {n_sessions} sessions have a usable date."
+    elif n_dated == 0:
+        dates_note = f"No dates in the image metadata ({n_sessions} sessions, none with a date)."
+    else:
+        shown = ", ".join(listed[:_MAX_LISTED]) + (
+            f" and {len(listed) - _MAX_LISTED} more" if len(listed) > _MAX_LISTED else ""
+        )
+        dates_note = (
+            f"{len(undated)} of {n_sessions} sessions have no date in their metadata and are "
+            f"left out of the intervals: {shown}."
+        )
+    facts["dates"] = {
+        "sessions_total": n_sessions,
+        "sessions_with_date": n_dated,
+        "sessions_without_date": n_sessions - n_dated,
+        "subjects_total": int(col(frame, "subject_id").nunique()),
+        "subjects_with_interval": int(col(intervals, "subject_id").nunique()),
+        "n_intervals": len(intervals),
+        "note": " ".join(part for part in (dates_note, hint if len(undated) else "") if part),
+        "tables_that_may_hold_dates": hint_tables,
+    }
+    if len(undated) and hint:
+        facts["interval_note"] = f"{facts['interval_note']} {hint}"
+    for key in (
+        "required",
+        "n_sessions_with_all_required",
+        "n_sessions_missing_required",
+        "n_subjects_with_all_required_in_one_session",
+        "n_subjects_without_a_complete_session",
+        "sessions_with_each_required",
+        "requirement_note",
+    ):
+        facts[key] = None
 
     missing_rows: list[dict[str, object]] = []
     if requirements:
@@ -441,7 +626,7 @@ def summarize_index(frame: pd.DataFrame, require: Sequence[str] = ()) -> Dataset
     missing = pd.DataFrame(
         missing_rows, columns=pd.Index(["subject_id", "session_id", "session_index", "missing"])
     )
-    return DatasetSummary(sessions, availability, intervals, missing, facts)
+    return DatasetSummary(sessions, availability, intervals, missing, undated, facts)
 
 
 # --------------------------------------------------------------------------- #
@@ -460,8 +645,10 @@ class Selection:
             because the value was unknown.
         dropped_unknown: Series dropped as unknown, per field.
         criteria: The validated criteria, as applied.
-        n_matching_if_localizers_and_derived_included: How many series would match
-            if localizers and derived series were not excluded by default.
+        n_localizers_held_back: Localizers that meet every other criterion but are
+            excluded by default (0 when ``include_localizers`` is set).
+        n_masks_held_back: Masks and non-image objects that meet every other
+            criterion but are excluded by default.
         n_sessions_if_unknown_contrast_counted: Sessions that would satisfy
             ``require_in_session`` if unknown contrast counted as a match (None
             when not applicable).
@@ -471,7 +658,8 @@ class Selection:
     flow: list[dict[str, object]]
     dropped_unknown: dict[str, int]
     criteria: dict[str, Any]
-    n_matching_if_localizers_and_derived_included: int
+    n_localizers_held_back: int
+    n_masks_held_back: int
     n_sessions_if_unknown_contrast_counted: int | None
 
 
@@ -522,6 +710,8 @@ def validate_criteria(criteria: Mapping[str, object]) -> dict[str, Any]:
             clean[key] = _choices([value], key, CONTRAST_VALUES)[0]
         elif key == "modality":
             clean[key] = [str(item).strip().upper() for item in _as_list(value, key)]
+        elif key == "collection":
+            clean[key] = str(value).strip()
         elif key == "subjects":
             clean[key] = [str(item).strip() for item in _as_list(value, key)]
         elif key == "session_index":
@@ -536,7 +726,7 @@ def validate_criteria(criteria: Mapping[str, object]) -> dict[str, Any]:
                 clean[key] = float(cast("float", value))
             except (TypeError, ValueError) as exc:
                 raise ValueError(f"{key} must be a number in millimetres, got {value!r}") from exc
-        elif key in {"is_3d", "include_localizers", "include_derived"}:
+        elif key in {"is_3d", "include_localizers", "include_masks", "exclude_derived"}:
             if not isinstance(value, bool):
                 raise ValueError(f"{key} must be true or false, got {value!r}")
             clean[key] = value
@@ -607,10 +797,20 @@ def _run_selection(
         current = kept
 
     record("all series in the index", current)
+    if criteria.get("collection"):
+        kept = filter_collection(current, criteria["collection"])
+        record(f"collection {criteria['collection']}", kept)
+        current = kept
     if not criteria.get("include_localizers", False):
         apply("exclude localizers and calibration scans", "", ~col(current, "is_localizer"))
-    if not criteria.get("include_derived", False):
-        apply("exclude derived series (reformats, maps, masks)", "", ~col(current, "is_derived"))
+    if not criteria.get("include_masks", False):
+        apply(
+            "exclude masks and non-image objects (segmentations, reports, screenshots)",
+            "",
+            col(current, "object_kind") == "image",
+        )
+    if criteria.get("exclude_derived", False):
+        apply("exclude derived image series (reformats, maps)", "", ~col(current, "is_derived"))
     pool = current
     if "subjects" in criteria:
         apply(
@@ -702,9 +902,11 @@ def _run_selection(
 def select_from_index(frame: pd.DataFrame, criteria: Mapping[str, object]) -> Selection:
     """Filter the series index by structured criteria and report each step.
 
-    Localizers and derived series are excluded first unless the criteria say
-    otherwise. ``require_in_session`` is judged on every eligible series of a
-    session (after those two exclusions), not only on the series that pass the
+    Localizers and non-image objects (masks, reports, screenshots) are excluded
+    first unless the criteria say otherwise; derived image series such as
+    reformats stay in unless ``exclude_derived`` is set. ``require_in_session``
+    is judged on every eligible series of a session (after those exclusions), not
+    only on the series that pass the
     per-series conditions, so "T1 with contrast, in sessions that also have a
     FLAIR" works.
 
@@ -720,6 +922,14 @@ def select_from_index(frame: pd.DataFrame, criteria: Mapping[str, object]) -> Se
     """
     clean = validate_criteria(criteria)
     selected, flow, dropped, lenient = _run_selection(frame, clean)
-    relaxed = {**clean, "include_localizers": True, "include_derived": True}
-    with_excluded = len(_run_selection(frame, relaxed)[0])
-    return Selection(selected, flow, dropped, clean, with_excluded, lenient)
+    with_localizers = len(_run_selection(frame, {**clean, "include_localizers": True})[0])
+    with_masks = len(_run_selection(frame, {**clean, "include_masks": True})[0])
+    return Selection(
+        selected,
+        flow,
+        dropped,
+        clean,
+        n_localizers_held_back=with_localizers - len(selected),
+        n_masks_held_back=with_masks - len(selected),
+        n_sessions_if_unknown_contrast_counted=lenient,
+    )

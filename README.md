@@ -41,8 +41,8 @@ and tests associations — cross-sectional or longitudinal.
 | Tool | Description |
 |---|---|
 | `index_dataset` | Walk a DICOM / NIfTI / BIDS folder (headers only) and write `series_index.csv`, one row per series, plus `dataset_summary.json`. |
-| `summarize_dataset` | From the index: sessions and dates per subject, availability table, intervals between sessions (pandas statistics), plane/scanner/modality tallies, missing required sequences. |
-| `select_series` | Filter the index by sequence, contrast, plane, modality, 3D, slice thickness, session, subjects and same-session co-occurrence → manifest CSV + per-criterion counts. |
+| `summarize_dataset` | From the index: sessions and dates per subject, availability table, intervals between sessions (first → second and all consecutive pairs, pandas statistics) with the tables as markdown, plane/scanner/modality tallies, missing required sequences. Names the clinical tables that may hold dates when the images have none. |
+| `select_series` | Filter the index by sequence, contrast, plane, modality, 3D, slice thickness, session, subjects, collection and same-session co-occurrence → manifest CSV + per-criterion counts. Reformats are selected by default; localizers, masks and non-image objects are held back and counted. |
 | `ingest_table` | Read a CSV/TSV/XLSX (clinical scores, demographics) into an AnnData cohort; optional `session_col` for longitudinal data. |
 | `define_cohort` | Select a sub-cohort by inclusion/exclusion criteria (e.g. females 40–50) → filtered cohort + a CONSORT-style flow. |
 | `impute` | Fill missing numeric values (mean/median/most-frequent/KNN), reporting how many were filled. |
@@ -63,22 +63,23 @@ and tests associations — cross-sectional or longitudinal.
 | `series_index.csv` | One row per DICOM series or NIfTI image. |
 | `dataset_summary.json` | The compact summary the tool returns; read by the MedMCP core. |
 | `index_problems.csv` | Unreadable files, empty folders, sidecars without image, session folders without images (only when there are any). |
+| `tables.csv` | Tabular files (CSV/TSV/XLSX) found in the folder: path, rows, column names and which columns look like a subject id, a date, a time span or a visit label. Header rows only; nothing is computed from them. |
 
 `summarize_dataset` adds `sessions.csv`, `availability.csv`,
-`session_intervals.csv` and `missing_required.csv`; `select_series` adds
+`session_intervals.csv`, `sessions_without_date.csv` and `missing_required.csv`; `select_series` adds
 `<name>_series.csv` and `<name>_criteria.json`. Both accept the dataset folder in
 place of the index path. `.medmcp/` and other hidden folders are never indexed.
 
-**Columns of `series_index.csv`** (stable names): `dataset`, `subject_id`,
+**Columns of `series_index.csv`** (stable names): `dataset`, `collection`, `subject_id`,
 `session_id`, `session_date`, `session_index`, `days_since_first_session`,
 `study_uid`, `series_uid`, `series_number`, `path`, `input_kind`
 (dicom\|nifti\|bids), `modality`, `body_part`, `series_description`, `sequence`,
 `sequence_evidence`, `sequence_confidence` (high\|medium\|low), `contrast`
 (yes\|no\|unknown), `contrast_evidence`, `plane`
-(axial\|coronal\|sagittal\|oblique\|unknown), `plane_evidence`, `obliquity_deg`,
+(axial\|coronal\|sagittal\|oblique\|mixed\|unknown), `plane_evidence`, `obliquity_deg`,
 `is_3d`, `voxel_x_mm`, `voxel_y_mm`, `voxel_z_mm`, `slice_thickness_mm`,
 `n_slices`, `tr_ms`, `te_ms`, `ti_ms`, `image_type`, `is_localizer`,
-`is_derived`, `manufacturer`, `model`, `field_strength_t`, `age_at_scan`, `sex`,
+`is_derived`, `object_kind` (image\|mask\|non_image), `manufacturer`, `model`, `field_strength_t`, `age_at_scan`, `sex`,
 `problems`.
 
 **Keys of `dataset_summary.json`** (stable; `schema_version` is bumped when they
@@ -96,8 +97,28 @@ change):
 | `date_coverage` | Text: "n sessions with a usable date / n sessions". |
 | `n_sessions_with_date`, `first_session_date`, `last_session_date` | Date coverage as numbers (dates null when there are none). |
 | `n_unknown_sequence`, `n_low_confidence_sequence`, `n_unknown_plane`, `n_unknown_contrast` | Series whose label is unknown or low-confidence. |
-| `n_localizer`, `n_derived` | Localizer/calibration series; derived series (reformats, maps, masks). |
+| `n_localizer`, `n_derived` | Localizer/calibration series; derived series (reformats, vendor-processed images, maps). |
+| `object_kinds` | `{image, mask, non_image: n_series}`; masks are segmentations, non-image objects are reports, dose records and screenshots. |
+| `collections` | `{collection: {n_subjects, n_sessions, n_series, max_sessions_per_subject}}` when subjects lie under several branches of the folder (e.g. `cross_sectional/raw`, `longitudinal/raw`); `{}` otherwise. |
+| `collections_note` | Plain sentence to show with the totals when there are collections; empty otherwise. |
+| `n_tables`, `tables`, `tables_path` | Tabular files found; up to 8 of them as `{path, n_rows, n_columns, subject_columns, date_columns, time_columns, session_columns}` (those with date or time columns first); path of `tables.csv` or null. |
 | `n_series_with_problems`, `n_problems`, `problems`, `problem_examples` | Series with a note; dataset-level problems in total, per kind, and up to three example paths per kind. |
+
+`schema_version` is 2 since `collection`, `object_kind` and the plane value
+`mixed` were added.
+
+**Collections.** When subjects sit under different branches of the indexed
+folder, the branch above the subject folder is the `collection`, and
+folder-named subjects carry it as a prefix (`longitudinal/raw/patient01`), so
+equally named subjects of two collections stay two people. DICOM subjects keep
+their PatientID. `summarize_dataset(collection=...)` and the `collection`
+criterion of `select_series` restrict to one of them.
+
+**What `select_series` leaves out by default.** Localizers / scouts / topograms
+(`include_localizers`) and masks or non-image objects (`include_masks`).
+Derived image series — reformats such as a coronal MPR, vendor-processed images
+— are selected like any other and marked `is_derived`; `exclude_derived` drops
+them.
 
 How the labels are derived:
 
@@ -105,7 +126,9 @@ How the labels are derived:
   (DICOM tag, enhanced multi-frame functional groups, or `ImageOrientationPatientDICOM`
   in a sidecar); more than 30° off every axis is `oblique`. Without orientation
   metadata the thickest NIfTI voxel axis is the slice direction; a near-isotropic
-  volume is `unknown` and flagged 3D.
+  volume is `unknown` and flagged 3D. A series whose instances lie in different
+  planes is `mixed` when it is a localizer or when no plane holds 90 % of the
+  instances; tilted stacks of one plane stay that plane.
 - **Sequence** — explicit BIDS suffix, else name rules over description /
   protocol / file name (vendor and German terms), cross-checked against TR/TE/TI;
   parameters alone or a name/parameter conflict give `low` confidence.
@@ -114,7 +137,8 @@ How the labels are derived:
   never means "no": it stays `unknown`.
 - **Sessions and dates** — study date (DICOM) or session label; placeholder
   dates (year ≤ 1925) are ignored and noted. Intervals are pandas date
-  differences between consecutive sessions.
+  differences between consecutive sessions; sessions without a date are left
+  out and listed.
 
 ### Typical workflow
 
