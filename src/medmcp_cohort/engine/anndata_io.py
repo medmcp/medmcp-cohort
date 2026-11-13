@@ -22,7 +22,26 @@ import numpy as np
 import pandas as pd
 
 _TSV_SUFFIXES = {".tsv", ".tab"}
+# A number written with a decimal comma (European exports): 28,09 or -3,5.
+_DECIMAL_COMMA = r"^[+-]?\d+,\d+$"
 _EXCEL_SUFFIXES = {".xlsx", ".xls"}
+
+
+def _decimal_commas_to_numbers(frame: pd.DataFrame) -> pd.DataFrame:
+    """Turn text columns whose every value is a decimal-comma number into numbers."""
+    for column in frame.columns:
+        series = frame[column]
+        if series.dtype != object:
+            continue
+        text = series.dropna().astype(str).str.strip()
+        if text.empty:
+            continue
+        is_comma = text.str.match(_DECIMAL_COMMA)
+        is_plain = text.str.match(r"^[+-]?\d+$")
+        if bool(is_comma.any()) and bool((is_comma | is_plain).all()):
+            dotted = series.map(lambda v: v if pd.isna(v) else str(v).strip().replace(",", "."))
+            frame[column] = pd.to_numeric(dotted, errors="coerce").astype("float64")
+    return frame
 
 
 def read_table(table_path: str | Path, *, header_row: int = 0) -> pd.DataFrame:
@@ -52,7 +71,11 @@ def read_table(table_path: str | Path, *, header_row: int = 0) -> pd.DataFrame:
     if suffix in _TSV_SUFFIXES:
         return pd.read_csv(path, sep="\t", header=header_row)
     if suffix == ".csv":
-        return pd.read_csv(path, header=header_row)
+        # sep=None sniffs the delimiter: European exports use ";" with decimal commas.
+        frame = pd.read_csv(
+            path, header=header_row, sep=None, engine="python", encoding="utf-8-sig"
+        )
+        return _decimal_commas_to_numbers(frame)
     raise ValueError(
         f"unsupported table format {suffix!r}; expected .csv, .tsv, .tab, .xlsx, or .xls"
     )
