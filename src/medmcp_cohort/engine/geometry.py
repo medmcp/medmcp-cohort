@@ -15,7 +15,7 @@ from typing import Final, Literal
 
 import numpy as np
 
-Plane = Literal["axial", "coronal", "sagittal", "oblique", "unknown"]
+Plane = Literal["axial", "coronal", "sagittal", "oblique", "mixed", "unknown"]
 
 #: A slice normal further than this from every anatomical axis is ``oblique``.
 OBLIQUE_ABOVE_DEG: Final = 30.0
@@ -38,6 +38,9 @@ class PlaneResult:
         obliquity_deg: Angle between the slice normal and the nearest anatomical
             axis, or None when there is no orientation information.
         evidence: How the plane was derived.
+        nearest: The anatomical plane nearest to the slice normal; equals
+            ``plane`` except for ``oblique`` slices, where it names the axis the
+            slices are tilted from.
         is_3d: True for an isotropic volume without a slice direction, otherwise
             None (the geometry alone does not say 2D or 3D).
     """
@@ -46,6 +49,7 @@ class PlaneResult:
     obliquity_deg: float | None
     evidence: str
     is_3d: bool | None = None
+    nearest: Plane = "unknown"
 
 
 def _from_normal(normal: np.ndarray, source: str) -> PlaneResult:
@@ -63,9 +67,13 @@ def _from_normal(normal: np.ndarray, source: str) -> PlaneResult:
             angle,
             f"slice normal {angle}° from the {_AXIS_NAMES[axis]} axis ({source}); nearest "
             f"plane {nearest}, above {OBLIQUE_ABOVE_DEG:g}° is reported as oblique",
+            nearest=nearest,
         )
     return PlaneResult(
-        nearest, angle, f"slice normal {angle}° from the {_AXIS_NAMES[axis]} axis ({source})"
+        nearest,
+        angle,
+        f"slice normal {angle}° from the {_AXIS_NAMES[axis]} axis ({source})",
+        nearest=nearest,
     )
 
 
