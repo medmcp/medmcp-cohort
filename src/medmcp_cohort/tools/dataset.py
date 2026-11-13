@@ -9,6 +9,14 @@ if TYPE_CHECKING:
     import pandas as pd
 
 _MAX_TABLE_ROWS = 60
+_MAX_FINDINGS_ROWS = 30
+_MAX_WHAT_CHARS = 140
+_MAX_PROTOCOL_NOTES = 12
+#: Last line of the index and summary results: the assistant offers the check.
+CHECK_OFFER = (
+    "I can also check this dataset for inconsistencies (names vs. image headers, dates, "
+    "protocol differences, missing scans) — want me to?"
+)
 _MAX_AVAILABILITY_ROWS = 40
 _MAX_SUBJECTS = 60
 
@@ -265,7 +273,9 @@ def index_dataset(dataset_dir: Path, output_dir: Path | None = None) -> IndexDat
             "NEXT ACTION: for sessions per subject, dates, time between sessions, an "
             "availability table or missing scans call summarize_dataset(index_path) once; "
             "to pick series (only coronal, only FLAIR, T1 with contrast and FLAIR in one "
-            "session) call select_series(index_path, criteria)."
+            "session) call select_series(index_path, criteria).\n"
+            f"END your answer with this line (once per dataset): {CHECK_OFFER} If the user "
+            "agrees, call check_dataset(index_path)."
         )
     return IndexDatasetResult(**summary, _render=render)  # type: ignore[typeddict-item]
 
@@ -485,7 +495,9 @@ def summarize_dataset(
         "null, report n_subjects_with_all_required_in_one_session and "
         "n_sessions_missing_required and repeat requirement_note.\n"
         "NEXT ACTION: to pick series or subjects by sequence, contrast, plane or "
-        "session call select_series(index_path, criteria)."
+        "session call select_series(index_path, criteria).\n"
+        f"END your answer with this line unless you already offered it for this dataset: "
+        f"{CHECK_OFFER} If the user agrees, call check_dataset(index_path)."
     )
     return SummarizeDatasetResult(**facts)  # type: ignore[typeddict-item]
 
@@ -717,5 +729,182 @@ def select_series(
             "Mention n_low_confidence_selected when it is not 0.\n"
             "NEXT ACTION: hand selection_path to the pipeline or batch step the user "
             "asked for, or ask the user to confirm the selection."
+        ),
+    )
+
+
+class FindingCount(TypedDict):
+    """How often one kind of finding occurred.
+
+    Attributes:
+        kind: The finding kind (e.g. ``sequence_name_vs_content``).
+        severity: ``error``, ``warning`` or ``info``.
+        n: Number of findings of this kind.
+    """
+
+    kind: str
+    severity: str
+    n: int
+
+
+class CheckDatasetResult(TypedDict):
+    """Discrepancies found in an indexed dataset.
+
+    Attributes:
+        summary: One sentence with the counts, to be repeated to the user.
+        index_path: The index that was checked.
+        collection: The collection the check was restricted to, or None.
+        n_series_checked: Series checked.
+        n_findings: Findings in total.
+        by_severity: Findings per severity (error, warning, info).
+        by_kind: Findings per kind, most severe first.
+        protocol_notes: Sequence groups whose protocol varies as a whole
+            (several scanners, drifting slice thickness ...), one sentence each.
+        findings_table_markdown: The most severe findings as a table, ready to show.
+        discrepancies_path: CSV with every finding: severity, kind, subject,
+            session, series, path, what disagrees, both values, suggested action.
+        _render: Mandatory display instructions for this result.
+    """
+
+    summary: str
+    index_path: str
+    collection: str | None
+    n_series_checked: int
+    n_findings: int
+    by_severity: dict[str, int]
+    by_kind: list[FindingCount]
+    protocol_notes: list[str]
+    findings_table_markdown: str
+    discrepancies_path: str
+    _render: str
+
+
+def check_dataset(
+    index_path: Path,
+    collection: str | None = None,
+    output_dir: Path | None = None,
+) -> CheckDatasetResult:
+    """Use this when asked to check a dataset: anything wrong, inconsistent or implausible?
+
+    Finds discrepancies ("Unstimmigkeiten", plausibility, are the labels right,
+    quality of the data) in an indexed folder, from the index alone:
+    file or series names that contradict the image header (a ``_T2w`` file whose
+    description says FLAIR, "cor" in the name of an axial series, contrast in
+    the name but not in the tag); folder subject vs PatientID; sessions whose
+    labels and dates disagree or share a date; sex or age that change between
+    sessions; placeholder dates; protocol outliers and drift within a sequence;
+    sessions missing a sequence most others have; missing sidecars or images,
+    empty folders; missing instances, mixed orientations or irregular spacing
+    inside a series; duplicate series; NIfTI headers contradicting their
+    sidecar. Nothing is changed or chosen; unknown values are not findings.
+
+    Run ``index_dataset`` first. Offer this check to the user; on large
+    datasets run it only when they agree.
+
+    Args:
+        index_path: The dataset folder that was indexed (its ``.medmcp/`` index
+            is used), or the ``series_index.csv`` written by ``index_dataset``.
+        collection: Optional. Check only one collection when the folder holds
+            several (names are in ``collections`` of the index summary).
+        output_dir: Optional; leave it out. Folder for ``discrepancies.csv``, by
+            default next to the index (``<dataset_dir>/.medmcp/``). Writing
+            outside it is not permitted.
+
+    Returns:
+        A :class:`CheckDatasetResult`: counts per kind and severity, the most
+        severe findings as a table, and the path of the full CSV.
+
+    Raises:
+        FileNotFoundError: If there is no index yet; run ``index_dataset`` first.
+        ValueError: If ``collection`` does not exist (valid names are listed).
+    """
+    # Imported here, not at module scope: this pulls in pandas, and importing it
+    # eagerly would slow every startup handshake.
+    import json
+
+    import pandas as pd
+
+    from medmcp_cohort.engine.dataset_check import SEVERITY_ORDER, check_index
+    from medmcp_cohort.engine.dataset_index import SUMMARY_FILENAME
+    from medmcp_cohort.engine.dataset_query import (
+        filter_collection,
+        load_index,
+        markdown_table,
+        resolve_index_path,
+    )
+
+    source = resolve_index_path(index_path)
+    frame = filter_collection(load_index(source), collection)
+    problems_file = source.with_name("index_problems.csv")
+    problems = (
+        pd.read_csv(problems_file, dtype=str, keep_default_na=False)
+        if problems_file.is_file()
+        else None
+    )
+    dataset_dir: Path | None = None
+    summary_file = source.with_name(SUMMARY_FILENAME)
+    if summary_file.is_file():
+        recorded = json.loads(summary_file.read_text(encoding="utf-8")).get("dataset_dir")
+        dataset_dir = Path(recorded) if isinstance(recorded, str) else None
+    result = check_index(frame, problems=problems, dataset_dir=dataset_dir)
+    out_dir = _writable_dir(
+        Path(output_dir) if output_dir is not None else source.parent,
+        "Pass output_dir=<a writable workspace folder> to check_dataset.",
+    )
+    findings = result.findings
+    path = _save_csv(findings, out_dir / "discrepancies.csv")
+
+    by_severity = {
+        severity: int((findings["severity"] == severity).sum()) for severity in SEVERITY_ORDER
+    }
+    tally: dict[tuple[str, str], int] = {}
+    for kind, severity in zip(findings["kind"], findings["severity"], strict=True):
+        tally[(str(kind), str(severity))] = tally.get((str(kind), str(severity)), 0) + 1
+    by_kind = [
+        FindingCount(kind=kind, severity=severity, n=n)
+        for (kind, severity), n in sorted(
+            tally.items(), key=lambda item: (SEVERITY_ORDER[item[0][1]], -item[1])
+        )
+    ]
+    shown = cast(
+        "pd.DataFrame", findings[["severity", "kind", "subject_id", "session_id", "series", "what"]]
+    ).copy()
+    shown["what"] = [
+        text if len(text) <= _MAX_WHAT_CHARS else text[: _MAX_WHAT_CHARS - 1] + "…"
+        for text in shown["what"].astype(str)
+    ]
+    table = markdown_table(shown, _MAX_FINDINGS_ROWS) if len(shown) else ""
+    top = ", ".join(f"{item['n']} {item['kind']}" for item in by_kind[:4])
+    sentence = (
+        f"Checked {result.n_series_checked} series: {len(findings)} findings "
+        f"({by_severity['error']} errors, {by_severity['warning']} warnings, "
+        f"{by_severity['info']} notes)"
+        + (f"; by kind, most severe first: {top}" if top else "")
+        + "."
+        if len(findings)
+        else f"Checked {result.n_series_checked} series: no discrepancies found."
+    )
+    return CheckDatasetResult(
+        summary=sentence,
+        index_path=str(source.resolve()),
+        collection=collection or None,
+        n_series_checked=result.n_series_checked,
+        n_findings=len(findings),
+        by_severity=by_severity,
+        by_kind=by_kind,
+        protocol_notes=result.protocol_notes[:_MAX_PROTOCOL_NOTES],
+        findings_table_markdown=table,
+        discrepancies_path=str(path.resolve()),
+        _render=(
+            "DISPLAY RULES — follow exactly. This one result is complete: do NOT call the "
+            "tool again, open the CSV, use the shell or write a script.\n"
+            f"SAY THIS SENTENCE: {sentence}\n"
+            "Then show findings_table_markdown as it is (errors first) and give "
+            "discrepancies_path for the full list with a suggested action per finding. "
+            "Mention up to three protocol_notes if there are any.\n"
+            "These are findings, not verdicts: say that a person should look at the "
+            "series, and do not rename, relabel, move or delete anything.\n"
+            "NEXT ACTION: ask whether the user wants to exclude flagged series "
+            "(select_series) or go through the errors one by one."
         ),
     )

@@ -13,7 +13,12 @@ from mcp.types import ToolAnnotations
 
 from medmcp_cohort.tools.batch import plan_batch
 from medmcp_cohort.tools.cohort import define_cohort
-from medmcp_cohort.tools.dataset import index_dataset, select_series, summarize_dataset
+from medmcp_cohort.tools.dataset import (
+    check_dataset,
+    index_dataset,
+    select_series,
+    summarize_dataset,
+)
 from medmcp_cohort.tools.export import export_cohort
 from medmcp_cohort.tools.imaging import extract_lesion_volume
 from medmcp_cohort.tools.impute import impute
@@ -37,6 +42,7 @@ _DATASET_TOOL = ToolAnnotations(destructiveHint=False, idempotentHint=True, open
 mcp.add_tool(index_dataset, annotations=_DATASET_TOOL)
 mcp.add_tool(summarize_dataset, annotations=_DATASET_TOOL)
 mcp.add_tool(select_series, annotations=_DATASET_TOOL)
+mcp.add_tool(check_dataset, annotations=_DATASET_TOOL)
 mcp.add_tool(ingest_table)
 mcp.add_tool(define_cohort)
 mcp.add_tool(export_cohort)

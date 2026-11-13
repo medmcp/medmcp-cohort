@@ -43,6 +43,7 @@ and tests associations — cross-sectional or longitudinal.
 | `index_dataset` | Walk a DICOM / NIfTI / BIDS folder (headers only) and write `series_index.csv`, one row per series, plus `dataset_summary.json`. |
 | `summarize_dataset` | From the index: sessions and dates per subject, availability table, intervals between sessions (first → second and all consecutive pairs, pandas statistics) with the tables as markdown, plane/scanner/modality tallies, missing required sequences. Names the clinical tables that may hold dates when the images have none. |
 | `select_series` | Filter the index by sequence, contrast, plane, modality, 3D, slice thickness, session, subjects, collection and same-session co-occurrence → manifest CSV + per-criterion counts. Reformats are selected by default; localizers, masks and non-image objects are held back and counted. |
+| `check_dataset` | Find discrepancies from the index: names vs image headers, folder subject vs PatientID, session order and dates, sex/age across sessions, protocol outliers and drift, missing scans and sidecars, broken or duplicate series, NIfTI header vs sidecar → `discrepancies.csv` with severities. |
 | `ingest_table` | Read a CSV/TSV/XLSX (clinical scores, demographics) into an AnnData cohort; optional `session_col` for longitudinal data. |
 | `define_cohort` | Select a sub-cohort by inclusion/exclusion criteria (e.g. females 40–50) → filtered cohort + a CONSORT-style flow. |
 | `impute` | Fill missing numeric values (mean/median/most-frequent/KNN), reporting how many were filled. |
@@ -65,7 +66,7 @@ and tests associations — cross-sectional or longitudinal.
 | `index_problems.csv` | Unreadable files, empty folders, sidecars without image, session folders without images (only when there are any). |
 | `tables.csv` | Tabular files (CSV/TSV/XLSX) found in the folder: path, rows, column names and which columns look like a subject id, a date, a time span or a visit label. Header rows only; nothing is computed from them. |
 
-`summarize_dataset` adds `sessions.csv`, `availability.csv`,
+`check_dataset` adds `discrepancies.csv` (see below). `summarize_dataset` adds `sessions.csv`, `availability.csv`,
 `session_intervals.csv`, `sessions_without_date.csv` and `missing_required.csv`; `select_series` adds
 `<name>_series.csv` and `<name>_criteria.json`. Both accept the dataset folder in
 place of the index path. `.medmcp/` and other hidden folders are never indexed.
@@ -80,7 +81,11 @@ place of the index path. `.medmcp/` and other hidden folders are never indexed.
 `is_3d`, `voxel_x_mm`, `voxel_y_mm`, `voxel_z_mm`, `slice_thickness_mm`,
 `n_slices`, `tr_ms`, `te_ms`, `ti_ms`, `image_type`, `is_localizer`,
 `is_derived`, `object_kind` (image\|mask\|non_image), `manufacturer`, `model`, `field_strength_t`, `age_at_scan`, `sex`,
-`problems`.
+then the raw header fields `check_dataset` compares — `bids_suffix`, `name_text` (file-name tokens of a
+non-BIDS NIfTI), `protocol_name`, `scanning_sequence`, `contrast_agent` (empty when the tag is absent,
+`(empty)` when present but blank), `header_patient_id`, `matrix`, `plane_nearest`, `n_orientations`,
+`instance_gaps`, `slice_spacing_spread_mm`, `center_mm` (stack centre `x;y;z` in mm), `header_issues`
+(NIfTI vs sidecar, qform vs sform) — and `problems`.
 
 **Keys of `dataset_summary.json`** (stable; `schema_version` is bumped when they
 change):
@@ -104,8 +109,9 @@ change):
 | `n_tables`, `tables`, `tables_path` | Tabular files found; up to 8 of them as `{path, n_rows, n_columns, subject_columns, date_columns, time_columns, session_columns}` (those with date or time columns first); path of `tables.csv` or null. |
 | `n_series_with_problems`, `n_problems`, `problems`, `problem_examples` | Series with a note; dataset-level problems in total, per kind, and up to three example paths per kind. |
 
-`schema_version` is 2 since `collection`, `object_kind` and the plane value
-`mixed` were added.
+`schema_version` is 3: version 2 added `collection`, `object_kind` and the plane
+value `mixed`; version 3 added the raw header fields for `check_dataset`. An
+index of an older version is refused with a request to re-run `index_dataset`.
 
 **Collections.** When subjects sit under different branches of the indexed
 folder, the branch above the subject folder is the `collection`, and
@@ -119,6 +125,52 @@ criterion of `select_series` restrict to one of them.
 Derived image series — reformats such as a coronal MPR, vendor-processed images
 — are selected like any other and marked `is_derived`; `exclude_derived` drops
 them.
+
+### Discrepancy check
+
+`check_dataset(index_path, collection?, output_dir?)` reads the index (and
+`index_problems.csv`) only and writes `discrepancies.csv`, one row per finding:
+`severity`, `kind`, `subject_id`, `session_id`, `series`, `path`, `what`,
+`value_a`, `value_b`, `action`. Nothing is changed or chosen, and an unknown
+value is never a finding: a rule only fires when both sides it compares are known.
+
+| Severity | Meaning | Kinds |
+|---|---|---|
+| `error` | Two headers contradict each other about identity or geometry; results built on the series may be wrong. | `subject_id_vs_header`, `sex_differs`, `age_backwards`, `nifti_vs_sidecar`, `qform_sform_mismatch` |
+| `warning` | Probably needs a human look. | `sequence_name_vs_content`, `plane_name_vs_orientation`, `contrast_name_vs_tag` (agent set but name says pre/nativ, or tag says none), `body_part_vs_description`, `session_order_vs_dates`, `same_date_sessions`, `missing_sequence`, `missing_instances`, `mixed_orientation`, `duplicate_series` (same name) |
+| `info` | Often legitimate; listed so nothing is hidden. | `protocol_outlier`, `placeholder_date`, `contrast_name_vs_tag` (name says contrast, tag present but empty), `irregular_slice_spacing`, `duplicate_series` (different names: possible repeat), `image_without_sidecar`, `sidecar_without_image`, `empty_folder` |
+
+Rules and tolerances:
+
+- **Sequence names** — BIDS suffix or file name vs the sidecar SeriesDescription;
+  name vs TR/TE/TI where they clearly contradict the weighting (spin-echo-like
+  series only). Dixon images are compatible with T1/T2/PD.
+- **Plane names** — `ax`/`tra`/`cor`/`sag` in the description, file name or
+  `acq-` entity vs the plane from the geometry (for oblique slices, the nearest
+  plane). Only when exactly one plane is named.
+- **Body part** — `BodyPartExamined` vs region words in the description; only
+  non-adjacent regions (head vs lumbar spine, chest vs skull).
+- **Subject vs PatientID** — only in layouts where at least 80 % of folder names
+  match their PatientID; anonymised values and ids shared by three or more
+  subjects are skipped.
+- **Protocol** — groups of at least 5 original series with the same modality,
+  sequence, contrast and plane. Outlier: in-plane voxel size beyond ±max(0.15 mm,
+  25 %), slice thickness beyond ±max(0.5 mm, 25 %), TR beyond ±max(2 ms, 30 %),
+  TE beyond ±max(3 ms, 30 %) of the group median, or matrix / field strength
+  different from the group's most frequent value. When more than 20 % of a group
+  differs, a `protocol_notes` sentence describes the drift instead.
+- **Missing sequence** — a sequence held by at least 80 % (but not all) of at
+  least 5 sessions of a collection.
+- **Duplicates** — same SeriesInstanceUID in two files; or same subject,
+  session, sequence, contrast, plane, matrix, voxel size (0.1 mm), slice count
+  (±5 %) and stack centre (±10 mm).
+- **NIfTI vs sidecar** — `SpacingBetweenSlices` vs the voxel size along the
+  slice axis (±max(0.05 mm, 5 %)), `ReconMatrixPE` vs the size along
+  `PhaseEncodingAxis`; qform vs sform when both are set (corners more than 1 mm
+  apart).
+
+`index_dataset` and `summarize_dataset` end their display rules with an offer
+of this check, which the assistant passes on once per dataset.
 
 How the labels are derived:
 
