@@ -1,0 +1,54 @@
+---
+name: dataset-audit
+description: >
+  Check an imaging dataset for discrepancies — "check the dataset", "is anything
+  wrong / inconsistent / implausible", "are the labels right", "quality of the
+  data", "Unstimmigkeiten", "Plausibilität", "Plausibilitätsprüfung": names that
+  contradict the image headers, subject vs PatientID, session dates and order,
+  sex or age changing between visits, protocol outliers, missing scans,
+  duplicates, broken series, NIfTI headers vs sidecars. Uses check_dataset on
+  the series index.
+license: GPL-3.0-or-later
+compatibility: Requires the medmcp-cohort MCP server (console script medmcp-cohort).
+---
+
+## When
+
+- The user asks whether a dataset is consistent, plausible or correctly
+  labelled, or what is wrong with it.
+- After `index_dataset` or `summarize_dataset`, their result ends with an offer
+  to check the dataset. Pass that offer on **once per dataset**. Run the check
+  when the user says yes.
+- Do not run it unasked on large datasets. On a small one you may run it
+  unasked, if the user is about to select or analyse series.
+
+## How
+
+1. `index_dataset(dataset_dir)` if the folder has no index yet (the
+   `dataset-overview` skill).
+2. `check_dataset(index_path)` — once. Pass `collection` when the folder holds
+   several collections and the user means one of them.
+
+Never look for discrepancies by shell, by reading sidecars or by script: the
+check compares every series deterministically and records both values.
+
+## Reporting
+
+- Say the `summary` sentence, then paste `findings_table_markdown` as it is
+  (errors first) and give `discrepancies_path`. That CSV has every finding with
+  both values and a suggested action.
+- Severity: **error** = two headers contradict each other about identity or
+  geometry (PatientID, sex, age, NIfTI vs sidecar, qform vs sform); **warning** =
+  probably needs a look (name vs header, session order or date, missing
+  instances, mixed geometry, duplicates, a sequence most sessions have);
+  **info** = often legitimate (protocol outliers, placeholder dates, empty
+  contrast tag, missing sidecars, empty folders).
+- Mention up to three `protocol_notes`: they describe protocol drift across the
+  whole group (several scanners, varying slice thickness), not single series.
+- Findings are not verdicts. Say that a person should look at the flagged
+  series. Do not rename, relabel, move or delete anything, and do not pick
+  between duplicates.
+- Unknown values are never findings; "no findings" means none of the checks
+  fired, not that the data is correct.
+- Offer the next step: exclude flagged series with `select_series` (e.g. by
+  `subjects`), or go through the errors one by one.

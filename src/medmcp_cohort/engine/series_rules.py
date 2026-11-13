@@ -317,7 +317,7 @@ def parameter_class(params: AcquisitionParams) -> tuple[str, str] | None:
     return None
 
 
-def _conflict(label: str, params: AcquisitionParams) -> str | None:
+def parameter_conflict(label: str, params: AcquisitionParams) -> str | None:
     """Explain why TR/TE/TI contradict *label*, or None when they do not."""
     if label not in _WEIGHTED or not _spin_echo_regime(params):
         return None
@@ -436,7 +436,7 @@ def classify_sequence(
         if disagrees and named is not None:
             evidence += f", but {named_source} suggests {named.label} ({named.evidence})"
             confidence = "low"
-        conflict = _conflict(suffix_label, params)
+        conflict = parameter_conflict(suffix_label, params)
         if conflict is not None:
             evidence += f", but {conflict}"
             confidence = "low"
@@ -467,7 +467,7 @@ def classify_sequence(
 
     evidence = f"{named.evidence} in {named_source}"
     confidence = named.confidence
-    conflict = _conflict(named.label, params)
+    conflict = parameter_conflict(named.label, params)
     if conflict is not None:
         return SequenceLabel(named.label, f"{evidence}, but {conflict}", "low")
     agreeing = parameter_class(params)
