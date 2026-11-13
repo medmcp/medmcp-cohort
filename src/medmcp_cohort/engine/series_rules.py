@@ -172,7 +172,7 @@ _NAME_RULES: Final[tuple[_Rule, ...]] = (
         "DWI",
         _tok(
             r"[de]?dwi|diff|diffusion|dti|dki|hardi|trace|tracew|mddw|ep2d diff|resolve|"
-            r"b ?\d{3,4}"
+            r"b ?\d{3,4}|\d{2,3} ?dir(?:ections?)?"
         ),
         "high",
     ),
@@ -181,7 +181,7 @@ _NAME_RULES: Final[tuple[_Rule, ...]] = (
         _tok(r"perf|perfusion|dsc|dce|asl|pcasl|pasl|cbf|cbv|mtt|ttp"),
         "high",
     ),
-    _Rule("bold", _tok(r"bold|fmri|rsfmri|rs fmri|resting state|rest\d*"), "medium"),
+    _Rule("bold", _tok(r"bold|f ?mri|rs ?f ?mri|resting state|rest\d*"), "medium"),
     _Rule("fieldmap", _tok(r"field ?map|fmap|b0 ?map|gre field ?mapping"), "high"),
     _Rule("angio", _tok(r"tof|mra|mrv|angio|angiography|venography"), "high"),
     _Rule("SWI", _tok(r"swi|swan|susceptibility|venobold"), "high"),

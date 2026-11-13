@@ -302,6 +302,8 @@ def _bids_tree(root: Path) -> Path:
         ("COR PD FS", "PD"),
         ("sCsp Mdix .15", "DIXON"),
         ("ep2d_bold_rest", "bold"),
+        ("Ax fMRI HB8 80sl seq asc", "bold"),
+        ("DT_HIGH_32DIR", "DWI"),
         ("AAHead_Scout_MPR_cor", "localizer"),
         ("3-pl LOC", "localizer"),
         ("TOF_3D_multi-slab", "angio"),
