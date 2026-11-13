@@ -99,7 +99,7 @@ class IndexDatasetResult(TypedDict):
     n_subjects: int
     n_sessions: int
     n_series: int
-    sessions_per_subject: dict[str, float]
+    sessions_per_subject: dict[str, int | float]
     n_subjects_with_2plus_sessions: int
     input_kinds: dict[str, int]
     modalities: dict[str, int]
@@ -293,8 +293,8 @@ class SummarizeDatasetResult(TypedDict):
     n_series_not_in_a_session: int
     intervals_available: bool
     interval_note: str
-    interval_days_all_consecutive: NotRequired[dict[str, float]]
-    interval_days_by_session_pair: NotRequired[dict[str, dict[str, float]]]
+    interval_days_all_consecutive: NotRequired[dict[str, int | float]]
+    interval_days_by_session_pair: NotRequired[dict[str, dict[str, int | float]]]
     intervals_preview: list[dict[str, Any]]
     sessions_path: str
     availability_path: str
