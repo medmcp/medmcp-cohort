@@ -11,6 +11,10 @@ license: GPL-3.0-or-later
 compatibility: Requires the medmcp-cohort MCP server (console script medmcp-cohort).
 ---
 
+Questions about an imaging folder itself — what is in it, sessions and dates,
+sequences, orientation, which series to take — belong to the `dataset-overview`
+skill (`index_dataset`, `summarize_dataset`, `select_series`), not to this one.
+
 ## Workflow
 
 The canonical object is an AnnData `.h5ad` file (patients = observations,
