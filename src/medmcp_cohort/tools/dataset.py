@@ -796,7 +796,9 @@ def check_dataset(
     sessions missing a sequence most others have; missing sidecars or images,
     empty folders; missing instances, mixed orientations or irregular spacing
     inside a series; duplicate series; NIfTI headers contradicting their
-    sidecar. Nothing is changed or chosen; unknown values are not findings.
+    sidecar; and, after ``identify_body_regions``, series whose header says one
+    body region while the image clearly shows another. Nothing is changed or
+    chosen; unknown values are not findings.
 
     Run ``index_dataset`` first. Offer this check to the user; on large
     datasets run it only when they agree.
@@ -846,7 +848,15 @@ def check_dataset(
     if summary_file.is_file():
         recorded = json.loads(summary_file.read_text(encoding="utf-8")).get("dataset_dir")
         dataset_dir = Path(recorded) if isinstance(recorded, str) else None
-    result = check_index(frame, problems=problems, dataset_dir=dataset_dir)
+    from medmcp_cohort.engine.pixels import PIXEL_REGIONS_FILENAME
+
+    pixels_file = source.with_name(PIXEL_REGIONS_FILENAME)
+    pixels = (
+        pd.read_csv(pixels_file, dtype={"series_uid": str, "path": str}, keep_default_na=False)
+        if pixels_file.is_file()
+        else None
+    )
+    result = check_index(frame, problems=problems, dataset_dir=dataset_dir, pixels=pixels)
     out_dir = _writable_dir(
         Path(output_dir) if output_dir is not None else source.parent,
         "Pass output_dir=<a writable workspace folder> to check_dataset.",
@@ -906,5 +916,107 @@ def check_dataset(
             "series, and do not rename, relabel, move or delete anything.\n"
             "NEXT ACTION: ask whether the user wants to exclude flagged series "
             "(select_series) or go through the errors one by one."
+        ),
+    )
+
+
+class BodyRegionResult(TypedDict):
+    """Body regions recognised from the pixels."""
+
+    summary: str
+    n_series: int
+    n_confident: int
+    n_unsure: int
+    n_unreadable: int
+    regions: dict[str, int]
+    header_vs_pixels_table: str
+    pixel_regions_path: str
+    _render: str
+
+
+def identify_body_regions(
+    index_path: Path,
+    collection: str | None = None,
+    max_series: int = 2000,
+) -> BodyRegionResult:
+    """Look at the images: which body region does each series show?
+
+    For each image series in the index, one to three slices are shown to an image
+    model (BiomedCLIP, on this machine, no network) that picks head, neck, chest,
+    heart, breast, abdomen, pelvis, spine or extremity. A guess is kept only when
+    the model is at least 0.8 sure (95 % right in testing); otherwise the series is
+    "unsure". Use it when headers and names say nothing about the body part, or to
+    check them: afterwards ``check_dataset`` reports series whose header says one
+    region while the image clearly shows another. Takes about half a second per
+    series on CPU.
+
+    Args:
+        index_path: The indexed dataset folder or its ``series_index.csv``.
+        collection: Optional, one collection only.
+        max_series: Stop after this many series (largest datasets).
+    """
+    import pandas as pd
+
+    from medmcp_cohort.engine.dataset_query import (
+        filter_collection,
+        load_index,
+        markdown_table,
+        resolve_index_path,
+    )
+    from medmcp_cohort.engine.pixels import (
+        PIXEL_REGION_COLUMNS,
+        PIXEL_REGIONS_FILENAME,
+        identify_regions,
+    )
+
+    source = resolve_index_path(index_path)
+    frame = filter_collection(load_index(source), collection)
+    keep = frame[
+        (frame["is_localizer"].astype(str).str.lower() != "true")
+        & (frame["object_kind"].astype(str).isin(["image", ""]))
+    ]
+    subset = cast("pd.DataFrame", keep.head(max_series))
+    rows = [{str(k): str(v) for k, v in r.items()} for r in subset.to_dict(orient="records")]
+    results = identify_regions(rows)
+    table = pd.DataFrame(results, columns=pd.Index(PIXEL_REGION_COLUMNS))
+    out_path = _save_csv(table, source.with_name(PIXEL_REGIONS_FILENAME))
+    confident = table[table["status"] == "ok"]
+    merged = subset.assign(
+        pixel_region=table["pixel_region"].to_numpy(), status=table["status"].to_numpy()
+    )
+    merged["header_body_part"] = merged["body_part"].replace("", "(none)")
+    counts = cast(
+        "pd.Series",
+        cast("pd.DataFrame", merged[merged["status"] == "ok"])
+        .groupby(["header_body_part", "pixel_region"])
+        .size(),
+    )
+    cross = counts.rename("series").reset_index().sort_values("series", ascending=False)
+    n = len(table)
+    summary = (
+        f"Looked at {n} series: {len(confident)} with a confident body region, "
+        f"{int((table['status'] == 'unsure').sum())} unsure, "
+        f"{int((table['status'] == 'unreadable').sum())} without readable pixels."
+    )
+    return BodyRegionResult(
+        summary=summary,
+        n_series=n,
+        n_confident=len(confident),
+        n_unsure=int((table["status"] == "unsure").sum()),
+        n_unreadable=int((table["status"] == "unreadable").sum()),
+        regions={
+            str(k): int(v)
+            for k, v in cast("pd.Series", confident["pixel_region"]).value_counts().items()
+        },
+        header_vs_pixels_table=markdown_table(cross, 30) if len(cross) else "",
+        pixel_regions_path=str(out_path),
+        _render=(
+            "DISPLAY RULES — follow exactly:\n"
+            "Say the summary sentence, then paste header_vs_pixels_table as it is (header "
+            "BodyPartExamined vs what the image shows). Say that guesses below 0.8 are left "
+            "as unsure and that the image model can be wrong. Never present a pixel guess as "
+            "the body part itself.\n"
+            "NEXT ACTION: offer `check_dataset`, which now also reports series whose header "
+            "and image disagree."
         ),
     )

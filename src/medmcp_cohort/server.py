@@ -15,6 +15,7 @@ from medmcp_cohort.tools.batch import plan_batch
 from medmcp_cohort.tools.cohort import define_cohort
 from medmcp_cohort.tools.dataset import (
     check_dataset,
+    identify_body_regions,
     index_dataset,
     select_series,
     summarize_dataset,
@@ -43,6 +44,7 @@ mcp.add_tool(index_dataset, annotations=_DATASET_TOOL)
 mcp.add_tool(summarize_dataset, annotations=_DATASET_TOOL)
 mcp.add_tool(select_series, annotations=_DATASET_TOOL)
 mcp.add_tool(check_dataset, annotations=_DATASET_TOOL)
+mcp.add_tool(identify_body_regions, annotations=_DATASET_TOOL)
 mcp.add_tool(ingest_table)
 mcp.add_tool(define_cohort)
 mcp.add_tool(export_cohort)
