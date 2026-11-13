@@ -1,0 +1,725 @@
+"""Answer questions from a series index: summaries, intervals and selection.
+
+Everything here works on ``series_index.csv`` alone, never on the images. Counts,
+pivots, date differences and summary statistics are pandas calls; this module
+only chooses which rows and columns go into them.
+"""
+
+from __future__ import annotations
+
+import re
+from collections.abc import Mapping, Sequence
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Any, Final, cast
+
+import pandas as pd
+
+from medmcp_cohort.engine.dataset_index import (
+    INDEX_COLUMNS,
+    INDEX_DIRNAME,
+    INDEX_FILENAME,
+    col,
+    natural_rank,
+    rows,
+)
+from medmcp_cohort.engine.series_rules import SEQUENCE_LABELS
+
+PLANES: Final = ("axial", "coronal", "sagittal", "oblique")
+CONTRAST_VALUES: Final = ("yes", "no")
+UNKNOWN_POLICIES: Final = ("exclude", "include")
+#: Fields whose value can be unknown, and therefore take an ``unknown_policy``.
+UNKNOWN_FIELDS: Final = (
+    "sequence",
+    "contrast",
+    "plane",
+    "modality",
+    "is_3d",
+    "slice_thickness_mm",
+    "session_index",
+)
+CRITERIA_KEYS: Final = (
+    "sequence",
+    "contrast",
+    "plane",
+    "modality",
+    "is_3d",
+    "min_slice_thickness_mm",
+    "max_slice_thickness_mm",
+    "session_index",
+    "subjects",
+    "require_in_session",
+    "include_localizers",
+    "include_derived",
+    "unknown_policy",
+)
+
+_NUMERIC = (
+    "session_index",
+    "days_since_first_session",
+    "obliquity_deg",
+    "voxel_x_mm",
+    "voxel_y_mm",
+    "voxel_z_mm",
+    "slice_thickness_mm",
+    "tr_ms",
+    "te_ms",
+    "ti_ms",
+    "field_strength_t",
+    "age_at_scan",
+)
+_SEQUENCE_BY_LOWER = {label.lower(): label for label in SEQUENCE_LABELS}
+_SEQUENCE_ALIASES = {"t1w": "T1", "t2w": "T2", "t2*": "T2star", "pdw": "PD", "fmri": "bold"}
+_WITH_CONTRAST = re.compile(
+    r"^(?P<seq>.+?)\s*(?:\+\s*(?:c|ce|contrast|gd|gad|km)|\s+with\s+contrast|\s+post)$", re.I
+)
+_WITHOUT_CONTRAST = re.compile(
+    r"^(?P<seq>.+?)\s*(?:-\s*(?:c|contrast)|\s+without\s+contrast|\s+no\s+contrast|\s+pre|\s+native?)$",
+    re.I,
+)
+_GLUED_CONTRAST = re.compile(r"^(?P<seq>t1|t2|flair)w?(?:c|ce|gd|km)$", re.I)
+
+
+def resolve_index_path(index_path: str | Path) -> Path:
+    """Find ``series_index.csv`` from an index path or a dataset folder.
+
+    Args:
+        index_path: The index CSV, the ``.medmcp`` folder, or the dataset folder
+            that was indexed.
+
+    Returns:
+        The path of the index CSV.
+
+    Raises:
+        FileNotFoundError: If there is no index yet; the message names
+            ``index_dataset`` as the tool that creates it.
+    """
+    path = Path(index_path)
+    if path.is_file():
+        return path
+    candidates = [path / INDEX_DIRNAME / INDEX_FILENAME, path / INDEX_FILENAME]
+    for candidate in candidates:
+        if candidate.is_file():
+            return candidate
+    raise FileNotFoundError(
+        f"no series index found at {path} (looked for {candidates[0]}). Run "
+        f"index_dataset(dataset_dir='{path}') first, then pass the dataset folder or the "
+        "returned index_path."
+    )
+
+
+def load_index(index_path: str | Path) -> pd.DataFrame:
+    """Read a series index with typed numeric and boolean columns.
+
+    Text columns keep empty strings (not NaN) so ``unknown`` and "not recorded"
+    stay distinguishable.
+
+    Args:
+        index_path: Path to ``series_index.csv`` or to the indexed dataset folder.
+
+    Returns:
+        The index as a DataFrame.
+
+    Raises:
+        FileNotFoundError: If no index exists there.
+        ValueError: If the file is not a series index.
+    """
+    path = resolve_index_path(index_path)
+    frame = pd.read_csv(path, dtype=str, keep_default_na=False)
+    missing = [column for column in INDEX_COLUMNS if column not in frame.columns]
+    if missing:
+        raise ValueError(
+            f"{path} is not a series index (missing columns: {missing}). Create one with "
+            "index_dataset."
+        )
+    for column in _NUMERIC:
+        frame[column] = pd.to_numeric(frame[column], errors="coerce")
+    frame["session_index"] = col(frame, "session_index").astype("Int64")
+    for column in ("is_localizer", "is_derived"):
+        frame[column] = frame[column] == "True"
+    flags = {"True": True, "False": False}
+    frame["is_3d"] = pd.array([flags.get(str(v)) for v in col(frame, "is_3d")], dtype="boolean")
+    return frame
+
+
+def parse_requirement(text: str) -> tuple[str, str | None]:
+    """Parse ``"FLAIR"``, ``"T1+contrast"`` or ``"T1-contrast"`` into its parts.
+
+    Args:
+        text: A sequence name, optionally followed by ``+contrast`` (``+C``) for
+            contrast-enhanced or ``-contrast`` for explicitly unenhanced.
+
+    Returns:
+        ``(sequence, contrast)`` where contrast is ``"yes"``, ``"no"`` or None
+        (any contrast state).
+
+    Raises:
+        ValueError: If the sequence is not a known label; valid labels are named.
+    """
+    raw = text.strip()
+    contrast: str | None = None
+    name = raw
+    for pattern, value in (
+        (_WITH_CONTRAST, "yes"),
+        (_WITHOUT_CONTRAST, "no"),
+        (_GLUED_CONTRAST, "yes"),
+    ):
+        match = pattern.match(raw)
+        if match is not None:
+            name, contrast = match.group("seq").strip(), value
+            break
+    key = name.lower()
+    label = _SEQUENCE_BY_LOWER.get(key) or _SEQUENCE_ALIASES.get(key)
+    if label is None:
+        raise ValueError(
+            f"unknown sequence {name!r} in requirement {text!r}. Valid sequences: "
+            f"{', '.join(SEQUENCE_LABELS)}; append '+contrast' or '-contrast' "
+            "(e.g. 'T1+contrast')."
+        )
+    return label, contrast
+
+
+def _requirement_label(sequence: str, contrast: str | None) -> str:
+    return sequence + {"yes": "+contrast", "no": "-contrast", None: ""}[contrast]
+
+
+def _requirement_mask(
+    frame: pd.DataFrame, sequence: str, contrast: str | None, *, count_unknown: bool = False
+) -> pd.Series:
+    mask = col(frame, "sequence") == sequence
+    if contrast is not None:
+        allowed = [contrast, "unknown"] if count_unknown else [contrast]
+        mask &= col(frame, "contrast").isin(allowed)
+    return mask
+
+
+def _session_keys(frame: pd.DataFrame) -> pd.Series:
+    """One string per subject-session, for counting and set operations."""
+    return col(frame, "subject_id") + "\x1f" + col(frame, "session_id")
+
+
+def _counts(series: pd.Series, limit: int = 15) -> dict[str, int]:
+    return {str(key): int(value) for key, value in series.value_counts().head(limit).items()}
+
+
+def _describe(values: pd.Series) -> dict[str, float | int]:
+    """n, mean, median, min and max of *values* from ``pandas.Series.describe``."""
+    stats = values.astype(float).describe()
+    return {
+        "n": int(stats["count"]),
+        "mean": round(float(stats["mean"]), 1),
+        "median": round(float(stats["50%"]), 1),
+        "min": round(float(stats["min"]), 1),
+        "max": round(float(stats["max"]), 1),
+    }
+
+
+@dataclass
+class DatasetSummary:
+    """Tables and figures describing a dataset, derived from its index.
+
+    Attributes:
+        sessions: One row per subject-session (date, index, series count).
+        availability: Subject x session rows, one count column per sequence;
+            contrast-enhanced series are counted under ``<sequence>+contrast``.
+        intervals: One row per pair of consecutive dated sessions of a subject.
+        missing: One row per session lacking a required sequence (empty when no
+            requirement was given).
+        facts: Small JSON-serialisable figures for the tool result.
+    """
+
+    sessions: pd.DataFrame
+    availability: pd.DataFrame
+    intervals: pd.DataFrame
+    missing: pd.DataFrame
+    facts: dict[str, Any] = field(default_factory=lambda: {})
+
+
+def _date_sources_note(frame: pd.DataFrame, n_dated: int, n_sessions: int) -> str:
+    placeholders = int(col(frame, "problems").str.contains("placeholder date").sum())
+    reason = (
+        f"{placeholders} series carry placeholder dates (year 1925 or earlier, e.g. "
+        "1900-01-01), which are ignored. "
+        if placeholders
+        else ""
+    )
+    return (
+        f"Only {n_dated} of {n_sessions} sessions have a usable date, so the time between "
+        f"sessions cannot be determined. {reason}Dates could come from DICOM StudyDate, "
+        "AcquisitionDateTime in JSON sidecars, acq_time in BIDS scans.tsv/sessions.tsv, or a "
+        "date / days-since-baseline / age column in the clinical table."
+    )
+
+
+def _join_labels(labels: pd.Series) -> str:
+    return "; ".join(sorted({str(label) for label in labels}))
+
+
+def _tesla(value: object) -> str:
+    return "" if pd.isna(cast("float", value)) else f" {cast('float', value):g}T"
+
+
+def summarize_index(frame: pd.DataFrame, require: Sequence[str] = ()) -> DatasetSummary:
+    """Describe a dataset from its series index.
+
+    Args:
+        frame: The index from :func:`load_index`.
+        require: Sequences every session should hold, e.g.
+            ``["FLAIR", "T1+contrast"]``.
+
+    Returns:
+        A :class:`DatasetSummary` with the tables and the summary figures.
+
+    Raises:
+        ValueError: If a requirement names an unknown sequence.
+    """
+    requirements = [parse_requirement(item) for item in require]
+    assigned = rows(frame, col(frame, "session_id") != "").copy()
+    enhanced = col(assigned, "contrast") == "yes"
+    assigned["label"] = col(assigned, "sequence") + enhanced.map({True: "+contrast", False: ""})
+    keys = ["subject_id", "session_id"]
+
+    sessions = (
+        assigned.groupby(keys, sort=False)
+        .agg(
+            session_index=("session_index", "first"),
+            session_date=("session_date", "first"),
+            days_since_first_session=("days_since_first_session", "first"),
+            n_series=("path", "size"),
+            sequences=("label", _join_labels),
+        )
+        .reset_index()
+    )
+    sessions["_subject"] = natural_rank(col(sessions, "subject_id")) if len(sessions) else []
+    sessions = sessions.sort_values(["_subject", "session_index"], kind="stable").drop(
+        columns="_subject"
+    )
+
+    availability = (
+        pd.crosstab([assigned[key] for key in keys], col(assigned, "label")).reset_index()
+        if len(assigned)
+        else pd.DataFrame(columns=pd.Index(keys))
+    )
+    availability = sessions[[*keys, "session_index", "session_date"]].merge(
+        availability, on=keys, how="left"
+    )
+
+    # Intervals between consecutive sessions of a subject, by pandas date arithmetic.
+    timeline = sessions.assign(_when=pd.to_datetime(col(sessions, "session_date"), errors="coerce"))
+    previous = timeline.groupby("subject_id")[
+        ["session_id", "session_index", "session_date", "_when"]
+    ].shift(1)
+    pairs = timeline.assign(
+        from_session=col(previous, "session_id"),
+        from_session_index=col(previous, "session_index"),
+        from_date=col(previous, "session_date"),
+        interval_days=(col(timeline, "_when") - col(previous, "_when")).dt.days,
+    ).rename(
+        columns={
+            "session_id": "to_session",
+            "session_index": "to_session_index",
+            "session_date": "to_date",
+        }
+    )
+    intervals = pairs.loc[
+        col(pairs, "interval_days").notna(),
+        [
+            "subject_id",
+            "from_session",
+            "to_session",
+            "from_session_index",
+            "to_session_index",
+            "from_date",
+            "to_date",
+            "interval_days",
+        ],
+    ].reset_index(drop=True)
+    intervals["interval_days"] = col(intervals, "interval_days").astype(int)
+    intervals["from_session_index"] = col(intervals, "from_session_index").astype("Int64")
+
+    per_subject = sessions.groupby("subject_id").size()
+    n_sessions = len(sessions)
+    n_dated = int((col(sessions, "session_date") != "").sum())
+    facts: dict[str, Any] = {
+        "n_subjects": int(col(frame, "subject_id").nunique()),
+        "n_sessions": n_sessions,
+        "n_series": len(frame),
+        "sessions_per_subject": _counts(per_subject.astype(str) + " session(s)"),
+        "n_subjects_with_2plus_sessions": int((per_subject >= 2).sum()),
+        "n_sessions_with_date": n_dated,
+        "n_sessions_without_date": n_sessions - n_dated,
+        "sequences": _counts(col(assigned, "label"), limit=30),
+        "planes": _counts(col(frame, "plane")),
+        "modalities": _counts(col(frame, "modality").replace("", "unknown")),
+        "scanners": _counts(
+            (
+                col(frame, "manufacturer")
+                + " "
+                + col(frame, "model")
+                + col(frame, "field_strength_t").map(_tesla)
+            )
+            .str.strip()
+            .replace("", "unknown")
+        ),
+        "n_unknown_sequence": int((col(frame, "sequence") == "unknown").sum()),
+        "n_low_confidence_sequence": int(
+            (
+                (col(frame, "sequence") != "unknown") & (col(frame, "sequence_confidence") == "low")
+            ).sum()
+        ),
+        "n_unknown_plane": int((col(frame, "plane") == "unknown").sum()),
+        "n_unknown_contrast": int((col(frame, "contrast") == "unknown").sum()),
+        "n_series_not_in_a_session": int((col(frame, "session_id") == "").sum()),
+    }
+    if len(intervals):
+        facts["intervals_available"] = True
+        facts["interval_days_all_consecutive"] = _describe(col(intervals, "interval_days"))
+        by_pair: dict[str, dict[str, float | int]] = {}
+        pair_label = (
+            "session "
+            + col(intervals, "from_session_index").astype(str)
+            + " -> "
+            + col(intervals, "to_session_index").astype(str)
+        )
+        for label, values in intervals.groupby(pair_label, sort=True)["interval_days"]:
+            by_pair[str(label)] = _describe(values)
+        facts["interval_days_by_session_pair"] = by_pair
+        facts["interval_note"] = (
+            "Intervals are between consecutive sessions of the same subject, in days."
+            + (
+                f" {n_sessions - n_dated} of {n_sessions} sessions have no usable date and "
+                "are left out."
+                if n_dated < n_sessions
+                else ""
+            )
+        )
+    else:
+        facts["intervals_available"] = False
+        single = bool(n_sessions) and int(per_subject.max()) < 2
+        notes = (
+            ["Every subject has a single imaging session, so there are no intervals."]
+            if single
+            else []
+        )
+        if not single or n_dated < n_sessions:
+            notes.append(_date_sources_note(frame, n_dated, n_sessions))
+        facts["interval_note"] = " ".join(notes)
+
+    missing_rows: list[dict[str, object]] = []
+    if requirements:
+        session_key = _session_keys(assigned)
+        labels = [_requirement_label(*item) for item in requirements]
+        present = {
+            label: set(session_key[_requirement_mask(assigned, *item)])
+            for label, item in zip(labels, requirements, strict=True)
+        }
+        complete: set[str] = set.intersection(*present.values()) if present else set()
+        table = sessions.assign(_key=_session_keys(sessions))
+        for record in table.to_dict("records"):
+            lacking = [label for label in labels if record["_key"] not in present[label]]
+            if lacking:
+                missing_rows.append(
+                    {
+                        "subject_id": record["subject_id"],
+                        "session_id": record["session_id"],
+                        "session_index": record["session_index"],
+                        "missing": "; ".join(lacking),
+                    }
+                )
+        subjects_complete = {key.split("\x1f")[0] for key in complete}
+        all_subjects = set(col(sessions, "subject_id"))
+        facts["required"] = labels
+        facts["n_sessions_with_all_required"] = len(complete)
+        facts["n_sessions_missing_required"] = len(missing_rows)
+        facts["n_subjects_with_all_required_in_one_session"] = len(subjects_complete)
+        facts["n_subjects_without_a_complete_session"] = len(all_subjects - subjects_complete)
+        facts["sessions_with_each_required"] = {label: len(present[label]) for label in labels}
+        facts["requirement_note"] = (
+            "'+contrast' counts only series whose contrast is 'yes'; series with unknown "
+            "contrast are not counted as enhanced."
+        )
+    missing = pd.DataFrame(
+        missing_rows, columns=pd.Index(["subject_id", "session_id", "session_index", "missing"])
+    )
+    return DatasetSummary(sessions, availability, intervals, missing, facts)
+
+
+# --------------------------------------------------------------------------- #
+# Selection
+# --------------------------------------------------------------------------- #
+
+
+@dataclass
+class Selection:
+    """The series that pass a set of criteria, with a step-by-step flow.
+
+    Attributes:
+        selected: The matching rows of the index.
+        flow: One entry per applied criterion with the series, sessions and
+            subjects left, how many it removed and how many of those were dropped
+            because the value was unknown.
+        dropped_unknown: Series dropped as unknown, per field.
+        criteria: The validated criteria, as applied.
+        n_matching_if_localizers_and_derived_included: How many series would match
+            if localizers and derived series were not excluded by default.
+        n_sessions_if_unknown_contrast_counted: Sessions that would satisfy
+            ``require_in_session`` if unknown contrast counted as a match (None
+            when not applicable).
+    """
+
+    selected: pd.DataFrame
+    flow: list[dict[str, object]]
+    dropped_unknown: dict[str, int]
+    criteria: dict[str, Any]
+    n_matching_if_localizers_and_derived_included: int
+    n_sessions_if_unknown_contrast_counted: int | None
+
+
+def _as_list(value: object, key: str) -> list[Any]:
+    if isinstance(value, (str, int, float)) and not isinstance(value, bool):
+        return [value]
+    if isinstance(value, (list, tuple)):
+        return list(cast("Sequence[Any]", value))
+    raise ValueError(f"criterion {key!r} must be a value or a list of values, got {value!r}")
+
+
+def _choices(values: list[Any], key: str, valid: Sequence[str]) -> list[str]:
+    by_lower = {item.lower(): item for item in valid}
+    chosen: list[str] = []
+    for value in values:
+        match = by_lower.get(str(value).strip().lower())
+        if match is None:
+            raise ValueError(f"invalid {key} {value!r}. Valid values: {', '.join(valid)}.")
+        chosen.append(match)
+    return chosen
+
+
+def validate_criteria(criteria: Mapping[str, object]) -> dict[str, Any]:
+    """Check selection criteria and normalise them; errors name the valid values.
+
+    Args:
+        criteria: The criteria as passed to ``select_series``.
+
+    Returns:
+        The criteria with list-valued fields as lists and names in canonical case.
+
+    Raises:
+        ValueError: On an unknown key or value.
+    """
+    unknown = [key for key in criteria if key not in CRITERIA_KEYS]
+    if unknown:
+        raise ValueError(f"unknown criteria {unknown}. Valid criteria: {', '.join(CRITERIA_KEYS)}.")
+    clean: dict[str, Any] = {}
+    for key, value in criteria.items():
+        if value is None:
+            continue
+        if key == "sequence":
+            names = [_SEQUENCE_ALIASES.get(str(v).strip().lower(), v) for v in _as_list(value, key)]
+            clean[key] = _choices(names, key, SEQUENCE_LABELS)
+        elif key == "plane":
+            clean[key] = _choices(_as_list(value, key), key, PLANES)
+        elif key == "contrast":
+            clean[key] = _choices([value], key, CONTRAST_VALUES)[0]
+        elif key == "modality":
+            clean[key] = [str(item).strip().upper() for item in _as_list(value, key)]
+        elif key == "subjects":
+            clean[key] = [str(item).strip() for item in _as_list(value, key)]
+        elif key == "session_index":
+            try:
+                clean[key] = [int(item) for item in _as_list(value, key)]
+            except (TypeError, ValueError) as exc:
+                raise ValueError(
+                    f"session_index must be whole numbers (1 = first session), got {value!r}"
+                ) from exc
+        elif key in {"min_slice_thickness_mm", "max_slice_thickness_mm"}:
+            try:
+                clean[key] = float(cast("float", value))
+            except (TypeError, ValueError) as exc:
+                raise ValueError(f"{key} must be a number in millimetres, got {value!r}") from exc
+        elif key in {"is_3d", "include_localizers", "include_derived"}:
+            if not isinstance(value, bool):
+                raise ValueError(f"{key} must be true or false, got {value!r}")
+            clean[key] = value
+        elif key == "require_in_session":
+            clean[key] = [
+                _requirement_label(*parse_requirement(str(item))) for item in _as_list(value, key)
+            ]
+        elif key == "unknown_policy":
+            if not isinstance(value, Mapping):
+                raise ValueError(
+                    "unknown_policy must map a field to 'exclude' or 'include', e.g. "
+                    "{'contrast': 'include'}"
+                )
+            policy: dict[str, str] = {}
+            for name, choice in cast("Mapping[object, object]", value).items():
+                if name not in UNKNOWN_FIELDS:
+                    raise ValueError(
+                        f"unknown_policy has no field {name!r}. Valid fields: "
+                        f"{', '.join(UNKNOWN_FIELDS)}."
+                    )
+                policy[str(name)] = _choices([choice], f"unknown_policy[{name}]", UNKNOWN_POLICIES)[
+                    0
+                ]
+            clean[key] = policy
+    return clean
+
+
+def _run_selection(
+    frame: pd.DataFrame, criteria: dict[str, Any]
+) -> tuple[pd.DataFrame, list[dict[str, object]], dict[str, int], int | None]:
+    policy: dict[str, str] = criteria.get("unknown_policy", {})
+    flow: list[dict[str, object]] = []
+    dropped_unknown: dict[str, int] = {}
+    current = frame
+
+    def record(name: str, kept: pd.DataFrame, unknown: int = 0) -> None:
+        flow.append(
+            {
+                "criterion": name,
+                "series_left": len(kept),
+                "sessions_left": int(_session_keys(kept).nunique()),
+                "subjects_left": int(col(kept, "subject_id").nunique()),
+                "series_removed": len(current) - len(kept),
+                "sessions_removed": int(
+                    _session_keys(current).nunique() - _session_keys(kept).nunique()
+                ),
+                "subjects_removed": int(
+                    col(current, "subject_id").nunique() - col(kept, "subject_id").nunique()
+                ),
+                "series_dropped_as_unknown": unknown,
+            }
+        )
+
+    def apply(
+        name: str, field_name: str, match: pd.Series, unknown: pd.Series | None = None
+    ) -> None:
+        nonlocal current
+        if unknown is None:
+            unknown = pd.Series(False, index=current.index)
+        include = policy.get(field_name, "exclude") == "include"
+        keep = match | unknown if include else match & ~unknown
+        n_unknown = 0 if include else int(unknown.sum())
+        if n_unknown:
+            dropped_unknown[field_name] = dropped_unknown.get(field_name, 0) + n_unknown
+        kept = rows(current, keep)
+        suffix = " (unknown kept)" if include and bool(unknown.any()) else ""
+        record(name + suffix, kept, n_unknown)
+        current = kept
+
+    record("all series in the index", current)
+    if not criteria.get("include_localizers", False):
+        apply("exclude localizers and calibration scans", "", ~col(current, "is_localizer"))
+    if not criteria.get("include_derived", False):
+        apply("exclude derived series (reformats, maps, masks)", "", ~col(current, "is_derived"))
+    pool = current
+    if "subjects" in criteria:
+        apply(
+            f"subject in list ({len(criteria['subjects'])})",
+            "",
+            col(current, "subject_id").isin(criteria["subjects"]),
+        )
+    if "session_index" in criteria:
+        apply(
+            f"session_index in {criteria['session_index']}",
+            "session_index",
+            col(current, "session_index").isin(criteria["session_index"]).fillna(False),
+            col(current, "session_index").isna(),
+        )
+    if "modality" in criteria:
+        apply(
+            f"modality in {criteria['modality']}",
+            "modality",
+            col(current, "modality").str.upper().isin(criteria["modality"]),
+            col(current, "modality") == "",
+        )
+    if "sequence" in criteria:
+        apply(
+            f"sequence in {criteria['sequence']}",
+            "sequence",
+            col(current, "sequence").isin(criteria["sequence"]),
+            col(current, "sequence") == "unknown",
+        )
+    if "contrast" in criteria:
+        apply(
+            f"contrast = {criteria['contrast']}",
+            "contrast",
+            col(current, "contrast") == criteria["contrast"],
+            col(current, "contrast") == "unknown",
+        )
+    if "plane" in criteria:
+        apply(
+            f"plane in {criteria['plane']}",
+            "plane",
+            col(current, "plane").isin(criteria["plane"]),
+            col(current, "plane") == "unknown",
+        )
+    if "is_3d" in criteria:
+        apply(
+            f"is_3d = {criteria['is_3d']}",
+            "is_3d",
+            (col(current, "is_3d") == criteria["is_3d"]).fillna(False).astype(bool),
+            col(current, "is_3d").isna(),
+        )
+    if "min_slice_thickness_mm" in criteria or "max_slice_thickness_mm" in criteria:
+        low = criteria.get("min_slice_thickness_mm", float("-inf"))
+        high = criteria.get("max_slice_thickness_mm", float("inf"))
+        apply(
+            f"slice thickness {low:g} to {high:g} mm",
+            "slice_thickness_mm",
+            col(current, "slice_thickness_mm").between(low, high),
+            col(current, "slice_thickness_mm").isna(),
+        )
+
+    lenient_sessions: int | None = None
+    if criteria.get("require_in_session"):
+        count_unknown = policy.get("contrast", "exclude") == "include"
+        requirements = [parse_requirement(item) for item in criteria["require_in_session"]]
+        pool_keys = _session_keys(pool)
+
+        def complete(*, lenient: bool) -> set[str]:
+            sets = [
+                set(pool_keys[_requirement_mask(pool, *item, count_unknown=lenient)])
+                for item in requirements
+            ]
+            return set.intersection(*sets)
+
+        qualifying = complete(lenient=count_unknown)
+        if not count_unknown:
+            lenient_sessions = len(complete(lenient=True))
+        kept = rows(
+            current,
+            _session_keys(current).isin(list(qualifying)) & (col(current, "session_id") != ""),
+        )
+        record(
+            f"session holds all of {criteria['require_in_session']}"
+            + (" (unknown contrast counted)" if count_unknown else ""),
+            kept,
+        )
+        current = kept
+    return current, flow, dropped_unknown, lenient_sessions
+
+
+def select_from_index(frame: pd.DataFrame, criteria: Mapping[str, object]) -> Selection:
+    """Filter the series index by structured criteria and report each step.
+
+    Localizers and derived series are excluded first unless the criteria say
+    otherwise. ``require_in_session`` is judged on every eligible series of a
+    session (after those two exclusions), not only on the series that pass the
+    per-series conditions, so "T1 with contrast, in sessions that also have a
+    FLAIR" works.
+
+    Args:
+        frame: The index from :func:`load_index`.
+        criteria: Conditions; see :data:`CRITERIA_KEYS`.
+
+    Returns:
+        A :class:`Selection`.
+
+    Raises:
+        ValueError: On an invalid criterion; the message names valid values.
+    """
+    clean = validate_criteria(criteria)
+    selected, flow, dropped, lenient = _run_selection(frame, clean)
+    relaxed = {**clean, "include_localizers": True, "include_derived": True}
+    with_excluded = len(_run_selection(frame, relaxed)[0])
+    return Selection(selected, flow, dropped, clean, with_excluded, lenient)
