@@ -5,7 +5,10 @@ imaging-biomarker stratification, and association analysis** in the
 [medmcp](https://github.com/medmcp) ecosystem. A local LLM plans and sequences the
 tools; every call is gated behind an explicit user approval.
 
-It assembles a cohort from tabular clinical data (EDSS, age, demographics), folds
+It indexes an imaging folder (DICOM, NIfTI, BIDS or a mix) into one table with a
+row per series — subject, session and date, sequence, contrast, plane — so that
+"what is in this folder", "how far apart are the sessions" and "only the coronal
+ones" are answered by a tool, not by a script. It assembles a cohort from tabular clinical data (EDSS, age, demographics), folds
 in imaging-derived biomarkers (e.g. MS lesion volumes from segmentation masks),
 and tests associations — cross-sectional or longitudinal.
 
@@ -37,6 +40,9 @@ and tests associations — cross-sectional or longitudinal.
 
 | Tool | Description |
 |---|---|
+| `index_dataset` | Walk a DICOM / NIfTI / BIDS folder (headers only) and write `series_index.csv`, one row per series, plus `dataset_summary.json`. |
+| `summarize_dataset` | From the index: sessions and dates per subject, availability table, intervals between sessions (pandas statistics), plane/scanner/modality tallies, missing required sequences. |
+| `select_series` | Filter the index by sequence, contrast, plane, modality, 3D, slice thickness, session, subjects and same-session co-occurrence → manifest CSV + per-criterion counts. |
 | `ingest_table` | Read a CSV/TSV/XLSX (clinical scores, demographics) into an AnnData cohort; optional `session_col` for longitudinal data. |
 | `define_cohort` | Select a sub-cohort by inclusion/exclusion criteria (e.g. females 40–50) → filtered cohort + a CONSORT-style flow. |
 | `impute` | Fill missing numeric values (mean/median/most-frequent/KNN), reporting how many were filled. |
@@ -48,7 +54,75 @@ and tests associations — cross-sectional or longitudinal.
 | `regress` | Multivariable regression (OLS, logistic, **ordinal** for EDSS, mixed-effects for longitudinal) → coefficient table. |
 | `survival` | Time-to-event: Kaplan-Meier (per group, log-rank) and Cox proportional hazards (lifelines). |
 
+### Dataset index
+
+`index_dataset(dataset_dir)` writes into `<dataset_dir>/.medmcp/` (or `output_dir`):
+
+| File | Content |
+|---|---|
+| `series_index.csv` | One row per DICOM series or NIfTI image. |
+| `dataset_summary.json` | The compact summary the tool returns; read by the MedMCP core. |
+| `index_problems.csv` | Unreadable files, empty folders, sidecars without image, session folders without images (only when there are any). |
+
+`summarize_dataset` adds `sessions.csv`, `availability.csv`,
+`session_intervals.csv` and `missing_required.csv`; `select_series` adds
+`<name>_series.csv` and `<name>_criteria.json`. Both accept the dataset folder in
+place of the index path. `.medmcp/` and other hidden folders are never indexed.
+
+**Columns of `series_index.csv`** (stable names): `dataset`, `subject_id`,
+`session_id`, `session_date`, `session_index`, `days_since_first_session`,
+`study_uid`, `series_uid`, `series_number`, `path`, `input_kind`
+(dicom\|nifti\|bids), `modality`, `body_part`, `series_description`, `sequence`,
+`sequence_evidence`, `sequence_confidence` (high\|medium\|low), `contrast`
+(yes\|no\|unknown), `contrast_evidence`, `plane`
+(axial\|coronal\|sagittal\|oblique\|unknown), `plane_evidence`, `obliquity_deg`,
+`is_3d`, `voxel_x_mm`, `voxel_y_mm`, `voxel_z_mm`, `slice_thickness_mm`,
+`n_slices`, `tr_ms`, `te_ms`, `ti_ms`, `image_type`, `is_localizer`,
+`is_derived`, `manufacturer`, `model`, `field_strength_t`, `age_at_scan`, `sex`,
+`problems`.
+
+**Keys of `dataset_summary.json`** (stable; `schema_version` is bumped when they
+change):
+
+| Key | Meaning |
+|---|---|
+| `schema_version`, `tool`, `tool_version`, `created` | Index layout version, writer, stack version, UTC timestamp. |
+| `dataset`, `dataset_dir`, `index_path`, `summary_path`, `problems_path` | Name (BIDS `Name` or folder name) and absolute paths (`problems_path` is null without problems). |
+| `newest_mtime`, `n_files_seen` | Newest modification time found in the folder (UTC) and files visited; a newer file on disk means the index is stale. |
+| `n_subjects`, `n_sessions`, `n_series` | Counts; a session is a subject's study date (DICOM) or session label (BIDS/NIfTI). |
+| `sessions_per_subject` | `{min, median, max}`. |
+| `n_subjects_with_2plus_sessions` | Subjects with follow-up. |
+| `input_kinds`, `modalities`, `sequences`, `planes`, `contrast` | `{value: n_series}` each. |
+| `date_coverage` | Text: "n sessions with a usable date / n sessions". |
+| `n_sessions_with_date`, `first_session_date`, `last_session_date` | Date coverage as numbers (dates null when there are none). |
+| `n_unknown_sequence`, `n_low_confidence_sequence`, `n_unknown_plane`, `n_unknown_contrast` | Series whose label is unknown or low-confidence. |
+| `n_localizer`, `n_derived` | Localizer/calibration series; derived series (reformats, maps, masks). |
+| `n_series_with_problems`, `n_problems`, `problems`, `problem_examples` | Series with a note; dataset-level problems in total, per kind, and up to three example paths per kind. |
+
+How the labels are derived:
+
+- **Plane** — dominant axis of the slice normal from `ImageOrientationPatient`
+  (DICOM tag, enhanced multi-frame functional groups, or `ImageOrientationPatientDICOM`
+  in a sidecar); more than 30° off every axis is `oblique`. Without orientation
+  metadata the thickest NIfTI voxel axis is the slice direction; a near-isotropic
+  volume is `unknown` and flagged 3D.
+- **Sequence** — explicit BIDS suffix, else name rules over description /
+  protocol / file name (vendor and German terms), cross-checked against TR/TE/TI;
+  parameters alone or a name/parameter conflict give `low` confidence.
+- **Contrast** — BIDS `ce-`, a non-empty `ContrastBolusAgent`, or keywords
+  (`+C`, `post`, `Gd`, `KM` → yes; `pre`, `nativ`, `ohne KM` → no). A missing tag
+  never means "no": it stays `unknown`.
+- **Sessions and dates** — study date (DICOM) or session label; placeholder
+  dates (year ≤ 1925) are ignored and noted. Intervals are pandas date
+  differences between consecutive sessions.
+
 ### Typical workflow
+
+```text
+index_dataset       folder/ ──────────────────▶ .medmcp/series_index.csv + dataset_summary.json
+summarize_dataset   index  ───────────────────▶ sessions, availability, intervals
+select_series       index + criteria ─────────▶ selection_series.csv (manifest)
+```
 
 ```text
 ingest_table        clinical.csv ─────────────▶ cohort.h5ad
