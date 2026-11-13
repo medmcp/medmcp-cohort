@@ -1,15 +1,19 @@
 """MCP server entrypoint for medmcp-cohort.
 
-Exposes cohort-analysis tools that operate on an AnnData ``.h5ad`` cohort carried
-through the workspace between calls. See README.md for the full workflow.
+Exposes dataset tools that index an imaging folder into a per-series table and
+answer questions from it, and cohort-analysis tools that operate on an AnnData
+``.h5ad`` cohort carried through the workspace between calls. See README.md for
+the full workflow.
 """
 
 from importlib.resources import files as _pkg_files
 
 from mcp.server.fastmcp import FastMCP
+from mcp.types import ToolAnnotations
 
 from medmcp_cohort.tools.batch import plan_batch
 from medmcp_cohort.tools.cohort import define_cohort
+from medmcp_cohort.tools.dataset import index_dataset, select_series, summarize_dataset
 from medmcp_cohort.tools.export import export_cohort
 from medmcp_cohort.tools.imaging import extract_lesion_volume
 from medmcp_cohort.tools.impute import impute
@@ -25,6 +29,14 @@ mcp = FastMCP("medmcp-cohort")
 # Register tools here — one add_tool call per domain tool. Group comparisons,
 # correlations and figures live in medmcp-stats, which works on the CSV that
 # export_cohort writes; their engine code stays here for scripts/validate_*.py.
+#
+# The dataset tools come first: they answer the questions every session starts
+# with (what is in this folder, which series). They write tables into the working
+# folder but never change or delete data, and the same call gives the same result.
+_DATASET_TOOL = ToolAnnotations(destructiveHint=False, idempotentHint=True, openWorldHint=False)
+mcp.add_tool(index_dataset, annotations=_DATASET_TOOL)
+mcp.add_tool(summarize_dataset, annotations=_DATASET_TOOL)
+mcp.add_tool(select_series, annotations=_DATASET_TOOL)
 mcp.add_tool(ingest_table)
 mcp.add_tool(define_cohort)
 mcp.add_tool(export_cohort)

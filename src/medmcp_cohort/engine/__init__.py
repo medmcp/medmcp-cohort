@@ -36,8 +36,15 @@ if TYPE_CHECKING:
     from medmcp_cohort.engine.cohort import filter_cohort as filter_cohort
     from medmcp_cohort.engine.compare import ComparisonResult as ComparisonResult
     from medmcp_cohort.engine.compare import compare_groups as compare_groups
+    from medmcp_cohort.engine.dataset_index import build_series_index as build_series_index
+    from medmcp_cohort.engine.dataset_index import summarise_index as summarise_index
+    from medmcp_cohort.engine.dataset_query import load_index as load_index
+    from medmcp_cohort.engine.dataset_query import select_from_index as select_from_index
+    from medmcp_cohort.engine.dataset_query import summarize_index as summarize_index
     from medmcp_cohort.engine.export import ExportReport as ExportReport
     from medmcp_cohort.engine.export import export_cohort as export_cohort
+    from medmcp_cohort.engine.geometry import plane_from_affine as plane_from_affine
+    from medmcp_cohort.engine.geometry import plane_from_iop as plane_from_iop
     from medmcp_cohort.engine.identifiers import IdMatch as IdMatch
     from medmcp_cohort.engine.identifiers import parse_session as parse_session
     from medmcp_cohort.engine.identifiers import resolve_id_mapping as resolve_id_mapping
@@ -50,6 +57,8 @@ if TYPE_CHECKING:
     from medmcp_cohort.engine.plots import render_cohort_plot as render_cohort_plot
     from medmcp_cohort.engine.qc import cohort_qc as cohort_qc
     from medmcp_cohort.engine.regression import fit_regression as fit_regression
+    from medmcp_cohort.engine.series_rules import classify_contrast as classify_contrast
+    from medmcp_cohort.engine.series_rules import classify_sequence as classify_sequence
     from medmcp_cohort.engine.stats import CorrelationResult as CorrelationResult
     from medmcp_cohort.engine.stats import correlate_variables as correlate_variables
     from medmcp_cohort.engine.stats import screen_correlations as screen_correlations
@@ -66,6 +75,9 @@ _EXPORTS: dict[str, str] = {
     "FilterStep": "cohort",
     "IdMatch": "identifiers",
     "MergeReport": "merge",
+    "build_series_index": "dataset_index",
+    "classify_contrast": "series_rules",
+    "classify_sequence": "series_rules",
     "cohort_qc": "qc",
     "cohort_table_one": "summarize",
     "compare_groups": "compare",
@@ -79,10 +91,13 @@ _EXPORTS: dict[str, str] = {
     "impute_cohort": "impute",
     "lesion_volume_ml": "imaging",
     "load_anndata": "anndata_io",
+    "load_index": "dataset_query",
     "merge_biomarker_table": "merge",
     "parse_session": "identifiers",
     "plan_batch": "batch",
     "plan_to_frame": "batch",
+    "plane_from_affine": "geometry",
+    "plane_from_iop": "geometry",
     "read_table": "anndata_io",
     "render_cohort_flow": "plots",
     "render_cohort_plot": "plots",
@@ -90,6 +105,9 @@ _EXPORTS: dict[str, str] = {
     "save_anndata": "anndata_io",
     "save_table": "anndata_io",
     "screen_correlations": "stats",
+    "select_from_index": "dataset_query",
+    "summarise_index": "dataset_index",
+    "summarize_index": "dataset_query",
 }
 
 
@@ -120,6 +138,9 @@ __all__ = [
     "FilterStep",
     "IdMatch",
     "MergeReport",
+    "build_series_index",
+    "classify_contrast",
+    "classify_sequence",
     "cohort_qc",
     "cohort_table_one",
     "compare_groups",
@@ -133,10 +154,13 @@ __all__ = [
     "impute_cohort",
     "lesion_volume_ml",
     "load_anndata",
+    "load_index",
     "merge_biomarker_table",
     "parse_session",
     "plan_batch",
     "plan_to_frame",
+    "plane_from_affine",
+    "plane_from_iop",
     "read_table",
     "render_cohort_flow",
     "render_cohort_plot",
@@ -144,4 +168,7 @@ __all__ = [
     "save_anndata",
     "save_table",
     "screen_correlations",
+    "select_from_index",
+    "summarise_index",
+    "summarize_index",
 ]
