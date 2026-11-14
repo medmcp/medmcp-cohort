@@ -9,6 +9,22 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- Dataset batch 5 (48 open datasets): a follow-up stored as its own BIDS
+  subject (`sub-009fu`) is visit `fu` of the base subject (visit `baseline`)
+  and joins its participants row, only when the base subject exists and
+  neither has sessions; files named by a DICOM UID (LUNA16) are one scan each,
+  masks in a `seg-*` folder paired by name; PNG mask slice stacks (CHAOS
+  `Ground/`) are listed (`mask_slice_stack`) and noted on their series; JSON
+  record lists (KiTS23 `kits23.json`) are offered as tables
+  (`json_table_<path>.csv`); tables listed in `.bidsignore` are still offered;
+  `BIDS_ID` is a subject column.
+- Index notes and `check_dataset` findings for dates: `implausible_date` (a
+  date after today), several dates under one SeriesInstanceUID (in
+  `shared_series_uid`), and `acquired_apart_from_study` (a series acquired on
+  another day than its StudyDate; the session stays the study).
+- Siemens TWIST / `fldyn3d` and `dyn` names are DCE (`perfusion`); the
+  deprecated BIDS suffix `_FLASH` is `T1` (low); `M3D` objects are `non_image`.
+
 - Stale-index detection: `dataset_summary.json` records a hash of the indexing
   code (`engine`) and the folder's file count and newest modification time
   (`fingerprint`); every tool that reads the index refuses a stale one (other
@@ -173,6 +189,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   a truncated result with a narrower call instead of parsing it by shell.
 
 ### Fixed
+
+- `check_dataset` crashed (`ValueError: could not convert string to float:
+  ''`) on copies with an AcquisitionTime but no SeriesNumber (IDC
+  VAREPOP-APOLLO, MIDI-B synthetic validation).
+- MRIQC JSON results below `derivatives/` were reported as orphan sidecars
+  (ds007345: 20 false `sidecar_without_image`).
+- `nifti_vs_sidecar` compared ReconMatrixPE along the NIfTI axis of the same
+  letter as PhaseEncodingAxis; a resliced sagittal 3D (Philips, ds005713) was
+  compared along the slice axis. The axis now follows
+  ImageOrientationPatientDICOM.
 
 - Visit folders named by dates in any common format were not visits: every
   visit of a person collapsed into one session, and with study-code subject

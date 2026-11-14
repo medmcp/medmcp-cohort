@@ -191,7 +191,16 @@ not exist (`31.02.2021`) leaves the visit undated with a note
 **BIDS.** In a folder holding `dataset_description.json`, `sourcedata/`,
 `code/` and `stimuli/` are not walked, nor anything its `.bidsignore` lists
 (gitignore syntax); each is listed in `index_problems.csv`
-(`bids_folder_skipped`, `bidsignored`). `derivatives/` is indexed as derived.
+(`bids_folder_skipped`, `bidsignored`), except that a table it lists
+(`participants.xlsx`) is still offered as a table. `derivatives/` is indexed as
+derived; a JSON below it (MRIQC quality metrics) is never an orphan sidecar.
+A follow-up stored as a subject of its own (`sub-009fu`, `sub-olf07fu`, as the
+READMEs of ds005713 and ds007345 document) becomes visit `fu` of the base
+subject, whose own images become visit `baseline`, and joins the base
+subject's `participants.tsv` row (the age there is the first visit's, so the
+follow-up takes its age from the sidecar only). Conservative: only when the
+base subject exists in the dataset and neither has session folders; each row
+says so.
 Sidecar fields follow the BIDS inheritance principle: every JSON between the
 dataset folder and the image whose entities the image has and whose suffix it
 shares (`T1w.json` at the root, `sub-01/sub-01_T1w.json`) is merged top-down,
@@ -211,6 +220,15 @@ images are indexed from their headers (`input_kind` `mgh`, `minc`, `analyze`,
 (`input_kind` `cifti`); AFNI, MRtrix, NumPy, GIFTI and tractography files are
 listed as `unsupported_image_format`. A series described as a mask (CBIS-DDSM
 `ROI mask images`) or with 1-bit pixels is a mask whatever its modality.
+Encapsulated 3D models (modality `M3D`) are `non_image`. Files named by a DICOM
+UID (LUNA16 `subset0/<SeriesInstanceUID>.mhd`) are one scan each, the UID the
+subject; such files in a folder whose name says masks (`seg-lungs-LUNA16`) are
+masks, paired with the image of the same name. Masks stored as a stack of 2D
+pictures (CHAOS `Ground/*.png`) are not series (pictures carry no geometry):
+each folder is listed as `mask_slice_stack` and noted on the series beside it.
+A JSON list of records (KiTS23 `kits23.json`) is offered as a table, flattened
+into `json_table_<path>.csv` next to the index (nested fields as
+`parent.child` columns).
 Per-subject key-value files (ACDC `Info.cfg`) are collected into
 `key_values_<name>.csv` next to the index (one row per folder) and listed in
 `tables`.
@@ -225,7 +243,13 @@ another sequence with a sequence word (`cs_3D_Brain_VIEW_FLAIR_SHC` in an
 `acq-FLAIR1_T1w` file), the description wins with medium confidence and a
 note; `check_dataset` still reports `sequence_name_vs_content`. A BIDS file
 without `ses-` folder next to sessions of the same subject (`sub-01/anat/`
-beside `sub-01/ses-*/pet/`) is a subject-level file, not a visit.
+beside `sub-01/ses-*/pet/`) is a subject-level file, not a visit. The
+deprecated suffix `_FLASH` gives `T1` at low confidence.
+
+**Dynamic series.** Siemens TWIST and dynamic 3D FLASH (`twist_20s_dyn_TRA
+..._TT=49.6s`, SequenceName `fldyn3d1`) and names with `dyn` / `dynamic` are
+DCE: sequence `perfusion`, medium confidence. A TWIST MRA stays `angio`. Each
+time phase stays its own series row.
 
 **Siemens MOSAIC.** A MOSAIC file is one volume with its slices tiled in one
 image: `n_slices` is NumberOfImagesInMosaic (or the CSA header's count),
@@ -394,7 +418,15 @@ Rules and tolerances:
   `text_encoding`, `split_series`, `shared_series_uid`, `mixed_matrix`,
   `invalid_scaling`, `degenerate_affine`, `raw_dicom`), and the file-level
   problems `empty_file`, `unrecognised_file`, `symlink_loop`,
-  `symlink_not_followed` become findings of their own.
+  `symlink_not_followed`, `mask_slice_stack` become findings of their own.
+- **Dates** — a date after today (`implausible_date`, warning: NEMA WG12 has
+  scans dated 2154); one SeriesInstanceUID whose instances carry several dates
+  is part of `shared_series_uid`; an image series acquired on another day than
+  its StudyDate (`acquired_apart_from_study`, info: Pancreatic-CT-CBCT-SEG keeps
+  a planning CT and the cone-beam CTs of later treatment days in one study).
+  The session stays the study: its StudyDate is the visit, and the RT
+  structures and doses of the study refer to its images; the note keeps each
+  acquisition day visible.
 - **Missing sequence** — a sequence held by at least 80 % (but not all) of at
   least 5 sessions of a collection.
 - **Duplicates** — same SeriesInstanceUID in two files; or same subject,
@@ -402,7 +434,8 @@ Rules and tolerances:
   (±5 %) and stack centre (±10 mm).
 - **NIfTI vs sidecar** — `SpacingBetweenSlices` vs the voxel size along the
   slice axis (±max(0.05 mm, 5 %)), `ReconMatrixPE` vs the size along
-  `PhaseEncodingAxis`; qform vs sform when both are set (corners more than 1 mm
+  `PhaseEncodingAxis` (the NIfTI axis most parallel to that DICOM in-plane
+  direction, so a resliced sagittal 3D is compared along the right axis); qform vs sform when both are set (corners more than 1 mm
   apart).
 
 `index_dataset` and `summarize_dataset` end their display rules with an offer
