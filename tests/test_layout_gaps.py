@@ -229,12 +229,12 @@ def _person(root: Path, folder: str, patient: str, study: str, day: str, **tags:
 def test_placeholder_id_of_two_people_is_split_by_name(tmp_path: Path) -> None:
     """``ANONYMOUS`` with two PatientNames is two subjects and an error finding."""
     root = tmp_path / "d"
-    _person(root, "Patient_A/s1", "ANONYMOUS", "1.2.1", "20230301", PatientName="ANON^A")
-    _person(root, "Patient_B/s1", "ANONYMOUS", "1.2.2", "20230411", PatientName="ANON^B")
+    _person(root, "Patient_A/s1", "ANONYMOUS", "1.2.1", "20230301", PatientName="SMITH^ANNA")
+    _person(root, "Patient_B/s1", "ANONYMOUS", "1.2.2", "20230411", PatientName="MEYER^EVA")
     frame = build_series_index(root).frame
     assert sorted(frame["subject_id"]) == ["ANONYMOUS-p1", "ANONYMOUS-p2"]
     assert frame["problems"].str.contains("shared PatientID 'ANONYMOUS'").all()
-    assert not frame["problems"].str.contains("ANON^A", regex=False).any()
+    assert not frame["problems"].str.contains("SMITH", regex=False).any()
     shared = _kind(_findings(root, tmp_path), "shared_patient_id")
     assert len(shared) == 1
     assert shared.iloc[0]["severity"] == "error"
@@ -249,6 +249,17 @@ def test_placeholder_id_without_names_is_split_by_patient_folder(tmp_path: Path)
     frame = build_series_index(root).frame
     assert frame["subject_id"].nunique() == 2
     assert frame["problems"].str.contains("by patient folder").all()
+
+
+def test_name_variants_of_one_person_stay_together(tmp_path: Path) -> None:
+    """ISPY1 ``1033^6657^ISPY1`` / ``1033^I-Spy1``; MRI-DIR names repeating a prefix."""
+    root = tmp_path / "d"
+    _person(root, "a", "ISPY1_1033", "1.2.1", "20230301", PatientName="1033^6657^ISPY1")
+    _person(root, "b", "ISPY1_1033", "1.2.2", "20230302", PatientName="1033^I-Spy1")
+    _person(root, "c", "PHANTOM", "1.2.3", "20230301", PatientName="MRI-DIR-phantom")
+    _person(root, "d", "PHANTOM", "1.2.4", "20230302", PatientName="MRI-DIR-MRI-DIR-phantom")
+    frame = build_series_index(root).frame
+    assert sorted(set(frame["subject_id"])) == ["ISPY1_1033", "PHANTOM"]
 
 
 def test_same_person_exported_twice_stays_together(tmp_path: Path) -> None:

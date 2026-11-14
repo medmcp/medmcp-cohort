@@ -1932,12 +1932,24 @@ def _note_split_stacks(groups: dict[str, _DicomSeries]) -> None:
 
 
 def _one_stack(first: np.ndarray, second: np.ndarray) -> bool:
-    """Whether two sets of slice positions do not overlap and form one even stack."""
-    if set(first.tolist()) & set(second.tolist()):
+    """Whether two stacks of slice positions do not overlap and form one even stack.
+
+    Each part must be a stack itself (two or more positions) with the spacing of
+    the whole: two single-position objects (topograms, RT dose grids) a few mm
+    apart are not one stack.
+    """
+    a, b = np.unique(first), np.unique(second)
+    if a.size < 2 or b.size < 2 or set(a.tolist()) & set(b.tolist()):
         return False  # shared positions: echoes, b-values or repeats, not one stack
-    steps = np.diff(np.sort(np.concatenate([first, second])))
-    median = float(np.median(steps)) if steps.size else 0.0
-    return median > 0 and float(np.ptp(steps)) <= max(0.1, 0.1 * median)
+    steps = np.diff(np.sort(np.concatenate([a, b])))
+    median = float(np.median(steps))
+    tolerance = max(0.1, 0.1 * median)
+    own = [float(np.median(np.diff(part))) for part in (a, b)]
+    return (
+        median > 0
+        and float(np.ptp(steps)) <= tolerance
+        and all(abs(step - median) <= tolerance for step in own)
+    )
 
 
 # --------------------------------------------------------------------------- #
@@ -2751,6 +2763,35 @@ def _person_name(value: object) -> str:
     return "^".join(part for part in parts if part)
 
 
+def _name_groups(names: pd.Series) -> pd.Series:
+    """PatientNames grouped into people: one key per group of names of one person.
+
+    Two names are one person when their family names agree (``1033^6657^ISPY1``
+    and ``1033^I-Spy1`` in ISPY1) or one contains the other once case and
+    punctuation are dropped (``MRI-DIR-zzmeatphantom`` and
+    ``MRI-DIR-MRI-DIR-zzmeatphantom``). Empty names stay empty.
+    """
+    distinct = sorted({_person_name(name) for name in names} - {""})
+    parent = {name: name for name in distinct}
+
+    def find(name: str) -> str:
+        while parent[name] != name:
+            name = parent[name]
+        return name
+
+    for i, first in enumerate(distinct):
+        for second in distinct[i + 1 :]:
+            flat_a, flat_b = first.replace("^", ""), second.replace("^", "")
+            if first.split("^")[0] == second.split("^")[0] or flat_a in flat_b or flat_b in flat_a:
+                parent[find(second)] = find(first)
+
+    def person(name: object) -> str:
+        key = _person_name(name)
+        return find(key) if key else ""
+
+    return names.map(person)
+
+
 def _split_shared_patient_ids(frame: pd.DataFrame) -> None:
     """Split a DICOM subject whose PatientID is shared by different people.
 
@@ -2758,8 +2799,9 @@ def _split_shared_patient_ids(frame: pd.DataFrame) -> None:
     it. That merges different people when an anonymiser wrote one value for
     everyone (``ANONYMOUS``, ``0000``) or when an id was reused. One subject is
     split into ``<id>-p1``, ``<id>-p2`` ... by the first secondary key whose
-    values differ among its series: PatientName (family and first given name,
-    case ignored), then PatientBirthDate. For a placeholder id, PatientSex and
+    values differ among its series: PatientName (different family names, and
+    neither name containing the other; see :func:`_name_groups`), then
+    PatientBirthDate. For a placeholder id, PatientSex and
     finally the top folder below the dataset root (``Patient_A/``,
     ``Patient_B/``) are tried as well, as long as no study lies in two folders.
     A real id whose series differ only in sex stays one subject (check_dataset
@@ -2773,7 +2815,7 @@ def _split_shared_patient_ids(frame: pd.DataFrame) -> None:
     for subject, group in rows(frame, dicom).groupby("subject_id", sort=False):
         placeholder = GENERIC_ID.fullmatch(str(subject).strip()) is not None
         keys: list[tuple[str, pd.Series]] = [
-            ("PatientName", col(group, "_patient_name").map(_person_name)),
+            ("PatientName", _name_groups(col(group, "_patient_name"))),
             ("PatientBirthDate", col(group, "_birth_date").astype(str).str.strip()),
         ]
         if placeholder:
