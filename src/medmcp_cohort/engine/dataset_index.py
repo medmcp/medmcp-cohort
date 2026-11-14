@@ -745,11 +745,21 @@ def _sex(value: object) -> str:
     return "O" if text == "O" else ""
 
 
+#: Working columns of a row that are not written to the index.
+_PRIVATE_COLUMNS: Final = (
+    "_date",
+    "_collection",
+    "_patient_name",
+    "_birth_date",
+    "_top_dir",
+    "_id_source",
+)
+
+
 def _empty_row(dataset: str) -> dict[str, object]:
     row: dict[str, object] = dict.fromkeys(INDEX_COLUMNS, "")
     row["dataset"] = dataset
-    row["_date"] = ""
-    row["_collection"] = ""
+    row.update(dict.fromkeys(_PRIVATE_COLUMNS, ""))
     return row
 
 
@@ -936,6 +946,11 @@ def _dicom_row(
     enhanced = n_frames is not None and n_frames > 1
 
     row["subject_id"] = _text(ds.get("PatientID")) or _text(ds.get("PatientName"))
+    row["_id_source"] = "PatientID" if _text(ds.get("PatientID")) else "PatientName"
+    row["_patient_name"] = _text(ds.get("PatientName"))
+    row["_birth_date"] = _text(ds.get("PatientBirthDate"))
+    relative = files[0].relative_to(root).parts
+    row["_top_dir"] = relative[0] if len(relative) > 1 else ""
     if not row["subject_id"]:
         # Nothing links the study to other studies: it is its own subject.
         study = _text(ds.get("StudyInstanceUID"))
@@ -1766,6 +1781,76 @@ def _nifti_row(
 # --------------------------------------------------------------------------- #
 
 
+#: PatientID / PatientName values that anonymisers write for everyone (``ANONYMOUS``,
+#: ``0000``). ``ANON0042`` is a pseudonym of one person and does not match.
+GENERIC_ID: Final = re.compile(
+    r"^(?:anon|anonymous|anonymi[sz]ed|unknown|removed|de-?identified|patient|0+|x+|-+|n/?a|"
+    r"none)$",
+    re.IGNORECASE,
+)
+#: Marker of the note on rows whose PatientID was split (read by check_dataset).
+SHARED_ID_NOTE: Final = "shared PatientID"
+
+
+def _person_name(value: object) -> str:
+    """Family and first given name of a DICOM PersonName, case and punctuation ignored."""
+    parts = [re.sub(r"[^a-z0-9]", "", part.lower()) for part in str(value).split("^")[:2]]
+    return "^".join(part for part in parts if part)
+
+
+def _split_shared_patient_ids(frame: pd.DataFrame) -> None:
+    """Split a DICOM subject whose PatientID is shared by different people.
+
+    A PatientID (or, without one, a PatientName) groups every series carrying
+    it. That merges different people when an anonymiser wrote one value for
+    everyone (``ANONYMOUS``, ``0000``) or when an id was reused. One subject is
+    split into ``<id>-p1``, ``<id>-p2`` ... by the first secondary key whose
+    values differ among its series: PatientName (family and first given name,
+    case ignored), then PatientBirthDate. For a placeholder id, PatientSex and
+    finally the top folder below the dataset root (``Patient_A/``,
+    ``Patient_B/``) are tried as well, as long as no study lies in two folders.
+    A real id whose series differ only in sex stays one subject (check_dataset
+    reports ``sex_differs``). Every split row gets a ``shared PatientID`` note
+    naming the key, never the values; genuine same-person exports, whose
+    names and birth dates agree, are left alone.
+    """
+    dicom = (col(frame, "input_kind") == "dicom") & col(frame, "_id_source").isin(
+        ["PatientID", "PatientName"]
+    )
+    for subject, group in rows(frame, dicom).groupby("subject_id", sort=False):
+        placeholder = GENERIC_ID.fullmatch(str(subject).strip()) is not None
+        keys: list[tuple[str, pd.Series]] = [
+            ("PatientName", col(group, "_patient_name").map(_person_name)),
+            ("PatientBirthDate", col(group, "_birth_date").astype(str).str.strip()),
+        ]
+        if placeholder:
+            keys.append(("PatientSex", col(group, "sex").astype(str)))
+            folders = col(group, "_top_dir").astype(str)
+            studies = rows(group, col(group, "study_uid") != "")
+            one_folder_per_study = bool(
+                (studies.groupby("study_uid")["_top_dir"].nunique() <= 1).all()
+            )
+            if one_folder_per_study and bool((folders != "").all()):
+                keys.append(("patient folder", folders))
+        for name, values in keys:
+            if cast("pd.Series", values[values != ""]).nunique() < 2:
+                continue
+            ordered = sorted(
+                dict.fromkeys(values[group.sort_values("path").index]),
+                key=lambda value: (value == "", value),
+            )
+            labels = {value: f"{subject}-p{number}" for number, value in enumerate(ordered, 1)}
+            frame.loc[group.index, "subject_id"] = values.map(labels)
+            reason = "a placeholder" if placeholder else "one id"
+            _add_note(
+                frame,
+                pd.Series(frame.index.isin(group.index), index=frame.index),
+                f"{SHARED_ID_NOTE} '{subject}' ({reason}) carries {len(ordered)} different "
+                f"{name} values: split into {', '.join(labels.values())} by {name}",
+            )
+            break
+
+
 def _assign_collections(frame: pd.DataFrame) -> None:
     """Fill ``collection`` and keep subjects of different collections apart.
 
@@ -2197,10 +2282,9 @@ def build_series_index(dataset_dir: str | Path) -> IndexBuild:
         if not siblings:
             problems.append(Problem("sidecar_without_image", str(path), "no image next to it"))
 
-    frame = pd.DataFrame(
-        records, columns=pd.Index([*INDEX_COLUMNS, "_date", "_collection"])
-    ).fillna("")
+    frame = pd.DataFrame(records, columns=pd.Index([*INDEX_COLUMNS, *_PRIVATE_COLUMNS])).fillna("")
     if not frame.empty:
+        _split_shared_patient_ids(frame)
         _assign_collections(frame)
         _resolve_early_dates(frame)
         _split_same_date_studies(frame)

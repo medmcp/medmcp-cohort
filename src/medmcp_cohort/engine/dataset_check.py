@@ -38,6 +38,7 @@ import pandas as pd
 
 from medmcp_cohort.engine.dataset_index import (
     EMPTY_TAG,
+    SHARED_ID_NOTE,
     col,
     image_time_span,
     natural_key,
@@ -158,6 +159,10 @@ _ACTIONS: Final[dict[str, str]] = {
         "Look at the series: the header or name may be wrong, or the image model may be."
     ),
     "subject_id_vs_header": "Confirm which person this series belongs to before using it.",
+    "shared_patient_id": (
+        "Confirm that the split subjects are different people (the clinical table or the "
+        "export log tells); if they are one person, merge their subject ids before analysis."
+    ),
     "session_order_vs_dates": (
         "Renumber the sessions or correct the dates; session_index follows the dates."
     ),
@@ -560,6 +565,30 @@ def _check_subject_ids(frame: pd.DataFrame, dataset_dir: Path | None, out: _Coll
                 value_a=first["_folder"],
                 value_b=header,
             )
+
+
+def _check_shared_ids(frame: pd.DataFrame, out: _Collector) -> None:
+    """One finding per PatientID the index split because it carried several people."""
+    pattern = re.compile(rf"{SHARED_ID_NOTE} '(?P<id>[^']*)'[^;]*by (?P<key>[A-Za-z ]+)")
+    shared = rows(frame, col(frame, "problems").str.contains(SHARED_ID_NOTE, regex=False))
+    notes: dict[str, tuple[str, str, list[str]]] = {}
+    for problems, subject in zip(shared["problems"], shared["subject_id"], strict=True):
+        match = pattern.search(str(problems))
+        if match is None:
+            continue
+        text = str(problems)[match.start() : match.end()]
+        entry = notes.setdefault(match.group("id"), (text, match.group("key"), []))
+        if str(subject) not in entry[2]:
+            entry[2].append(str(subject))
+    for header, (text, key, subjects) in notes.items():
+        out.add(
+            "error",
+            "shared_patient_id",
+            f"{text}: series of different people carried one id",
+            subject=", ".join(sorted(subjects, key=natural_key)),
+            value_a=header,
+            value_b=key,
+        )
 
 
 def _relative_parts(path: str, root: Path) -> tuple[str, ...]:
@@ -1107,6 +1136,7 @@ def check_index(
     _check_body_part(images, out)
     _check_pixel_regions(images, pixels, out)
     _check_subject_ids(frame, dataset_dir, out)
+    _check_shared_ids(frame, out)
     _check_dates(frame, out)
     _check_same_date_studies(frame, out)
     _check_protocol(images, out, notes)
