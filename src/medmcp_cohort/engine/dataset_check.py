@@ -1064,8 +1064,13 @@ def _check_files(frame: pd.DataFrame, problems: pd.DataFrame | None, out: _Colle
             continue
         mapped = kinds.get(str(record["kind"]))
         if mapped is not None:
+            # Archives next to indexed images (a raw download kept beside the
+            # extracted data) are worth a note, not a warning.
+            severity: Severity = (
+                "info" if mapped[1] == "archive_not_indexed" and len(frame) else mapped[0]
+            )
             out.add(
-                mapped[0],
+                severity,
                 mapped[1],
                 mapped[2],
                 path=record["path"],

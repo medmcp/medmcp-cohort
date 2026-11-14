@@ -37,7 +37,7 @@ _CONTAINER_WORD = re.compile(
 )
 #: A container whose files are segmentations.
 MASK_CONTAINER: Final = re.compile(
-    r"^(?:labels?|masks?|segmentations?|segs?|gt|ground[-_ ]?truth|annotations?)"
+    r"^(?:labels?|[a-z]*[-_ ]?masks?|segmentations?|segs?|gt|ground[-_ ]?truth|annotations?)"
     r"(?:[-_ ]?(?:tr|ts|va|train(?:ing)?|test(?:ing)?|val(?:idation)?))?$",
     re.IGNORECASE,
 )
@@ -53,8 +53,8 @@ _ORIGINAL_VERSION = frozenset({"orig", "original", "raw"})
 _PROCESSED_VERSION = frozenset({"pre", "preprocessed", "processed", "preproc"})
 #: Folders of an annotation tree: extra segmentations by other raters.
 ANNOTATION_DIR: Final = re.compile(
-    r"^(?:(?:additional|extra)[-_ ]?)?annotations?$|^(?:observer|rater|annotator|reader)"
-    r"[-_ ]?\w*$",
+    r"^(?:(?:additional|extra|individual)[-_ ]?)?(?:annotations?|annotators?|observers?|raters?)$"
+    r"|^(?:observer|rater|annotator|reader)[-_ ]?\w*$",
     re.IGNORECASE,
 )
 #: A fraction of the files of a folder that must carry a case id.
@@ -111,7 +111,9 @@ def _split_of(folder: str) -> str:
 
 def is_container(folder: str) -> bool:
     """Whether a folder name names images of many cases: a sequence, a split or 'images'."""
-    if _CONTAINER_WORD.fullmatch(folder):
+    if _CONTAINER_WORD.fullmatch(folder) or MASK_CONTAINER.fullmatch(folder):
+        return True
+    if ANNOTATION_DIR.fullmatch(folder):
         return True
     label = classify_sequence([("filename", folder)]).label
     return label not in {"unknown", "segmentation", "localizer", "calibration"}

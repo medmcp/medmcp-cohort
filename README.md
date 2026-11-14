@@ -234,7 +234,7 @@ value is never a finding: a rule only fires when both sides it compares are know
 | Severity | Meaning | Kinds |
 |---|---|---|
 | `error` | Two headers contradict each other about identity or geometry; results built on the series may be wrong. | `subject_id_vs_header`, `sex_differs`, `age_backwards`, `nifti_vs_sidecar`, `qform_sform_mismatch` |
-| `warning` | Probably needs a human look. | `sequence_name_vs_content`, `plane_name_vs_orientation`, `contrast_name_vs_tag` (agent set but name says pre/nativ, or tag says none), `body_part_vs_description`, `session_order_vs_dates`, `same_date_sessions`, `same_date_studies_merged`, `invalid_session_date`, `missing_sequence`, `missing_instances`, `mixed_orientation`, `duplicate_series` (same name), `archive_not_indexed`, `no_images` |
+| `warning` | Probably needs a human look. | `sequence_name_vs_content`, `plane_name_vs_orientation`, `contrast_name_vs_tag` (agent set but name says pre/nativ, or tag says none), `body_part_vs_description`, `session_order_vs_dates`, `same_date_sessions`, `same_date_studies_merged`, `invalid_session_date`, `missing_sequence`, `missing_instances`, `mixed_orientation`, `duplicate_series` (same name), `archive_not_indexed` (info when the folder also holds images), `no_images` |
 | `info` | Often legitimate; listed so nothing is hidden. | `protocol_outlier`, `placeholder_date`, `same_date_studies_kept_apart`, `contrast_name_vs_tag` (name says contrast, tag present but empty), `irregular_slice_spacing`, `duplicate_series` (different names: possible repeat), `image_without_sidecar`, `sidecar_without_image`, `empty_folder` |
 
 Rules and tolerances:
