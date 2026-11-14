@@ -727,6 +727,9 @@ class SelectSeriesResult(TypedDict):
         index_path: The index the selection was made from.
         n_selected_series: Selected series.
         n_selected_sessions: Sessions with at least one selected series.
+        n_selected_sessions_repository_copies: Of these, sessions whose every image
+            series is also stored in another session (a repository copy, such as
+            converted ``Ref/`` NIfTI next to ``In/`` DICOM).
         n_selected_subjects: Subjects with at least one selected series.
         n_selected_derived: Selected series that are derived images (reformats,
             vendor-processed); ``is_derived`` in the manifest marks them.
@@ -760,6 +763,7 @@ class SelectSeriesResult(TypedDict):
     index_path: str
     n_selected_series: int
     n_selected_sessions: int
+    n_selected_sessions_repository_copies: int
     n_selected_subjects: int
     n_selected_derived: int
     n_localizers_held_back: int
@@ -842,9 +846,11 @@ def select_series(
         select_from_index,
     )
     from medmcp_cohort.engine.review import sha256_file
+    from medmcp_cohort.engine.session_copies import repository_copies, unit_of
 
     source = resolve_index_path(index_path)
-    selection = select_from_index(load_index(source), dict(criteria))
+    index_frame = load_index(source)
+    selection = select_from_index(index_frame, dict(criteria))
     out_dir = _writable_dir(
         Path(output_dir) if output_dir is not None else source.parent,
         "Pass output_dir=<a writable workspace folder> to select_series.",
@@ -870,6 +876,8 @@ def select_series(
         encoding="utf-8",
     )
     sessions = selected[["subject_id", "session_id"]].drop_duplicates()
+    copies = repository_copies(index_frame)
+    copy_sessions = {unit_of(row) for row in selected.to_dict("records") if unit_of(row) in copies}
     subjects = list(dict.fromkeys(selected["subject_id"].astype(str)))
     table_columns = [
         "subject_id",
@@ -894,6 +902,12 @@ def select_series(
         f"({len(sessions)} sessions), of which {n_derived} are derived (reformatted or "
         "vendor-processed) images" + ("; " + "; ".join(held) if held else "") + "."
     )
+    if copy_sessions:
+        sentence += (
+            f" {len(copy_sessions)} of these sessions only hold copies of series stored in "
+            "other sessions (e.g. converted Ref/ NIfTI next to In/ DICOM): the same "
+            "acquisitions twice, so review_selection counts them once."
+        )
     visit_counts = selection.visit_requirements
     if visit_counts:
         first = cast("dict[str, int]", visit_counts[0])
@@ -910,6 +924,7 @@ def select_series(
         index_path=str(source.resolve()),
         n_selected_series=len(selected),
         n_selected_sessions=len(sessions),
+        n_selected_sessions_repository_copies=len(copy_sessions),
         n_selected_subjects=len(subjects),
         n_selected_derived=n_derived,
         n_localizers_held_back=selection.n_localizers_held_back,
