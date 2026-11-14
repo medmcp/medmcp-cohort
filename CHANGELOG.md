@@ -71,12 +71,37 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   ImageType `FIELDMAP` / `FIELDMAPHZ` is `fieldmap`. dcm_qa: unknown sequences
   135 -> 69 of 235 series; the rest (single-volume or long-TE EPI references,
   Philips B0 maps, Philips EPI marked only `GR`) have no clear rule.
+- `index_dataset` reads MetaImage (`.mha`, `.mhd`) and NRRD (`.nrrd`, `.nhdr`)
+  headers (`input_kind` `metaimage` / `nrrd`; geometry, plane and spacing from
+  the text header, no pixels, no new dependency). SPIDER lumbar MR: 0 -> 894
+  series, 218 subjects, T1 / T2 from `1_t1.mha`, `1_t2_SPACE.mha`, the
+  `masks/` files segmentations of the image of the same name.
+- `index_dataset` says why a folder gave no images: `n_archives`, `archives`
+  and `no_images_note` ("found 2 archives: extract them first" / "only tables,
+  no images"), and `check_dataset` reports `archive_not_indexed` and
+  `no_images` (warnings) instead of an empty result.
 - `select_series` records the index's SHA-256 and the time in
   `<name>_criteria.json`; `review_selection` refuses a manifest whose index
   changed since. Its result now points multi-input roll-outs to the review.
 
 ### Fixed
 
+- Subject ids in file names: a folder named like a sequence, split or
+  container (`T1/`, `images/`, `imagesTr/`, `labelsTr/`) whose files start with
+  varying case ids takes the subject from the file name. IXI: 2 subjects (the
+  `T1/`, `T2/` folders) -> 582, as the file names; MSD tasks: 3 -> one per
+  case (Heart 30, Hippocampus 390, Prostate 48, Spleen 61), `imagesTs` a `test`
+  collection, `labelsTr` linked segmentations, nnU-Net channels named from
+  `dataset.json`.
+- WMH 2017: 630 subjects -> 170 cases (60 training, 110 test). `orig/` and
+  `pre/` are versions of one case (`pre` derived), `wmh.nii.gz` and the
+  observer `result.nii.gz` are segmentations, and the
+  `additional_annotations/observer_*` tree adds masks to the existing cases;
+  `3DT1` is T1 (was unknown).
+- Segmentations by folder: an unlabelled file below a label, mask or
+  annotation folder is `segmentation`; `wmh` and `lesion` in a file name mark a
+  mask. FSL `*_brain` copies are derived, `FLAIR_to_T1_warped` is FLAIR (was
+  T1), and `day0` / `day7` folders are sessions.
 - ReMIND: all 670 MR series (ImageType `ORIGINAL\PRIMARY\MPR`, Siemens 3D
   sequences reconstructed in their acquisition plane) were marked derived, so
   `exclude_derived` dropped every scan. `ORIGINAL\PRIMARY\MPR` with no other

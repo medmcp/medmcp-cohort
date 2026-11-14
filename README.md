@@ -86,7 +86,7 @@ place of the index path. `.medmcp/` and other hidden folders are never indexed.
 `session_id`, `session_date`, `session_index`, `days_since_first_session`,
 `days_basis` (`date`, or `label_weeks` / `label_days` / `label_months` / `label_years` when the days
 come from a session label such as `week-012` rather than from dates; empty without days), `study_uid`, `study_description`, `series_uid`, `series_number`, `acquisition_time` (`HH:MM:SS`), `path`, `input_kind`
-(dicom\|nifti\|bids), `modality`, `body_part`, `series_description`, `sequence`,
+(dicom\|nifti\|bids\|metaimage\|nrrd), `modality`, `body_part`, `series_description`, `sequence`,
 `sequence_evidence`, `sequence_confidence` (high\|medium\|low), `contrast`
 (yes\|no\|unknown), `contrast_evidence`, `plane`
 (axial\|coronal\|sagittal\|oblique\|mixed\|unknown), `plane_evidence`, `obliquity_deg`,
@@ -165,6 +165,29 @@ come from scanners of different manufacturers.
 ImageType `EPI`, 2+ volumes, TE < 50 ms, TR ≥ 500 ms, no diffusion: `bold`);
 then spin-echo TR/TE/TI ranges. These labels have `low` confidence.
 
+**Flat and challenge layouts.** MetaImage (`.mha`, `.mhd`) and NRRD (`.nrrd`,
+`.nhdr`) are read from their text header (size, spacing, origin, directions; no
+pixels, no extra dependency). A folder that holds many cases — named like a
+sequence (`T1/`), a split or a container (`images/`, `imagesTr/`, `labelsTr/`,
+`masks/`) — whose files start with varying case ids (IXI
+`T1/IXI002-Guys-0828-T1.nii.gz`, SPIDER `images/1_t1.mha`, MSD
+`imagesTr/la_003.nii.gz`, nnU-Net `case_0001_0000.nii.gz`) takes the subject from
+the file name, not the folder; beside a `dataset.json` one case is enough.
+Files in a label folder with the name of an image (`labelsTr/la_003`,
+`masks/1_t1`) are segmentations of that image; any unlabelled file below a
+label, mask or annotation folder is a segmentation. `imagesTs` is a separate
+collection (`test`). nnU-Net channel files take their sequence from the
+`dataset.json` channel names; a multi-channel MSD file names its channels in
+`sequence_evidence` and stays `unknown`. A case folder holding both an `orig`
+and a `pre` version (WMH 2017) is one case, the `pre` copy derived; annotation
+trees (`additional_annotations/observer_o3/...`) add segmentations to the cases
+of the same path, not new subjects. FSL `*_brain` copies are derived;
+`FLAIR_to_T1_warped` is named after its source (FLAIR). Archives (`.zip`,
+`.tar`, `.tar.gz` ...) are never opened: `index_dataset` says how many it found
+(`n_archives`, `archives`, `no_images_note`: "extract them first", or "only
+tables, no images"), and `check_dataset` reports `archive_not_indexed` and
+`no_images` (warnings).
+
 **Collections.** When subjects sit under different branches of the indexed
 folder, the branch above the subject folder is the `collection`, and
 folder-named subjects carry it as a prefix (`longitudinal/raw/patient01`), so
@@ -211,7 +234,7 @@ value is never a finding: a rule only fires when both sides it compares are know
 | Severity | Meaning | Kinds |
 |---|---|---|
 | `error` | Two headers contradict each other about identity or geometry; results built on the series may be wrong. | `subject_id_vs_header`, `sex_differs`, `age_backwards`, `nifti_vs_sidecar`, `qform_sform_mismatch` |
-| `warning` | Probably needs a human look. | `sequence_name_vs_content`, `plane_name_vs_orientation`, `contrast_name_vs_tag` (agent set but name says pre/nativ, or tag says none), `body_part_vs_description`, `session_order_vs_dates`, `same_date_sessions`, `same_date_studies_merged`, `invalid_session_date`, `missing_sequence`, `missing_instances`, `mixed_orientation`, `duplicate_series` (same name) |
+| `warning` | Probably needs a human look. | `sequence_name_vs_content`, `plane_name_vs_orientation`, `contrast_name_vs_tag` (agent set but name says pre/nativ, or tag says none), `body_part_vs_description`, `session_order_vs_dates`, `same_date_sessions`, `same_date_studies_merged`, `invalid_session_date`, `missing_sequence`, `missing_instances`, `mixed_orientation`, `duplicate_series` (same name), `archive_not_indexed`, `no_images` |
 | `info` | Often legitimate; listed so nothing is hidden. | `protocol_outlier`, `placeholder_date`, `same_date_studies_kept_apart`, `contrast_name_vs_tag` (name says contrast, tag present but empty), `irregular_slice_spacing`, `duplicate_series` (different names: possible repeat), `image_without_sidecar`, `sidecar_without_image`, `empty_folder` |
 
 Rules and tolerances:
