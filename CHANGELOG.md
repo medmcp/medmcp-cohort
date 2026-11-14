@@ -24,6 +24,21 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `extract_lesion_volume`, `export_cohort`), never read the index files, never
   compute dates, intervals or counts, and how to answer for a folder the core
   says is already indexed.
+- `pixel_second_opinion`: for brain MR series whose header sequence is
+  `unknown` or low-confidence, BiomedCLIP suggests T1, T2 or FLAIR (seven
+  prompts compete, DWI/ADC/STIR/PD are never named) at probability ≥ 0.71, and
+  a body region where header and name state none. Calibrated with
+  `scripts/evaluate_pixel_sequence.py` on 1,658 open brain MR series from 22
+  datasets: 837 of 842 hints right (99.4 %, Wilson 98.6–99.7 %), 57 % of
+  T1/T2/FLAIR series hinted, 199 of 200 DWI/ADC/perfusion/BOLD series not.
+  Stored apart from the index (`pixel_hints.csv`, `pixel_source = "pixels,
+  unverified"`); the header label is never overwritten. `summarize_dataset`
+  (`pixel_hints`), `review_selection` (a missing row names a hinted series as
+  "not counted") and `check_dataset` (`pixel_hint`, info) show them as hints.
+  `index_dataset(pixel_hints=True)` runs it after indexing (default off) and
+  otherwise offers it when sequences are unknown. Without the `pixels` extra
+  the tool says so instead of failing.
+
 - `review_selection` sets two kinds of subject-session aside instead of
   reviewing them (`set_aside` in the result and record, a list in the HTML):
   sessions with no cross-sectional imaging (radiographs only, CR/DX …), which
