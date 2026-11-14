@@ -19,6 +19,7 @@ from medmcp_cohort.engine.dataset_index import (
     INDEX_COLUMNS,
     INDEX_DIRNAME,
     INDEX_FILENAME,
+    LABEL_UNIT_DAYS,
     OPTIONAL_COLUMNS,
     TABLES_FILENAME,
     col,
@@ -277,6 +278,31 @@ def _counts(series: pd.Series, limit: int = 15) -> dict[str, int]:
     return {str(key): int(value) for key, value in series.value_counts().head(limit).items()}
 
 
+def _label_example(timeline: pd.DataFrame) -> str:
+    """One session label that timed a session, e.g. ``week-012``."""
+    labels = [
+        str(label)
+        for label, basis in zip(col(timeline, "session_id"), col(timeline, "_basis"), strict=True)
+        if basis != "date"
+    ]
+    return labels[0] if labels else ""
+
+
+def _label_interval_note(intervals: pd.DataFrame, n_label: int, unit: str) -> str:
+    """How label-derived intervals were computed, said with every such interval."""
+    n = int((col(intervals, "interval_basis") != "date").sum())
+    conversion = (
+        "a week counts 7 days, a month 30.44 days (365.25 / 12) and a year 365.25 days, "
+        "so month and year intervals are approximate"
+    )
+    return (
+        f" {n} of {len(intervals)} intervals ({n_label} sessions) are DERIVED FROM SESSION "
+        f"LABELS such as week-012, not from calendar dates: {conversion}. Repeat scans "
+        "within one label unit (week-000-1, week-000-2) are 0 apart."
+        + (f" The same figures in {unit}s are in interval_in_label_unit_*." if unit else "")
+    )
+
+
 def _describe(values: pd.Series) -> dict[str, float | int]:
     """n, mean, median, min and max of *values* from ``pandas.Series.describe``."""
     stats = values.astype(float).describe()
@@ -468,6 +494,7 @@ def summarize_index(
             session_index=("session_index", "first"),
             session_date=("session_date", "first"),
             days_since_first_session=("days_since_first_session", "first"),
+            days_basis=("days_basis", "first"),
             n_series=("path", "size"),
             sequences=("label", _join_labels),
         )
@@ -487,16 +514,26 @@ def summarize_index(
         availability, on=keys, how="left"
     )
 
-    # Intervals between consecutive sessions of a subject, by pandas date arithmetic.
-    timeline = sessions.assign(_when=pd.to_datetime(col(sessions, "session_date"), errors="coerce"))
+    # Intervals between consecutive sessions of a subject, by pandas date arithmetic;
+    # for subjects without dates whose session labels give a time (week-012), by the
+    # day offsets the index derived from those labels.
+    when = pd.to_datetime(col(sessions, "session_date"), errors="coerce")
+    from_label = col(sessions, "days_basis").astype(str).str.startswith("label") & when.isna()
+    timeline = sessions.assign(
+        _t=(when - pd.Timestamp(0))
+        .dt.days.astype(float)
+        .where(~from_label, col(sessions, "days_since_first_session").astype(float)),
+        _basis=col(sessions, "days_basis").astype(str).where(from_label, "date"),
+    )
     previous = timeline.groupby("subject_id")[
-        ["session_id", "session_index", "session_date", "_when"]
+        ["session_id", "session_index", "session_date", "_t"]
     ].shift(1)
     pairs = timeline.assign(
         from_session=col(previous, "session_id"),
         from_session_index=col(previous, "session_index"),
         from_date=col(previous, "session_date"),
-        interval_days=(col(timeline, "_when") - col(previous, "_when")).dt.days,
+        interval_days=col(timeline, "_t") - col(previous, "_t"),
+        interval_basis=col(timeline, "_basis"),
     ).rename(
         columns={
             "session_id": "to_session",
@@ -515,9 +552,21 @@ def summarize_index(
             "from_date",
             "to_date",
             "interval_days",
+            "interval_basis",
         ],
     ].reset_index(drop=True)
     intervals["interval_days"] = col(intervals, "interval_days").astype(int)
+    timed = rows(timeline, col(timeline, "_t").notna())
+    spans = timed.groupby("subject_id")["_t"].agg(["min", "max", "size"])
+    spans = spans[spans["size"] >= 2]
+    followup = spans["max"] - spans["min"]
+    label_bases = sorted(set(col(intervals, "interval_basis")) - {"date"})
+    label_unit = (
+        label_bases[0].removeprefix("label_").removesuffix("s")
+        if len(label_bases) == 1 and not (col(intervals, "interval_basis") == "date").any()
+        else ""
+    )
+    label_unit = label_unit if label_unit in LABEL_UNIT_DAYS else ""
     intervals["from_session_index"] = col(intervals, "from_session_index").astype("Int64")
 
     per_subject = sessions.groupby("subject_id").size()
@@ -571,11 +620,32 @@ def summarize_index(
             "interval_days_all_consecutive": None,
             "interval_days_first_to_second": None,
             "interval_days_by_session_pair": None,
+            "interval_days_excluding_zero": None,
+            "n_zero_intervals": None,
+            "followup_days_first_to_last": None,
+            "interval_basis": _counts(col(intervals, "interval_basis")),
+            "interval_label_unit": label_unit or None,
+            "interval_in_label_unit_all_consecutive": None,
+            "interval_in_label_unit_excluding_zero": None,
+            "followup_in_label_unit": None,
         }
     )
     if len(intervals):
         facts["intervals_available"] = True
-        facts["interval_days_all_consecutive"] = _describe(col(intervals, "interval_days"))
+        days = col(intervals, "interval_days")
+        positive = cast("pd.Series", days[days > 0])
+        facts["interval_days_all_consecutive"] = _describe(days)
+        facts["n_zero_intervals"] = int((days == 0).sum())
+        if (days > 0).any():
+            facts["interval_days_excluding_zero"] = _describe(positive)
+        if len(followup):
+            facts["followup_days_first_to_last"] = _describe(cast("pd.Series", followup))
+        if label_unit:
+            factor = LABEL_UNIT_DAYS[label_unit]
+            facts["interval_in_label_unit_all_consecutive"] = _describe(days / factor)
+            if (days > 0).any():
+                facts["interval_in_label_unit_excluding_zero"] = _describe(positive / factor)
+            facts["followup_in_label_unit"] = _describe(cast("pd.Series", followup / factor))
         first_pair = rows(
             intervals,
             (col(intervals, "from_session_index") == 1) & (col(intervals, "to_session_index") == 2),
@@ -592,12 +662,16 @@ def summarize_index(
         for label, values in intervals.groupby(pair_label, sort=True)["interval_days"]:
             by_pair[str(label)] = _describe(values)
         facts["interval_days_by_session_pair"] = by_pair
+        n_label = int(from_label.sum())
+        n_untimed = int(col(timeline, "_t").isna().sum())
         facts["interval_note"] = (
             "Intervals are between consecutive sessions of the same subject, in days."
+            + (_label_interval_note(intervals, n_label, label_unit) if n_label else "")
             + (
-                f" {n_sessions - n_dated} of {n_sessions} sessions have no usable date and "
-                "are left out."
-                if n_dated < n_sessions
+                f" {n_untimed} of {n_sessions} sessions have no usable date"
+                + (" or time in their label" if n_label else "")
+                + " and are left out."
+                if n_untimed
                 else ""
             )
         )
@@ -613,6 +687,7 @@ def summarize_index(
             notes.append(_date_sources_note(frame, n_dated, n_sessions))
         facts["interval_note"] = " ".join(notes)
 
+    n_label_timed = int(from_label.sum())
     undated = cast(
         "pd.DataFrame",
         rows(sessions, col(sessions, "session_date") == "")[
@@ -624,10 +699,25 @@ def summarize_index(
         for subject, session in zip(undated["subject_id"], undated["session_id"], strict=True)
     ]
     hint, hint_tables = _tables_hint(tables, collection)
+    label_sentence = (
+        f" {n_label_timed} of them are timed by their session labels "
+        f"(e.g. {_label_example(timeline)}), so their intervals are derived from the labels, "
+        "not from dates."
+        if n_label_timed
+        else ""
+    )
     if not len(undated):
         dates_note = f"All {n_sessions} sessions have a usable date."
     elif n_dated == 0:
-        dates_note = f"No dates in the image metadata ({n_sessions} sessions, none with a date)."
+        dates_note = (
+            f"No dates in the image metadata ({n_sessions} sessions, none with a date)."
+            + label_sentence
+        )
+    elif n_label_timed:
+        dates_note = (
+            f"{len(undated)} of {n_sessions} sessions have no date in their metadata."
+            + label_sentence
+        )
     else:
         shown = ", ".join(listed[:_MAX_LISTED]) + (
             f" and {len(listed) - _MAX_LISTED} more" if len(listed) > _MAX_LISTED else ""
@@ -643,10 +733,13 @@ def summarize_index(
         "subjects_total": int(col(frame, "subject_id").nunique()),
         "subjects_with_interval": int(col(intervals, "subject_id").nunique()),
         "n_intervals": len(intervals),
-        "note": " ".join(part for part in (dates_note, hint if len(undated) else "") if part),
+        "sessions_timed_by_label": n_label_timed,
+        "note": " ".join(
+            part for part in (dates_note, hint if len(undated) > n_label_timed else "") if part
+        ),
         "tables_that_may_hold_dates": hint_tables,
     }
-    if len(undated) and hint:
+    if len(undated) > n_label_timed and hint:
         facts["interval_note"] = f"{facts['interval_note']} {hint}"
     for key in (
         "required",
