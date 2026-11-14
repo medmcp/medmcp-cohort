@@ -395,7 +395,7 @@ class SummarizeDatasetResult(TypedDict):
 
 def summarize_dataset(
     index_path: Path,
-    require: list[str] | None = None,
+    require: list[str | list[str]] | None = None,
     collection: str | None = None,
     output_dir: Path | None = None,
 ) -> SummarizeDatasetResult:
@@ -420,7 +420,9 @@ def summarize_dataset(
             is used), or the ``series_index.csv`` written by ``index_dataset``.
         require: Optional. Sequences every session should have, e.g.
             ``["FLAIR", "T1+contrast"]``. Append ``+contrast`` for
-            contrast-enhanced, ``-contrast`` for explicitly unenhanced.
+            contrast-enhanced, ``-contrast`` for explicitly unenhanced. An inner
+            list is a set of alternatives: ``[["T2", "STIR"], "T1"]`` means
+            T2 or STIR, and T1.
         collection: Optional. Restrict to one collection when the folder holds
             several (names are in the ``collections`` of the index summary),
             e.g. ``"cross_sectional/raw"`` or just ``"cross_sectional"``.
@@ -540,7 +542,9 @@ class SeriesCriteria(TypedDict, total=False):
         collection: Keep only this collection, when the folder holds several.
         require_in_session: Keep only series from sessions that hold ALL of
             these, e.g. ``["T1+contrast", "FLAIR"]`` (``+contrast`` /
-            ``-contrast`` after the sequence).
+            ``-contrast`` after the sequence). An inner list holds alternatives,
+            any one of which is enough: ``[["T2", "STIR"], "T1"]`` keeps
+            sessions with a T1 and a T2 or a STIR.
         include_localizers: Keep localizers, scouts and topograms (excluded by
             default).
         include_masks: Keep segmentation masks and non-image objects such as
@@ -562,7 +566,7 @@ class SeriesCriteria(TypedDict, total=False):
     session_index: list[int]
     subjects: list[str]
     collection: str
-    require_in_session: list[str]
+    require_in_session: list[str | list[str]]
     include_localizers: bool
     include_masks: bool
     exclude_derived: bool
