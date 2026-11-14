@@ -4,9 +4,8 @@ ehrapy 0.14 removed its CSV/DataFrame readers, so this stack builds the AnnData
 container directly from pandas. Layout convention used throughout the stack:
 
 - ``.obs`` holds **every** input column at its original dtype — the source of
-  truth for grouping, filtering, Table 1, and association tests.
-- ``X`` holds the numeric subset as a float matrix — the feature space the
-  ehrapy/scanpy tools (QC, PCA, neighbours, clustering) operate on.
+  truth for filtering, merging and the exported CSV.
+- ``X`` holds the numeric subset as a float matrix (the AnnData feature space).
 - ``.var`` is indexed by the numeric feature names.
 
 Patients (or patient-visits) are observations. The object is serialised to

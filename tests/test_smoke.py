@@ -5,6 +5,20 @@ import pytest
 from medmcp_cohort import __version__
 from medmcp_cohort.server import mcp
 
+EXPECTED_TOOLS = {
+    "index_dataset",
+    "summarize_dataset",
+    "select_series",
+    "check_dataset",
+    "identify_body_regions",
+    "ingest_table",
+    "define_cohort",
+    "export_cohort",
+    "plan_batch",
+    "extract_lesion_volume",
+    "merge_biomarkers",
+}
+
 
 def test_version_is_string() -> None:
     """The package exposes a ``__version__`` string."""
@@ -20,8 +34,24 @@ async def test_server_has_tools() -> None:
 
 
 @pytest.mark.asyncio
+async def test_registers_exactly_the_dataset_and_cohort_tools() -> None:
+    """Selecting and assembling data only; every statistic is a medmcp-stats tool."""
+    names = sorted(tool.name for tool in await mcp.list_tools())
+    assert names == sorted(EXPECTED_TOOLS)
+
+
+@pytest.mark.asyncio
 async def test_statistics_tools_moved_to_stats() -> None:
-    """Group comparisons, correlations and plots are medmcp-stats tools, not cohort's."""
+    """Tests, models, tables and plots are medmcp-stats tools, not cohort's."""
     names = {tool.name for tool in await mcp.list_tools()}
-    assert {"ingest_table", "merge_biomarkers", "export_cohort", "regress"} <= names
-    assert not names & {"correlate", "correlate_many", "compare_groups", "plot"}
+    assert not names & {
+        "correlate",
+        "correlate_many",
+        "compare_groups",
+        "plot",
+        "qc_report",
+        "summarize_cohort",
+        "regress",
+        "survival",
+        "impute",
+    }

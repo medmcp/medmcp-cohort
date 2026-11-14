@@ -69,7 +69,9 @@ def ingest_table(
             "Report: n_subjects, the numeric_features and categorical_features lists, "
             "and the anndata_path.\n"
             "Do NOT display any subject identifiers or row-level values.\n"
-            "NEXT ACTION: ask the user which clinical score and which biomarker they want "
-            "to relate, then propose a correlation (Spearman for ordinal scores like EDSS)."
+            "NEXT ACTION: assemble the cohort (merge_biomarkers, define_cohort), then "
+            "export_cohort (no scans_dir); every statistic, table or figure is a "
+            "medmcp-stats tool on its clinical_path. A table that needs no merging or "
+            "selection can go to medmcp-stats directly."
         ),
     )

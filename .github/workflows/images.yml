@@ -88,7 +88,11 @@ jobs:
           print('registered tools:', names)
           for expected in ('ingest_table', 'merge_biomarkers', 'export_cohort'):
               assert expected in names, names
-          for moved in ('correlate', 'compare_groups', 'plot'):  # now in medmcp-stats
+          for expected in ('index_dataset', 'select_series', 'define_cohort'):
+              assert expected in names, names
+          # Every statistic, table and figure is a medmcp-stats tool.
+          for moved in ('correlate', 'compare_groups', 'plot', 'qc_report',
+                        'summarize_cohort', 'regress', 'survival', 'impute'):
               assert moved not in names, names
           "
       # Verify the discovery label parses and matches the package.

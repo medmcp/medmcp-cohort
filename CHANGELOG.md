@@ -7,7 +7,25 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Removed
+
+- `summarize_cohort`, `qc_report`, `regress`, `survival` and `impute`: moved to
+  medmcp-stats, so every statistic, table and figure is in one stack. They work
+  there on the CSV that `export_cohort` writes: `table_one` (Table 1),
+  `describe_table` (missingness and data quality, with skewness), `regress`
+  (mixed models take `subject`), `survival_analysis` (Kaplan-Meier; Cox with
+  `covariates` or `cox=True`) and `impute` (writes an imputed CSV). Their engine
+  code and tests went with them (history imported into medmcp-stats). The
+  non-binding ordinal/skew advisories of `qc_report` are replaced by
+  `describe_table`'s type and skewness columns and the advisories of stats'
+  `compare_groups` and `correlate`.
+
 ### Changed
+
+- The cohort-analysis and dataset-overview skills say which stack does what:
+  selecting and assembling data here, any test, model, table or figure in
+  medmcp-stats, with `export_cohort` as the hand-off. Tool results point to the
+  stats tools by name.
 
 - `correlate`, `correlate_many`, `compare_groups` and `plot` are no longer
   registered as tools: group comparisons, correlations and figures moved to

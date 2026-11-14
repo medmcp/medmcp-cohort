@@ -1,5 +1,12 @@
 # medmcp-cohort — function roadmap
 
+> **Historical.** Since November 2026 statistics live in one place: Table 1,
+> QC/missingness, correlations, group comparisons, regression, survival,
+> imputation and plots are medmcp-stats tools (`table_one`, `describe_table`,
+> `correlate`, `compare_groups`, `regress`, `survival_analysis`, `impute`,
+> `make_figure`). This stack selects and assembles the data. The list below is
+> kept as the record of what was built and validated here.
+
 The target use case: assemble a clinical cohort from tabular data (EDSS, age,
 demographics), stratify it by imaging-derived biomarkers (e.g. MS lesion volume),
 and test associations — developed on **fully-open** data, validated on

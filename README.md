@@ -1,8 +1,7 @@
 # medmcp-cohort
 
-An [MCP](https://modelcontextprotocol.io) stack for **clinical cohort assembly,
-imaging-biomarker stratification, and association analysis** in the
-[medmcp](https://github.com/medmcp) ecosystem. A local LLM plans and sequences the
+An [MCP](https://modelcontextprotocol.io) stack for **imaging datasets and clinical
+cohort assembly** in the [medmcp](https://github.com/medmcp) ecosystem. A local LLM plans and sequences the
 tools; every call is gated behind an explicit user approval.
 
 It indexes an imaging folder (DICOM, NIfTI, BIDS or a mix) into one table with a
@@ -10,7 +9,14 @@ row per series — subject, session and date, sequence, contrast, plane — so t
 "what is in this folder", "how far apart are the sessions" and "only the coronal
 ones" are answered by a tool, not by a script. It assembles a cohort from tabular clinical data (EDSS, age, demographics), folds
 in imaging-derived biomarkers (e.g. MS lesion volumes from segmentation masks),
-and tests associations — cross-sectional or longitudinal.
+selects patients by inclusion/exclusion criteria — cross-sectional or
+longitudinal — and exports the cohort as a CSV (and its imaging folders).
+
+It selects and assembles data; it does not test it. Every statistic, table and
+figure — Table 1, missingness report, comparisons, correlations, regression,
+survival, imputation, plots — is a tool of
+[medmcp-stats](https://github.com/medmcp/medmcp-stats), which reads the CSV that
+`export_cohort` writes.
 
 > [!WARNING]
 > Research software, **not licensed for clinical use**.
@@ -19,15 +25,14 @@ and tests associations — cross-sectional or longitudinal.
 
 ## Design
 
-- **ehrapy-first.** The cohort is an [AnnData](https://anndata.readthedocs.io)
+- **AnnData cohort.** The cohort is an [AnnData](https://anndata.readthedocs.io)
   `.h5ad` (patients/visits = observations) carried through the workspace between
-  stateless, approval-gated tool calls — so the analysis is replayable and the
-  provenance travels with the file. Numeric feature metrics, QC and survival lean
-  on [ehrapy](https://github.com/theislab/ehrapy) (Nature Medicine 2024).
-- **The user chooses the statistical test, never the tool.** `method`/`model` are
-  explicit parameters surfaced at the approval gate; tools attach a non-binding
-  `advisory` (e.g. "EDSS is ordinal → prefer Spearman") that informs without
-  overriding.
+  stateless, approval-gated tool calls — so the assembly is replayable and the
+  provenance travels with the file. `export_cohort` turns it into the CSV that
+  medmcp-stats reads.
+- **Statistics in one place.** Nothing here tests, models or plots; a tool that
+  computes a statistic from a table belongs in medmcp-stats, so there is one
+  place for each kind of answer.
 - **Subject ids are resolved from the data, not hardcoded.** Clinical `1` vs
   imaging `Patient-1` vs `sub-001_ses-02` vs `BraTS20_Training_001` are reconciled
   by inferring the extraction that yields a clean 1:1 match. Confident cases match
@@ -46,14 +51,14 @@ and tests associations — cross-sectional or longitudinal.
 | `check_dataset` | Find discrepancies from the index: names vs image headers, folder subject vs PatientID, session order and dates, sex/age across sessions, protocol outliers and drift, missing scans and sidecars, broken or duplicate series, NIfTI header vs sidecar → `discrepancies.csv` with severities. |
 | `ingest_table` | Read a CSV/TSV/XLSX (clinical scores, demographics) into an AnnData cohort; optional `session_col` for longitudinal data. |
 | `define_cohort` | Select a sub-cohort by inclusion/exclusion criteria (e.g. females 40–50) → filtered cohort + a CONSORT-style flow. |
-| `impute` | Fill missing numeric values (mean/median/most-frequent/KNN), reporting how many were filled. |
 | `export_cohort` | Materialize a cohort as a directory: filtered clinical CSV + the matching imaging folders (id-resolved). The CSV alone is the hand-off to medmcp-stats. |
-| `qc_report` | Per-variable missingness, types, ranges (ehrapy `qc_metrics`) + ordinal/skew advisories. |
-| `summarize_cohort` | Publication Table 1 via `tableone`, optionally stratified by a group. |
 | `extract_lesion_volume` | Voxel-spacing-aware lesion volume (mL) + lesion count from NIfTI masks; longitudinal via `session_pattern`. |
 | `merge_biomarkers` | Join a biomarker table onto the cohort by auto-resolved subject (and session) id; reports coverage + unmatched ids. |
-| `regress` | Multivariable regression (OLS, logistic, **ordinal** for EDSS, mixed-effects for longitudinal) → coefficient table. |
-| `survival` | Time-to-event: Kaplan-Meier (per group, log-rank) and Cox proportional hazards (lifelines). |
+| `plan_batch` | Plan a per-subject (and session) pipeline roll-out over the cohort: id-resolve each subject to its imaging folder, glob each input role, write a reviewable `batch_plan.csv`, flag missing or ambiguous rows. |
+
+`qc_report`, `summarize_cohort`, `regress`, `survival` and `impute` moved to
+medmcp-stats as `describe_table`, `table_one`, `regress`, `survival_analysis`
+(Cox with `covariates`) and `impute`, working on the exported CSV.
 
 ### Dataset index
 
@@ -202,20 +207,20 @@ select_series       index + criteria ─────────▶ selection_se
 
 ```text
 ingest_table        clinical.csv ─────────────▶ cohort.h5ad
-qc_report           cohort.h5ad  ─────────────▶ missingness + advisories
 extract_lesion_volume  masks/    ─────────────▶ lesion_volumes.csv
 merge_biomarkers    cohort + volumes ─────────▶ cohort_merged.h5ad  (shows id mapping)
-summarize_cohort    cohort_merged ────────────▶ Table 1
-export_cohort       cohort_merged ────────────▶ clinical.csv
-                    → medmcp-stats: compare_groups, correlate, make_figure
+define_cohort       cohort_merged + criteria ─▶ cohort.h5ad + CONSORT flow
+export_cohort       cohort ───────────────────▶ clinical.csv
+                    → medmcp-stats: describe_table, table_one, compare_groups,
+                      correlate, regress, survival_analysis, make_figure
 ```
 
-Group comparisons, correlations and figures live in
-[medmcp-stats](https://github.com/medmcp/medmcp-stats), which works on any table.
-The rule: a tool that needs to know what a patient, subject or visit is belongs
-here; a tool that works on any table of numbers belongs in stats. The engine
-functions behind the former `correlate`, `correlate_many`, `compare_groups` and
-`plot` tools remain for the validation scripts.
+The rule: selecting and assembling data (datasets, series, patients, merged
+biomarkers, counts and volumes from masks) belongs here; any test, model, table
+or figure belongs in [medmcp-stats](https://github.com/medmcp/medmcp-stats),
+which works on any table. The engine functions behind the former `correlate`,
+`correlate_many`, `compare_groups` and `plot` tools remain for the validation
+scripts.
 
 ### Hardware
 

@@ -1,7 +1,7 @@
 """Importable analysis engine for the cohort stack.
 
 The MCP tools in ``medmcp_cohort.tools`` are thin adapters over this package, so
-the cohort/statistics logic stays usable from plain Python (notebooks, tests,
+the dataset and cohort logic stays usable from plain Python (notebooks, tests,
 replay) without an MCP round-trip.
 
 Attributes are resolved lazily (PEP 562): importing this package binds no
@@ -50,20 +50,15 @@ if TYPE_CHECKING:
     from medmcp_cohort.engine.identifiers import resolve_id_mapping as resolve_id_mapping
     from medmcp_cohort.engine.imaging import extract_lesion_volumes as extract_lesion_volumes
     from medmcp_cohort.engine.imaging import lesion_volume_ml as lesion_volume_ml
-    from medmcp_cohort.engine.impute import impute_cohort as impute_cohort
     from medmcp_cohort.engine.merge import MergeReport as MergeReport
     from medmcp_cohort.engine.merge import merge_biomarker_table as merge_biomarker_table
     from medmcp_cohort.engine.plots import render_cohort_flow as render_cohort_flow
     from medmcp_cohort.engine.plots import render_cohort_plot as render_cohort_plot
-    from medmcp_cohort.engine.qc import cohort_qc as cohort_qc
-    from medmcp_cohort.engine.regression import fit_regression as fit_regression
     from medmcp_cohort.engine.series_rules import classify_contrast as classify_contrast
     from medmcp_cohort.engine.series_rules import classify_sequence as classify_sequence
     from medmcp_cohort.engine.stats import CorrelationResult as CorrelationResult
     from medmcp_cohort.engine.stats import correlate_variables as correlate_variables
     from medmcp_cohort.engine.stats import screen_correlations as screen_correlations
-    from medmcp_cohort.engine.summarize import cohort_table_one as cohort_table_one
-    from medmcp_cohort.engine.survival import fit_survival as fit_survival
 
 # Public name -> submodule providing it. Kept in sync with __all__ by a test, so a
 # new export cannot be added here and silently omitted (or vice versa).
@@ -78,17 +73,12 @@ _EXPORTS: dict[str, str] = {
     "build_series_index": "dataset_index",
     "classify_contrast": "series_rules",
     "classify_sequence": "series_rules",
-    "cohort_qc": "qc",
-    "cohort_table_one": "summarize",
     "compare_groups": "compare",
     "correlate_variables": "stats",
     "dataframe_to_anndata": "anndata_io",
     "export_cohort": "export",
     "extract_lesion_volumes": "imaging",
     "filter_cohort": "cohort",
-    "fit_regression": "regression",
-    "fit_survival": "survival",
-    "impute_cohort": "impute",
     "lesion_volume_ml": "imaging",
     "load_anndata": "anndata_io",
     "load_index": "dataset_query",
@@ -141,17 +131,12 @@ __all__ = [
     "build_series_index",
     "classify_contrast",
     "classify_sequence",
-    "cohort_qc",
-    "cohort_table_one",
     "compare_groups",
     "correlate_variables",
     "dataframe_to_anndata",
     "export_cohort",
     "extract_lesion_volumes",
     "filter_cohort",
-    "fit_regression",
-    "fit_survival",
-    "impute_cohort",
     "lesion_volume_ml",
     "load_anndata",
     "load_index",

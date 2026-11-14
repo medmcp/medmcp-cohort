@@ -117,7 +117,9 @@ def merge_biomarkers(
             "Even when coverage is 1.0, briefly confirm the sample_mapping looks right "
             "before analysing.\n"
             "Do not display row-level subject values.\n"
-            "NEXT ACTION: once the merge is confirmed, propose correlating a biomarker "
-            "with a clinical score (Spearman for ordinal scores like EDSS)."
+            "NEXT ACTION: once the merge is confirmed, export_cohort (no scans_dir) and "
+            "relate a biomarker to a clinical score with medmcp-stats on its "
+            "clinical_path (correlate, Spearman for ordinal scores like EDSS; regress to "
+            "adjust for confounders)."
         ),
     )
