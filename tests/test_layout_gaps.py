@@ -180,10 +180,18 @@ def test_shifted_early_timelines_are_kept(tmp_path: Path) -> None:
 
 
 def test_consistently_shifted_dataset_keeps_lone_dates(tmp_path: Path) -> None:
-    """When every date lies in 1930 or before, the whole dataset is shifted."""
-    _dicom_visits(tmp_path, {"P001": ["19120501"], "P002": ["19210303"]})
+    """All dates before 1931 and one subject with a timeline: lone dates are shifted too."""
+    _dicom_visits(tmp_path, {"P001": ["19120501", "19121101"], "P002": ["19210303"]})
     frame = build_series_index(tmp_path).frame
-    assert sorted(frame["session_date"]) == ["1912-05-01", "1921-03-03"]
+    assert sorted(set(frame["session_date"])) == ["1912-05-01", "1912-11-01", "1921-03-03"]
+
+
+def test_early_dates_without_any_timeline_stay_placeholders(tmp_path: Path) -> None:
+    """openneuro-ds003688: one dated visit per subject around 1900, no interval anywhere."""
+    _dicom_visits(tmp_path, {"P001": ["19120501"], "P002": ["18990623"]})
+    frame = build_series_index(tmp_path).frame
+    assert set(frame["session_date"]) == {""}
+    assert frame["problems"].str.contains("placeholder date").all()
 
 
 def test_lone_early_date_next_to_real_dates_is_a_placeholder(tmp_path: Path) -> None:
@@ -280,6 +288,22 @@ def test_real_id_with_two_birth_dates_is_split(tmp_path: Path) -> None:
     frame = build_series_index(root).frame
     assert sorted(set(frame["subject_id"])) == ["12345-p1", "12345-p2"]
     assert frame["problems"].str.contains("by PatientBirthDate").all()
+
+
+def test_one_named_person_with_jittered_birth_dates_stays_together(tmp_path: Path) -> None:
+    """MIDI-B: one id, one name, a different birth date per study: one person."""
+    root = tmp_path / "d"
+    for number, birth in enumerate(("19400219", "19451203")):
+        _person(
+            root,
+            f"s{number}",
+            "5878505398",
+            f"1.2.{number}",
+            "20200101",
+            PatientName="PAUL^KATHERINE",
+            PatientBirthDate=birth,
+        )
+    assert set(build_series_index(root).frame["subject_id"]) == {"5878505398"}
 
 
 def test_real_id_differing_only_in_sex_is_one_subject(tmp_path: Path) -> None:
@@ -925,6 +949,18 @@ def test_description_wins_over_a_contradicting_bids_suffix(tmp_path: Path) -> No
     assert "BIDS suffix _T1w says T1" in flair["problems"]
     assert frame.loc["sub-01_T1w.nii.gz"]["sequence"] == "T1"  # a vendor term does not override
     assert len(_kind(_findings(root, tmp_path), "sequence_name_vs_content")) == 1
+
+
+def test_field_map_named_after_its_sequence_stays_a_field_map(tmp_path: Path) -> None:
+    """``fmap/*_dir-PA_epi`` with a diffusion description (ds006169) is a field map."""
+    root = tmp_path / "bids"
+    _bids(root)
+    write_nifti(
+        root / "sub-01" / "fmap" / "sub-01_dir-PA_epi.nii.gz",
+        sidecar={"SeriesDescription": "SMS2_diff_b0_PA"},
+    )
+    frame = by_file_name(build_series_index(root).frame)
+    assert frame.loc["sub-01_dir-PA_epi.nii.gz"]["sequence"] == "fieldmap"
 
 
 def test_key_value_files_become_one_table(tmp_path: Path) -> None:
