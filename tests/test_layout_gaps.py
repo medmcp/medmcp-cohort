@@ -733,3 +733,115 @@ def test_invalid_scaling_and_zero_affine(tmp_path: Path) -> None:
     assert frame.loc["plain.nii.gz"]["problems"] == ""
     kinds = set(_findings(tmp_path / "d", tmp_path)["kind"])
     assert {"invalid_scaling", "degenerate_affine"} <= kinds
+
+
+# --------------------------------------------------------------------------- #
+# File names and formats from the second dataset batch
+# --------------------------------------------------------------------------- #
+
+
+def test_dicom_with_any_suffix_and_gzip_compressed(tmp_path: Path) -> None:
+    """``011-0001.img`` (DICM magic) and ``.dcm.gz`` instances are DICOM series."""
+    root = tmp_path / "d"
+    _t2(tmp_path / "a", n=3)
+    _t2(tmp_path / "b", n=3)
+    (root / "agfa").mkdir(parents=True)
+    (root / "gz").mkdir()
+    for number, path in enumerate(sorted((tmp_path / "a").iterdir())):
+        (root / "agfa" / f"011-{number:04d}.img").write_bytes(path.read_bytes())
+    for path in sorted((tmp_path / "b").iterdir()):
+        (root / "gz" / f"{path.stem}.dcm.gz").write_bytes(gzip.compress(path.read_bytes()))
+    frame = build_series_index(root).frame
+    assert sorted(by_file_name(frame).index) == ["agfa", "gz"]
+    assert set(frame["n_slices"]) == {3}
+    assert not frame["problems"].str.contains("damaged").any()
+
+
+def test_analyze_pair_is_not_dicom(tmp_path: Path) -> None:
+    """An ``.img`` next to an ``.hdr`` is Analyze: one row from the header, no DICOM."""
+    root = tmp_path / "d"
+    root.mkdir()
+    image = nib.AnalyzeImage(np.zeros((4, 4, 4), dtype=np.int16), np.diag([1.0, 1.0, 3.0, 1.0]))
+    nib.save(image, str(root / "brain.img"))
+    frame = build_series_index(root).frame
+    assert list(frame["input_kind"]) == ["analyze"]
+    assert frame.iloc[0]["n_slices"] == 4
+
+
+@pytest.mark.parametrize("name", ["DIRFILE", "DICOMDIR-bigEnd", "DICOMDIR-empty.dcm"])
+def test_media_directories_are_not_series(tmp_path: Path, name: str) -> None:
+    """A media directory is recognised by its SOP class, whatever its name."""
+    from pydicom.dataset import Dataset, FileMetaDataset
+    from pydicom.sequence import Sequence
+    from pydicom.uid import UID, ExplicitVRLittleEndian
+
+    root = tmp_path / "d"
+    _t2(root / "s", n=2)
+    meta = FileMetaDataset()
+    meta.MediaStorageSOPClassUID = UID("1.2.840.10008.1.3.10")
+    meta.MediaStorageSOPInstanceUID = UID("1.2.3")
+    meta.TransferSyntaxUID = ExplicitVRLittleEndian
+    ds = Dataset()
+    ds.file_meta = meta
+    ds.DirectoryRecordSequence = Sequence([])
+    ds.save_as(root / name, enforce_file_format=True)
+    build = build_series_index(root)
+    assert len(build.frame) == 1
+    assert not build.problems
+
+
+def test_unrelated_instances_without_series_uid_are_kept_apart(tmp_path: Path) -> None:
+    """No SeriesInstanceUID: a stack and a screenshot in one folder stay two rows."""
+    root = tmp_path / "d"
+    _t2(root / "s", n=3)
+    _t2(
+        tmp_path / "sc",
+        n=1,
+        description="Screen Save",
+        Modality="OT",
+        SOPClassUID="1.2.840.10008.5.1.4.1.1.7",
+    )
+    sc = next((tmp_path / "sc").iterdir())
+    (root / "s" / "screen.dcm").write_bytes(sc.read_bytes())
+    for path in (root / "s").iterdir():
+        ds = pydicom.dcmread(path)
+        del ds.SeriesInstanceUID
+        ds.save_as(path)
+    frame = build_series_index(root).frame
+    assert sorted(frame["n_slices"]) == [1, 3]
+    assert frame["problems"].str.contains("no SeriesInstanceUID").all()
+    assert len(_kind(_findings(root, tmp_path), "missing_series_uid")) == 2
+
+
+def test_other_formats_are_read_or_reported(tmp_path: Path) -> None:
+    """MGH is indexed from its header, CIFTI is a non-image row, the rest are listed."""
+    root = tmp_path / "d" / "P001" / "visit1"
+    root.mkdir(parents=True)
+    mgh = nib.MGHImage(cast("Any", np.zeros((4, 4, 4), dtype=np.float32)), np.eye(4))
+    nib.save(mgh, str(root / "T1.mgz"))
+    write_nifti(root / "curv.dscalar.nii")
+    (root / "T2+orig.HEAD").write_text("x")
+    (root / "T2+orig.BRIK").write_bytes(bytes(8))
+    (root / "dwi.mif").write_text("mrtrix image\n")
+    np.save(root / "x.npy", np.zeros(2))
+    build = build_series_index(tmp_path / "d")
+    frame = by_file_name(build.frame)
+    assert frame.loc["T1.mgz"]["input_kind"] == "mgh"
+    cifti = frame.loc["curv.dscalar.nii"]
+    assert (cifti["input_kind"], cifti["object_kind"]) == ("cifti", "non_image")
+    assert "CIFTI-2 grayordinate data" in cifti["problems"]
+    unsupported = sorted(
+        Path(p.path).name for p in build.problems if p.kind == "unsupported_image_format"
+    )
+    assert unsupported == ["T2+orig.HEAD", "dwi.mif", "x.npy"]
+    assert not [p for p in build.problems if p.kind == "unreadable_nifti"]
+
+
+def test_body_part_examined_is_not_a_date_column(tmp_path: Path) -> None:
+    """IDC manifests: ``BodyPartExamined`` holds 'exam' but no date."""
+    from medmcp_cohort.engine.table_inventory import describe_table
+
+    path = tmp_path / "manifest.csv"
+    path.write_text("PatientID,BodyPartExamined,ExamDate\nP1,BREAST,2020-01-01\n")
+    info = describe_table(path, tmp_path)
+    assert info.date_columns == ["ExamDate"]
