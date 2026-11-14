@@ -22,6 +22,7 @@ from medmcp_cohort.tools.dataset import (
     summarize_dataset,
 )
 from medmcp_cohort.tools.export import export_cohort
+from medmcp_cohort.tools.flow import flow_diagram
 from medmcp_cohort.tools.imaging import extract_lesion_volume
 from medmcp_cohort.tools.ingest import ingest_table
 from medmcp_cohort.tools.merge import merge_biomarkers
@@ -46,6 +47,7 @@ mcp.add_tool(identify_body_regions, annotations=_DATASET_TOOL)
 mcp.add_tool(ingest_table)
 mcp.add_tool(define_cohort)
 mcp.add_tool(export_cohort)
+mcp.add_tool(flow_diagram, annotations=_DATASET_TOOL)
 mcp.add_tool(plan_batch)
 mcp.add_tool(extract_lesion_volume)
 mcp.add_tool(merge_biomarkers)

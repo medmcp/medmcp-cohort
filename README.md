@@ -51,6 +51,7 @@ survival, imputation, plots — is a tool of
 | `check_dataset` | Find discrepancies from the index: names vs image headers, folder subject vs PatientID, session order and dates, sex/age across sessions, protocol outliers and drift, missing scans and sidecars, broken or duplicate series, NIfTI header vs sidecar → `discrepancies.csv` with severities. |
 | `ingest_table` | Read a CSV/TSV/XLSX (clinical scores, demographics) into an AnnData cohort; optional `session_col` for longitudinal data. |
 | `define_cohort` | Select a sub-cohort by inclusion/exclusion criteria (e.g. females 40–50) → filtered cohort + a CONSORT-style flow. |
+| `flow_diagram` | Participant flow diagram (CONSORT-style: main boxes down, exclusion boxes to the side) for CONSORT / STARD / STROBE / CLAIM, chained from the files the selection tools wrote: the `select_series` flow, exclusion lists (subject / session / series + reason, e.g. failed QC or failed segmentation), chosen `check_dataset` findings and a `define_cohort` flow. Counts per box in subjects, sessions and series, all computed from those files → PNG + SVG + PDF + `<name>_counts.csv` (per step and reason). |
 | `export_cohort` | Materialize a cohort as a directory: filtered clinical CSV + the matching imaging folders (id-resolved). The CSV alone is the hand-off to medmcp-stats. |
 | `extract_lesion_volume` | Voxel-spacing-aware lesion volume (mL) + lesion count from NIfTI masks; longitudinal via `session_pattern`. |
 | `merge_biomarkers` | Join a biomarker table onto the cohort by auto-resolved subject (and session) id; reports coverage + unmatched ids. |
@@ -73,7 +74,8 @@ medmcp-stats as `describe_table`, `table_one`, `regress`, `survival_analysis`
 
 `check_dataset` adds `discrepancies.csv` (see below). `summarize_dataset` adds `sessions.csv`, `availability.csv`,
 `session_intervals.csv`, `sessions_without_date.csv` and `missing_required.csv`; `select_series` adds
-`<name>_series.csv` and `<name>_criteria.json`. Both accept the dataset folder in
+`<name>_series.csv` and `<name>_criteria.json` (the criteria as applied and the
+per-criterion flow, which `flow_diagram` reads). Both accept the dataset folder in
 place of the index path. `.medmcp/` and other hidden folders are never indexed.
 
 **Columns of `series_index.csv`** (stable names): `dataset`, `collection`, `subject_id`,
@@ -203,13 +205,14 @@ How the labels are derived:
 index_dataset       folder/ ──────────────────▶ .medmcp/series_index.csv + dataset_summary.json
 summarize_dataset   index  ───────────────────▶ sessions, availability, intervals
 select_series       index + criteria ─────────▶ selection_series.csv (manifest)
+flow_diagram        selection + exclusions ───▶ flow_diagram.png/.svg/.pdf + counts CSV
 ```
 
 ```text
 ingest_table        clinical.csv ─────────────▶ cohort.h5ad
 extract_lesion_volume  masks/    ─────────────▶ lesion_volumes.csv
 merge_biomarkers    cohort + volumes ─────────▶ cohort_merged.h5ad  (shows id mapping)
-define_cohort       cohort_merged + criteria ─▶ cohort.h5ad + CONSORT flow
+define_cohort       cohort_merged + criteria ─▶ cohort.h5ad + CONSORT flow (+ cohort_flow.json)
 export_cohort       cohort ───────────────────▶ clinical.csv
                     → medmcp-stats: describe_table, table_one, compare_groups,
                       correlate, regress, survival_analysis, make_figure
@@ -218,7 +221,9 @@ export_cohort       cohort ─────────────────�
 The rule: selecting and assembling data (datasets, series, patients, merged
 biomarkers, counts and volumes from masks) belongs here; any test, model, table
 or figure belongs in [medmcp-stats](https://github.com/medmcp/medmcp-stats),
-which works on any table. The engine functions behind the former `correlate`,
+which works on any table. The participant flow diagram is the exception: it
+draws the selection's own bookkeeping (who was excluded where, and why), so it
+stays with the tools that wrote it. The engine functions behind the former `correlate`,
 `correlate_many`, `compare_groups` and `plot` tools remain for the validation
 scripts.
 

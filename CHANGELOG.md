@@ -29,6 +29,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- `select_series` also writes its per-criterion flow into `<name>_criteria.json`;
+  `flow_diagram` recomputes it from the index for older files.
+
+- `define_cohort` also writes `<name>_flow.json` (`flow_path`): each
+  criterion's count and the subject (and session) ids it excluded.
+
 - The cohort-analysis and dataset-overview skills say which stack does what:
   selecting and assembling data here, any test, model, table or figure in
   medmcp-stats, with `export_cohort` as the hand-off. Tool results point to the
@@ -44,6 +50,21 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- `flow_diagram`: the participant flow diagram that CONSORT 2025, STARD 2015,
+  STROBE and CLAIM ask for, with the imaging exclusions that never reached
+  `define_cohort`'s flow. It chains, in the order given, the `select_series`
+  flow (all series → localizers → plane / sequence → same-session
+  requirement), exclusion lists the user exports (subject / session / series
+  UID or path + reason: failed QC, failed segmentation), the `check_dataset`
+  findings of the kinds the user chose, and a `define_cohort` flow (ids matched
+  to the imaging subjects as `merge_biomarkers` does). Each step is counted
+  against what the previous steps left, in subjects, sessions and series; a
+  unit listed under several reasons counts under the first. Writes PNG, SVG and
+  PDF (matplotlib, CONSORT layout: main boxes down, exclusion boxes to the
+  side, source file tags) and `<name>_counts.csv` per step and reason; the
+  result carries the counts and the source of every box. Exclusion rows that
+  match nothing still in the flow are reported, not counted. No STARD layout:
+  its index-test branches need test results no source records.
 - `identify_body_regions`: which body region each series shows, from its pixels (BiomedCLIP,
   MIT, zero-shot on 1–3 slices, CPU, offline). Kept only at ≥ 0.8 confidence (95 % right on
   159 open-data series); otherwise "unsure". `check_dataset` then reports series whose

@@ -14,6 +14,7 @@ EXPECTED_TOOLS = {
     "ingest_table",
     "define_cohort",
     "export_cohort",
+    "flow_diagram",
     "plan_batch",
     "extract_lesion_volume",
     "merge_biomarkers",

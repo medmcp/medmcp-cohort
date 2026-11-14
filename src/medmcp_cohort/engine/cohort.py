@@ -7,7 +7,7 @@ count after each criterion (the inclusion/exclusion flow).
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Literal, cast
 
 import anndata as ad
@@ -18,10 +18,11 @@ FilterOp = Literal["==", "!=", ">", ">=", "<", "<=", "in", "between"]
 
 @dataclass(frozen=True)
 class FilterStep:
-    """One inclusion/exclusion step: a human description and the surviving count."""
+    """One inclusion/exclusion step: a description, the surviving count, who it removed."""
 
     description: str
     n_remaining: int
+    excluded: tuple[str, ...] = field(default=())
 
 
 def _mask_for(obs: pd.DataFrame, variable: str, op: FilterOp, value: object) -> pd.Series:
@@ -82,6 +83,47 @@ def filter_cohort(
         variable = str(criterion["variable"])
         op = cast("FilterOp", criterion["op"])
         value = criterion["value"]
+        before = mask.copy()
         mask &= _mask_for(obs, variable, op, value)
-        steps.append(FilterStep(f"{variable} {op} {value!r}", int(mask.sum())))
+        removed = tuple(str(name) for name in obs.index[(before & ~mask).to_numpy()])
+        steps.append(FilterStep(f"{variable} {op} {value!r}", int(mask.sum()), removed))
     return adata[mask.to_numpy()].copy(), steps
+
+
+def cohort_flow_record(adata: ad.AnnData, steps: list[FilterStep]) -> dict[str, object]:
+    """The flow of :func:`filter_cohort` as JSON-ready data, with ids per step.
+
+    Observations are written as ``[subject, session]`` pairs (session empty for a
+    cross-sectional cohort), so ``flow_diagram`` can match them to the subjects
+    and sessions of an imaging selection.
+
+    Args:
+        adata: The cohort before filtering.
+        steps: The steps :func:`filter_cohort` returned for it.
+
+    Returns:
+        ``{"unit", "initial", "steps": [{"criterion", "n_remaining", "excluded"}]}``.
+    """
+    obs = cast("pd.DataFrame", adata.obs)
+    subject_col = adata.uns.get("subject_col")
+    session_col = adata.uns.get("session_col")
+    names = [str(name) for name in obs.index]
+    if subject_col in obs.columns and session_col in obs.columns:
+        subjects = obs[subject_col].astype(str).tolist()
+        sessions = obs[session_col].astype(str).tolist()
+        unit = "subject-sessions"
+    else:
+        subjects, sessions, unit = names, [""] * len(names), "subjects"
+    pair = {name: [s, t] for name, s, t in zip(names, subjects, sessions, strict=True)}
+    return {
+        "unit": unit,
+        "initial": [pair[name] for name in names],
+        "steps": [
+            {
+                "criterion": step.description,
+                "n_remaining": step.n_remaining,
+                "excluded": [pair[name] for name in step.excluded],
+            }
+            for step in steps
+        ],
+    }
