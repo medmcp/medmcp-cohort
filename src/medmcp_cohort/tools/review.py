@@ -61,6 +61,12 @@ class ReviewSelectionResult(TypedDict):
         counts: Review rows per status (ok, only_derived, needs_decision,
             multiple_stations, missing).
         counts_by_role: The same, per role.
+        set_aside: Subject-sessions of the scope that get no rows: ``no cross-sectional
+            imaging`` (radiographs only; not missing an MR or CT role) and
+            ``repository copy`` (every image series also stored in another session,
+            e.g. ``Ref/`` conversions next to ``In/`` DICOM; counted once there).
+            Truncated.
+        n_set_aside: How many per kind (``no_cross_sectional``, ``repository_copy``).
         needs_decision: The needs_decision and multiple_stations rows the person
             must decide (truncated).
         session_note: How the index groups series into sessions.
@@ -80,6 +86,8 @@ class ReviewSelectionResult(TypedDict):
     n_subject_sessions: int
     counts: dict[str, int]
     counts_by_role: dict[str, dict[str, int]]
+    set_aside: list[str]
+    n_set_aside: dict[str, int]
     needs_decision: list[ReviewRowBrief]
     session_note: str
     review_table_markdown: str
@@ -190,6 +198,25 @@ def review_selection(
         f"{counts['needs_decision']} need a decision, "
         f"{counts['multiple_stations']} with several stations, {counts['missing']} missing."
     )
+    aside = review.counts_set_aside()
+    aside_parts = [
+        f"{aside['no_cross_sectional']} without cross-sectional imaging (radiographs only, "
+        "not counted as missing)"
+        if aside["no_cross_sectional"]
+        else "",
+        f"{aside['repository_copy']} that only hold copies of series stored in other "
+        "sessions (repository copies, counted once)"
+        if aside["repository_copy"]
+        else "",
+    ]
+    if any(aside_parts):
+        sentence += " Set aside: " + "; ".join(p for p in aside_parts if p) + "."
+    aside_lines = [
+        f"{item.unit[1]} {item.unit[2]}"
+        + (f" ({item.unit[0]})" if item.unit[0] not in ("", ".") else "")
+        + f": {_short(item.reason, 300)}"
+        for item in review.set_aside[:_MAX_LISTED]
+    ]
     notes = [role.note for role in review.roles if role.note]
     return ReviewSelectionResult(
         summary=sentence,
@@ -204,6 +231,8 @@ def review_selection(
         n_subject_sessions=len(units),
         counts=counts,
         counts_by_role=review.counts_by_role(),
+        set_aside=aside_lines,
+        n_set_aside=aside,
         needs_decision=briefs,
         session_note=SESSION_NOTE,
         review_table_markdown=markdown_table(shown, _MAX_TABLE_ROWS),
@@ -223,7 +252,14 @@ def review_selection(
             "If only_derived is not 0, say that those picks are reformats or processed "
             "copies (nothing original exists) and ask whether that is acceptable; exclude "
             "them by override if not.\n"
-            "Say that missing rows (no series for a role) leave that subject-session out of "
+            + (
+                "Name the set_aside sessions briefly: radiograph-only sessions are not "
+                "missing the role, they hold no cross-sectional imaging; repository copies "
+                "are the same series stored twice and are counted once under the original.\n"
+                if review.set_aside
+                else ""
+            )
+            + "Say that missing rows (no series for a role) leave that subject-session out of "
             "the roll-out unless the user picks a series for them.\n"
             "STOP HERE: end your turn after showing the table and asking. Do not call "
             "confirm_selection in this turn. NEXT ACTION, after the user replies: call "
