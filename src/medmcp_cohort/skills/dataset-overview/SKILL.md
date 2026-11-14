@@ -88,6 +88,16 @@ select_series(index_path="/data/study",
               criteria={"require_in_session": ["T1+contrast", "FLAIR"]})
 ```
 
+Alternatives: an inner list in `require_in_session` (and in
+`summarize_dataset(require=...)`) is satisfied by any one of its sequences.
+"T1 and a fluid-sensitive sequence (T2 or STIR)" is one call, never two
+selections combined by hand:
+
+```
+select_series(index_path="/data/study",
+              criteria={"require_in_session": [["T2", "STIR"], "T1"]})
+```
+
 Other criteria: `sequence`, `contrast` (`"yes"`/`"no"`), `modality`, `is_3d`,
 `min_slice_thickness_mm` / `max_slice_thickness_mm`, `session_index` (1 = first
 session), `subjects`, `collection`, `include_localizers`, `include_masks`,

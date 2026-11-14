@@ -200,17 +200,66 @@ def parse_requirement(text: str) -> tuple[str, str | None]:
     return label, contrast
 
 
+#: One requirement: any of these (sequence, contrast) pairs satisfies it.
+Requirement = list[tuple[str, str | None]]
+_ALTERNATIVES = re.compile(r"\s*\|\s*|\s+or\s+", re.IGNORECASE)
+
+
+def parse_requirement_group(item: object) -> Requirement:
+    """Parse one requirement that alternatives may satisfy.
+
+    ``"FLAIR"`` is one sequence; ``["T2", "STIR"]``, ``"T2|STIR"`` and
+    ``"T2 or STIR"`` are satisfied by either sequence. Each alternative uses the
+    notation of :func:`parse_requirement` (``"T1+contrast"``).
+
+    Args:
+        item: A string or a list of strings.
+
+    Returns:
+        The alternatives as ``(sequence, contrast)`` pairs.
+
+    Raises:
+        ValueError: On an empty requirement or an unknown sequence.
+    """
+    if isinstance(item, (list, tuple)):
+        parts = [str(part) for part in cast("Sequence[object]", item)]
+    else:
+        parts = _ALTERNATIVES.split(str(item).strip())
+    parts = [part.strip() for part in parts if part.strip()]
+    if not parts:
+        raise ValueError(
+            f"empty requirement {item!r}: name a sequence, e.g. 'FLAIR', or alternatives "
+            "as a list, e.g. ['T2', 'STIR']"
+        )
+    return [parse_requirement(part) for part in parts]
+
+
 def _requirement_label(sequence: str, contrast: str | None) -> str:
     return sequence + {"yes": "+contrast", "no": "-contrast", None: ""}[contrast]
 
 
+def requirement_text(group: Requirement) -> str:
+    """``T2 or STIR`` for alternatives, ``T1+contrast`` for a single sequence."""
+    return " or ".join(_requirement_label(*item) for item in group)
+
+
+def _canonical_requirement(group: Requirement) -> str | list[str]:
+    """A requirement as stored in the criteria: a string, or a list of alternatives."""
+    labels = list(dict.fromkeys(_requirement_label(*item) for item in group))
+    return labels[0] if len(labels) == 1 else labels
+
+
 def _requirement_mask(
-    frame: pd.DataFrame, sequence: str, contrast: str | None, *, count_unknown: bool = False
+    frame: pd.DataFrame, group: Requirement, *, count_unknown: bool = False
 ) -> pd.Series:
-    mask = col(frame, "sequence") == sequence
-    if contrast is not None:
-        allowed = [contrast, "unknown"] if count_unknown else [contrast]
-        mask &= col(frame, "contrast").isin(allowed)
+    """Rows satisfying any alternative of *group*."""
+    mask = pd.Series(False, index=frame.index)
+    for sequence, contrast in group:
+        match = col(frame, "sequence") == sequence
+        if contrast is not None:
+            allowed = [contrast, "unknown"] if count_unknown else [contrast]
+            match &= col(frame, "contrast").isin(allowed)
+        mask |= match
     return mask
 
 
@@ -378,7 +427,7 @@ def _tables_hint(tables: pd.DataFrame | None, collection: str | None) -> tuple[s
 
 def summarize_index(
     frame: pd.DataFrame,
-    require: Sequence[str] = (),
+    require: Sequence[str | Sequence[str]] = (),
     *,
     tables: pd.DataFrame | None = None,
     collection: str | None = None,
@@ -388,7 +437,8 @@ def summarize_index(
     Args:
         frame: The index from :func:`load_index`.
         require: Sequences every session should hold, e.g.
-            ``["FLAIR", "T1+contrast"]``.
+            ``["FLAIR", "T1+contrast"]``; an inner list holds alternatives
+            (``[["T2", "STIR"], "T1"]``: T2 or STIR, and T1).
         tables: The table inventory from :func:`load_tables`, used to point at
             clinical tables when the images carry no dates.
         collection: Restrict the summary to one collection of the folder.
@@ -399,7 +449,7 @@ def summarize_index(
     Raises:
         ValueError: If a requirement names an unknown sequence.
     """
-    requirements = [parse_requirement(item) for item in require]
+    requirements = [parse_requirement_group(item) for item in require]
     all_collections = collection_breakdown(frame)
     frame = filter_collection(frame, collection)
     assigned = rows(frame, col(frame, "session_id") != "").copy()
@@ -607,9 +657,9 @@ def summarize_index(
     missing_rows: list[dict[str, object]] = []
     if requirements:
         session_key = _session_keys(assigned)
-        labels = [_requirement_label(*item) for item in requirements]
+        labels = [requirement_text(item) for item in requirements]
         present = {
-            label: set(session_key[_requirement_mask(assigned, *item)])
+            label: set(session_key[_requirement_mask(assigned, item)])
             for label, item in zip(labels, requirements, strict=True)
         }
         complete: set[str] = set.intersection(*present.values()) if present else set()
@@ -749,7 +799,8 @@ def validate_criteria(criteria: Mapping[str, object]) -> dict[str, Any]:
             clean[key] = value
         elif key == "require_in_session":
             clean[key] = [
-                _requirement_label(*parse_requirement(str(item))) for item in _as_list(value, key)
+                _canonical_requirement(parse_requirement_group(item))
+                for item in _as_list(value, key)
             ]
         elif key == "unknown_policy":
             if not isinstance(value, Mapping):
@@ -916,12 +967,12 @@ def _run_selection(
     lenient_sessions: int | None = None
     if criteria.get("require_in_session"):
         count_unknown = policy.get("contrast", "exclude") == "include"
-        requirements = [parse_requirement(item) for item in criteria["require_in_session"]]
+        requirements = [parse_requirement_group(item) for item in criteria["require_in_session"]]
         pool_keys = _session_keys(pool)
 
         def complete(*, lenient: bool) -> set[str]:
             sets = [
-                set(pool_keys[_requirement_mask(pool, *item, count_unknown=lenient)])
+                set(pool_keys[_requirement_mask(pool, item, count_unknown=lenient)])
                 for item in requirements
             ]
             return set.intersection(*sets)
@@ -934,7 +985,11 @@ def _run_selection(
             _session_keys(current).isin(list(qualifying)) & (col(current, "session_id") != ""),
         )
         record(
-            f"session holds all of {_listed(criteria['require_in_session'])}"
+            "session holds all of "
+            + ", ".join(
+                f"({requirement_text(item)})" if len(item) > 1 else requirement_text(item)
+                for item in requirements
+            )
             + (" (unknown contrast counted)" if count_unknown else ""),
             kept,
         )
