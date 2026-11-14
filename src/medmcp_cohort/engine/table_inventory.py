@@ -13,11 +13,12 @@ row above the header and two-row headers are tolerated.
 from __future__ import annotations
 
 import csv
+import json
 import re
 from collections.abc import Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Final
+from typing import Any, Final, cast
 
 #: At most this many tables are described; further ones are only counted.
 MAX_TABLES: Final = 40
@@ -39,7 +40,7 @@ _ROLE_PATTERNS: Final[dict[str, re.Pattern[str]]] = {
     "subject": re.compile(
         r"^(?:id|ids|pid|mrn|subject|subjects|sub|patient|patienten|pat|participant|proband|"
         r"case|name)(?:$|[ _-]?(?:id|nr|no|number|code|name)$)|subject[ _-]?id|patient[ _-]?id|"
-        r"participant[ _-]?id",
+        r"participant[ _-]?id|^bids[ _-]?(?:id|subject|participant)$",
         re.IGNORECASE,
     ),
     "date": re.compile(
@@ -51,7 +52,7 @@ _ROLE_PATTERNS: Final[dict[str, re.Pattern[str]]] = {
         r"days?(?![a-z])|tage?(?![a-z])|interval|intervall|months?(?![a-z])|monate?(?![a-z])|"
         r"weeks?(?![a-z])|wochen?(?![a-z])|years?(?![a-z])|jahre?(?![a-z])|duration|dauer|"
         r"since|between|follow[ _-]?up|(?<![a-z])fu(?![a-z])|(?<![a-z])age(?![a-z])|"
-        r"(?<![a-z])alter(?![a-z])|time|zeit|delay|onset",
+        r"(?<![a-z])alter(?![a-z])|time|zeit|delay(?!ed)|onset",
         re.IGNORECASE,
     ),
     "session": re.compile(
@@ -366,6 +367,67 @@ def collect_key_values(paths: Sequence[Path], root: Path) -> dict[str, list[dict
         record = {"subject": path.parent.name, "path": str(path.relative_to(root)), **pairs}
         groups.setdefault(path.name, []).append(record)
     return groups
+
+
+#: A JSON clinical table larger than this is not read.
+_MAX_JSON_TABLE_BYTES: Final = 20 * 1024 * 1024
+
+
+def _flatten(record: dict[str, Any], prefix: str = "") -> dict[str, str]:
+    """One level of columns from a nested JSON record: ``comorbidities.copd``."""
+    out: dict[str, str] = {}
+    for key, value in record.items():
+        name = f"{prefix}{key}"
+        if isinstance(value, dict):
+            out.update(_flatten(cast("dict[str, Any]", value), f"{name}."))
+        elif isinstance(value, list):
+            out[name] = json.dumps(value, ensure_ascii=False)
+        else:
+            out[name] = "" if value is None else str(value)
+    return out
+
+
+def read_json_records(path: Path) -> list[dict[str, str]] | None:
+    """The records of a JSON clinical table (a list of 2+ objects), or None.
+
+    KiTS23 keeps its clinical data in ``kits23.json``: one object per case,
+    some fields nested. Nested objects become ``parent.child`` columns, lists
+    stay JSON text. Anything else (a sidecar, a config object) is None.
+    """
+    try:
+        if path.stat().st_size > _MAX_JSON_TABLE_BYTES:
+            return None
+        with path.open("rb") as handle:
+            if handle.read(64).lstrip()[:1] != b"[":
+                return None
+        loaded = json.loads(path.read_text(encoding="utf-8-sig"))
+    except (OSError, UnicodeDecodeError, ValueError):
+        return None
+    if not isinstance(loaded, list) or len(cast("list[Any]", loaded)) < 2:
+        return None
+    items = cast("list[Any]", loaded)
+    if not all(isinstance(item, dict) for item in items):
+        return None
+    return [_flatten(cast("dict[str, Any]", item)) for item in items]
+
+
+def json_table_csv_name(path: Path, root: Path) -> str:
+    """File name of the flattened copy of the JSON table at *path*."""
+    relative = str(path.relative_to(root)).rsplit(".", 1)[0]
+    stem = re.sub(r"[^A-Za-z0-9]+", "_", relative).strip("_") or "table"
+    return f"json_table_{stem}.csv"
+
+
+def describe_json_records(
+    path: Path, root: Path, records: Sequence[dict[str, str]], csv_name: str
+) -> TableInfo:
+    """A :class:`TableInfo` for a JSON clinical table flattened into *csv_name*."""
+    info = describe_key_values(path.name, records, csv_name)
+    info.note = (
+        f"JSON table '{path.relative_to(root)}': {len(records)} records, flattened into "
+        f"{csv_name} (nested fields as parent.child columns)"
+    )
+    return info
 
 
 def describe_key_values(name: str, records: Sequence[dict[str, str]], csv_name: str) -> TableInfo:

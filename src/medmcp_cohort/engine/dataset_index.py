@@ -17,6 +17,7 @@ full read finds (a bad gzip CRC, NaN voxels) is left to the opt-in deep check of
 from __future__ import annotations
 
 import csv
+import glob
 import gzip
 import json
 import os
@@ -52,14 +53,18 @@ from medmcp_cohort.engine.series_rules import (
 )
 from medmcp_cohort.engine.table_inventory import (
     KEY_VALUE_SUFFIXES,
+    MAX_TABLES,
     TableInfo,
     collect_key_values,
+    describe_json_records,
     describe_key_values,
     describe_visit_table,
     inventory_tables,
     is_bids_visit_table,
     is_inventory_candidate,
+    json_table_csv_name,
     key_value_csv_name,
+    read_json_records,
 )
 from medmcp_cohort.engine.volume_header import (
     is_volume_file,
@@ -227,7 +232,8 @@ _SCANOGRAM_GAP: Final = 2.0
 _DERIVED_MODALITIES: Final = frozenset({"SEG", "RTSTRUCT", "SR", "PR", "KO"})
 _MASK_MODALITIES: Final = frozenset({"SEG", "RTSTRUCT"})
 _NON_IMAGE_MODALITIES: Final = frozenset(
-    {"SR", "PR", "KO", "DOC", "REG", "RTPLAN", "RTDOSE", "RTRECORD", "PLAN", "AU", "ECG"}
+    # M3D: 3D models (Encapsulated STL / OBJ / MTL) for printing, no pixel data.
+    {"SR", "PR", "KO", "DOC", "REG", "RTPLAN", "RTDOSE", "RTRECORD", "PLAN", "AU", "ECG", "M3D"}
 )
 _SECONDARY_CAPTURE_UID: Final = "1.2.840.10008.5.1.4.1.1.7"
 _NON_IMAGE_NAME = re.compile(
@@ -429,6 +435,8 @@ _FAST_TAGS: Final = [
     "PixelData",
     "FloatPixelData",
     "DoubleFloatPixelData",
+    # Per-instance visit dates: one UID over several dates is noted.
+    *DICOM_DATE_TAGS,
 ]
 #: Values longer than this many bytes are not read, only located (PixelData).
 _DEFER_BYTES: Final = 512
@@ -532,6 +540,7 @@ class _Walk:
     json_files: list[Path] = field(default_factory=lambda: [])
     tsv_files: list[Path] = field(default_factory=lambda: [])
     session_dirs: list[Path] = field(default_factory=lambda: [])
+    pictures: list[Path] = field(default_factory=lambda: [])
     problems: list[Problem] = field(default_factory=lambda: [])
     newest: float = 0.0
     n_files: int = 0
@@ -865,6 +874,34 @@ def _other_image_format(path: Path) -> str:
     return kind
 
 
+#: Picture files: never indexed, but a folder of them can be a mask slice stack.
+_PICTURE_SUFFIXES: Final = (".png", ".bmp", ".tif", ".tiff")
+#: A folder whose name says it holds masks (CHAOS ``Ground/``) ...
+_MASK_FOLDER = re.compile(r"ground|truth|gt|masks?|labels?|seg\w*|annotations?", re.IGNORECASE)
+#: ... or picture names that do (``liver_GT_233.png``).
+_MASK_PICTURE = re.compile(r"(?<![a-z])(?:gt|mask|label|seg)(?![a-z])", re.IGNORECASE)
+
+
+def mask_slice_stacks(pictures: Sequence[Path]) -> dict[Path, int]:
+    """Folders holding a mask as a stack of 2D pictures: ``{folder: n_slices}``.
+
+    CHAOS keeps its ground truth as one PNG per slice in ``<case>/Ground/``.
+    A folder of 2+ pictures counts when its name or most of its file names
+    say mask (``Ground``, ``gt``, ``masks``, ``liver_GT_233.png``).
+    """
+    by_folder: dict[Path, list[Path]] = {}
+    for path in pictures:
+        by_folder.setdefault(path.parent, []).append(path)
+    stacks: dict[Path, int] = {}
+    for folder, files in by_folder.items():
+        if len(files) < 2:
+            continue
+        named = sum(1 for path in files if _MASK_PICTURE.search(path.stem.replace("_", " ")))
+        if _MASK_FOLDER.fullmatch(folder.name) or named * 2 > len(files):
+            stacks[folder] = len(files)
+    return stacks
+
+
 def _folder_symlink(path: Path, folder: Path) -> Problem | None:
     """A problem for a symlink to a folder (never followed), or None for other entries."""
     try:
@@ -1022,9 +1059,15 @@ def _walk(root: Path) -> _Walk:
                     found.problems.append(linked)
                     continue
             if any(rules.ignores(path, is_dir=is_dir) for rules in ignore):
-                found.problems.append(
-                    Problem("bidsignored", str(path), "listed in .bidsignore; not indexed")
+                # .bidsignore hides files from the BIDS validator; a clinical table
+                # (ds005713 participants.xlsx) is still worth offering.
+                table = not is_dir and is_inventory_candidate(path)
+                if table:
+                    found.tables.append(path)
+                detail = "listed in .bidsignore; " + (
+                    "offered as a table only" if table else "not indexed"
                 )
+                found.problems.append(Problem("bidsignored", str(path), detail))
                 continue
             if is_dir:
                 skipped = BIDS_SKIPPED_DIRS.get(entry.name.lower()) if bids_root else None
@@ -1060,6 +1103,8 @@ def _walk(root: Path) -> _Walk:
                 found.json_files.append(path)
             elif lower.endswith(".tsv"):
                 found.tsv_files.append(path)
+            elif lower.endswith(_PICTURE_SUFFIXES):
+                found.pictures.append(path)
             else:
                 kind = _dicom_candidate(path)
                 if kind == "dicom":
@@ -1180,6 +1225,8 @@ class _DicomSeries:
     descriptions: Counter[str] = field(default_factory=lambda: Counter[str]())
     numbers: Counter[str] = field(default_factory=lambda: Counter[str]())
     times: set[str] = field(default_factory=lambda: set())
+    #: The visit date of each instance (StudyDate first, as for the row).
+    dates: set[str] = field(default_factory=lambda: set())
     study: str = ""
     notes: list[str] = field(default_factory=lambda: [])
 
@@ -1418,6 +1465,12 @@ def _dicom_row(
     row["session_id"] = row["_date"] or row["study_uid"]
     if not row["_date"]:
         notes.append(date_note or "no study date")
+    future = future_date_note(max((value for value in series.dates if value), default=""))
+    if future:
+        notes.append(future)
+    apart = _acquired_apart(ds, image_type)
+    if apart:
+        notes.append(apart)
 
     tr = _number(
         _dicom_value(ds, "RepetitionTime", "MRTimingAndRelatedParametersSequence", "RepetitionTime")
@@ -1643,19 +1696,62 @@ def _instance_notes(series: _DicomSeries) -> list[str]:
     if len(series.matrices) > 1:
         tally = ", ".join(f"{size} x{count}" for size, count in sorted(series.matrices.items()))
         notes.append(f"mixed matrix sizes in one series: {tally}")
-    if len(series.descriptions) > 1 or len(series.numbers) > 1:
-        parts = []
+    dates = sorted(value for value in series.dates if value)
+    if len(series.descriptions) > 1 or len(series.numbers) > 1 or len(dates) > 1:
+        parts: list[str] = []
         if len(series.descriptions) > 1:
             parts.append("SeriesDescription " + " / ".join(sorted(series.descriptions)))
         if len(series.numbers) > 1:
             parts.append("SeriesNumber " + " / ".join(sorted(series.numbers, key=natural_key)))
         if len(series.times) > 1:
             parts.append("SeriesTime " + " / ".join(sorted(series.times)))
+        if len(dates) > 1:
+            # NEMA WG12 HP_Agilent: dummy UIDs shared by scans from 13 dates.
+            parts.append(f"{len(dates)} dates from {dates[0]} to {dates[-1]}")
         notes.append(
             "instances of one SeriesInstanceUID disagree (" + ", ".join(parts) + "): two "
             "series under one UID, or inconsistent headers; indexed as one row"
         )
     return notes
+
+
+def _acquired_apart(ds: pydicom.Dataset, image_type: Sequence[str]) -> str:
+    """A note when an image series was acquired on another day than its StudyDate.
+
+    Pancreatic-CT-CBCT-SEG keeps a planning CT and cone-beam CTs of later
+    treatment days in one study. The session stays the study (its StudyDate is
+    the visit, and RT structures and doses refer to the images of that study);
+    the note keeps the acquisition day visible. AcquisitionDate is used, else
+    SeriesDate for an ORIGINAL image (a derived series gets the day it was made).
+    """
+    study, _ = parse_date(ds.get("StudyDate"))
+    if study is None:
+        return ""
+    acquired, _ = parse_date(ds.get("AcquisitionDate"))
+    if acquired is None:
+        acquired, _ = parse_date(ds.get("AcquisitionDateTime"))
+    if acquired is None and "ORIGINAL" in {part.upper() for part in image_type}:
+        acquired, _ = parse_date(ds.get("SeriesDate"))
+    if acquired is None or acquired == study:
+        return ""
+    days = (acquired - study).days
+    return (
+        f"acquired {acquired.isoformat()} ({days:+d} days from StudyDate {study.isoformat()}); "
+        "the session keeps the study date"
+    )
+
+
+def future_date_note(value: str, today: date | None = None) -> str:
+    """A note when the ISO date *value* lies after *today* (default: the real today)."""
+    if not value:
+        return ""
+    try:
+        when = date.fromisoformat(value[:10])
+    except ValueError:
+        return ""
+    if when <= (today or date.today()):
+        return ""
+    return f"date {when.isoformat()} lies in the future: a wrong or synthetic date"
 
 
 def _raw_value(ds: pydicom.Dataset, tag: int) -> object:
@@ -1864,6 +1960,7 @@ def _index_dicom(
             else f"{series_number:g}"
         ] += 1
         series.times.add(parse_time(ds.get("SeriesTime")))
+        series.dates.add(_first_date((key, ds.get(key)) for key in DICOM_DATE_TAGS)[0])
         series.study = series.study or _text(ds.get("StudyInstanceUID"))
     for series in groups.values():
         for values in (series.descriptions, series.numbers):
@@ -2009,6 +2106,42 @@ def _load_tables(paths: Sequence[Path], problems: list[Problem]) -> _Tables:
     return tables
 
 
+#: A follow-up stored as a subject of its own: ``sub-009fu``, ``sub-olf07fu``, ``sub-12fu2``.
+_FOLLOWUP_SUBJECT = re.compile(r"(sub-[A-Za-z0-9]*?[0-9])(?:fu|FU)([0-9]{0,2})")
+
+
+def followup_subjects(root: Path, paths: Iterable[Path]) -> dict[str, tuple[str, str]]:
+    """BIDS subjects that are a follow-up visit of another subject: ``{fu: (base, visit)}``.
+
+    ``sub-009fu`` next to ``sub-009`` (ds005713, ds007345 document the
+    convention in their README) is the second visit of sub-009, not another
+    person. Conservative: only when the base subject exists in the same dataset
+    and neither has session folders or ``ses-`` entities (sessions would need
+    their own mapping). Subject folders below ``derivatives/`` do not count.
+    """
+    with_session: dict[str, bool] = {}
+    for path in paths:
+        parts = path.relative_to(root).parts
+        for position, part in enumerate(parts[:-1]):
+            if part.lower() in _DERIVED_DIRS:
+                break
+            if re.fullmatch(r"sub-[A-Za-z0-9]+", part):
+                session = "_ses-" in path.name or any(
+                    other.lower().startswith("ses-") for other in parts[position + 1 : -1]
+                )
+                with_session[part] = with_session.get(part, False) or session
+                break
+    found: dict[str, tuple[str, str]] = {}
+    for subject, has_session in with_session.items():
+        match = _FOLLOWUP_SUBJECT.fullmatch(subject)
+        if match is None or has_session:
+            continue
+        base = match.group(1)
+        if base in with_session and not with_session[base]:
+            found[subject] = (base, f"fu{match.group(2)}")
+    return found
+
+
 def _strip_nifti_suffix(name: str) -> str:
     lower = name.lower()
     if is_volume_file(lower):
@@ -2132,6 +2265,27 @@ def _slice_axis(affine: np.ndarray, sidecar: dict[str, Any]) -> int:
     return int(np.argmax(np.abs(normal @ directions)))
 
 
+def _phase_axis(affine: np.ndarray, sidecar: dict[str, Any], letter: str) -> int:
+    """NIfTI voxel axis of the phase-encoding direction ``i`` / ``j`` of the DICOM slice.
+
+    ``PhaseEncodingAxis`` names a direction of the DICOM image plane (``i`` along
+    its rows, ``j`` along its columns). That is the NIfTI axis of the same index
+    only while the volume keeps the DICOM voxel order; a resliced or reoriented
+    image (ds005713: a sagittal Philips 3D T1 stored slice axis first) puts it
+    elsewhere. With ``ImageOrientationPatientDICOM`` the axis most parallel to
+    that direction is used.
+    """
+    index = "ij".index(letter)
+    iop = _floats(sidecar.get("ImageOrientationPatientDICOM"), 6)
+    if iop is None:
+        return index
+    direction = np.asarray(iop[3 * index : 3 * index + 3]) * np.array([-1.0, -1.0, 1.0])
+    norms = np.linalg.norm(affine[:3, :3], axis=0)
+    if not np.all(norms > 0):
+        return index
+    return int(np.argmax(np.abs(direction @ (affine[:3, :3] / norms))))
+
+
 def _nifti_vs_sidecar(
     image: nib.Nifti1Image, shape: tuple[int, ...], zooms: list[float], sidecar: dict[str, Any]
 ) -> list[str]:
@@ -2156,11 +2310,16 @@ def _nifti_vs_sidecar(
                 f"spacing {voxel:.3g} mm"
             )
     recon = _number(sidecar.get("ReconMatrixPE"))
-    axis = {"i": 0, "j": 1}.get(_text(sidecar.get("PhaseEncodingAxis")))
+    letter = _text(sidecar.get("PhaseEncodingAxis"))
+    axis = (
+        _phase_axis(np.asarray(image.affine, dtype=float), sidecar, letter)
+        if letter in {"i", "j"}
+        else None
+    )
     if recon is not None and axis is not None and len(shape) > axis and int(recon) != shape[axis]:
         issues.append(
             f"dimensions: sidecar ReconMatrixPE {int(recon)} vs NIfTI size {shape[axis]} "
-            f"along PhaseEncodingAxis {'ij'[axis]}"
+            f"along PhaseEncodingAxis {letter} (voxel axis {axis})"
         )
     header = image.header
     qform, qcode = header.get_qform(coded=True)
@@ -2349,9 +2508,16 @@ def _nifti_row(
     tables: _Tables,
     problems: list[Problem],
     layout: Layout | None = None,
+    followups: dict[str, tuple[str, str]] | None = None,
 ) -> dict[str, object]:
-    """Describe one NIfTI, MetaImage or NRRD image from its header, name, sidecar and tables."""
+    """Describe one NIfTI, MetaImage or NRRD image from its header, name, sidecar and tables.
+
+    *followups* maps follow-up subjects (``sub-009fu``) to their base subject and
+    visit label (:func:`followup_subjects`).
+    """
     layout = layout or Layout()
+    followups = followups or {}
+    followed_up = False
     row = _empty_row(dataset)
     row["path"] = str(path)
     notes: list[str] = []
@@ -2395,7 +2561,7 @@ def _nifti_row(
         if in_name is not None:
             session = in_name.group(1)
             name_text = _remove_token(name_text, session)
-        if MASK_CONTAINER.fullmatch(case.container):
+        if MASK_CONTAINER.fullmatch(case.container) or path.parent in layout.mask_dirs:
             derived = True
         above = [part for part in folders[:-1] if not ANNOTATION_DIR.fullmatch(part)]
         # Held-out cases (imagesTs) are their own collection; training images,
@@ -2403,6 +2569,11 @@ def _nifti_row(
         held_out = case.split in {"test", "validation"}
         collection_override = "/".join([*above, case.split] if held_out else above)
         notes.append(f"subject '{subject}' from the file name in folder '{case.container}'")
+        if path.parent in layout.uid_dirs:
+            notes.append(
+                "file named by a DICOM UID: one scan per file, each its own subject (the "
+                "patient behind it is not recorded)"
+            )
     elif is_bids:
         subject = f"sub-{entities['sub']}" if "sub" in entities else folders[subject_dirs[-1]]
         session_dir = next((part for part in folders if part.lower().startswith("ses-")), "")
@@ -2420,6 +2591,17 @@ def _nifti_row(
             derived = True
         if "sub" not in entities:
             notes.append("file name is not BIDS")
+        if not session and subject in followups:
+            base, visit = followups[subject]
+            notes.append(
+                f"follow-up subject '{subject}' read as visit '{visit}' of '{base}' (the base "
+                "subject exists in this dataset; check the README if this is not the convention)"
+            )
+            subject, session = base, visit
+            followed_up = True
+        elif not session and subject in {base for base, _ in followups.values()}:
+            session = "baseline"
+            notes.append("visit 'baseline': a '<subject>fu' folder holds this subject's follow-up")
         datatype = next((part for part in reversed(folders) if part in _BIDS_DATATYPES), "")
     else:
         datatype = ""
@@ -2628,6 +2810,9 @@ def _nifti_row(
         notes.append(label_note)
     if not row["_date"] and label_date is not None:
         row["_date"] = label_date.isoformat()
+    future = future_date_note(str(row["_date"]))
+    if future:
+        notes.append(future)
 
     tr = _seconds_to_ms(sidecar.get("RepetitionTime"))
     te = _seconds_to_ms(sidecar.get("EchoTime"))
@@ -2652,9 +2837,11 @@ def _nifti_row(
     row["manufacturer"] = _text(sidecar.get("Manufacturer"))
     row["model"] = _text(sidecar.get("ManufacturersModelName"))
     row["field_strength_t"] = _round(_number(sidecar.get("MagneticFieldStrength")))
+    # participants.tsv holds the age at the first visit: a follow-up stored as its
+    # own subject (sub-009fu) takes its age from the sidecar only.
     age = (
         _age_years(session_record.get("age"))
-        or _age_years(participant.get("age"))
+        or (None if followed_up else _age_years(participant.get("age")))
         or _age_years(sidecar.get("PatientAge"))
     )
     row["age_at_scan"] = _round(age, 2)
@@ -2695,7 +2882,7 @@ def _nifti_row(
             for part in reversed(folders)
             if MASK_CONTAINER.fullmatch(part) or ANNOTATION_DIR.fullmatch(part)
         ),
-        "",
+        path.parent.name if path.parent in layout.mask_dirs else "",
     )
     image_of_mask = layout.linked_masks.get(path)
     if image_of_mask is not None and label.label != "segmentation":
@@ -3399,18 +3586,22 @@ def build_series_index(dataset_dir: str | Path) -> IndexBuild:
     sidecars = _Sidecars(root, set(found.json_files), problems)
     tables = _load_tables(found.tsv_files, problems)
     layout = read_layout(found.nifti, _strip_nifti_suffix)
+    followups = followup_subjects(root, found.nifti)
     records.extend(
-        _nifti_row(dataset, root, path, sidecars, tables, problems, layout) for path in found.nifti
+        _nifti_row(dataset, root, path, sidecars, tables, problems, layout, followups)
+        for path in found.nifti
     )
 
     # Sidecars whose image is missing: a BIDS-named JSON with no sibling data file
-    # that describes no image by inheritance either.
+    # that describes no image by inheritance either. Below derivatives/ a JSON is
+    # often a result of its own (MRIQC image quality metrics), not a sidecar.
     for path in found.json_files:
         stem = path.name[:-5]
         if (
             not stem.startswith("sub-")
             or stem.endswith(("_scans", "_sessions"))
             or path in sidecars.used
+            or any(part.lower() in _DERIVED_DIRS for part in path.relative_to(root).parts[:-1])
         ):
             continue
         siblings = [other for other in path.parent.glob(f"{stem}.*") if other != path]
@@ -3418,6 +3609,27 @@ def build_series_index(dataset_dir: str | Path) -> IndexBuild:
             problems.append(Problem("sidecar_without_image", str(path), "no image next to it"))
 
     frame = pd.DataFrame(records, columns=pd.Index([*INDEX_COLUMNS, *_PRIVATE_COLUMNS])).fillna("")
+    stacks = mask_slice_stacks(found.pictures)
+    for folder, n_slices in sorted(stacks.items()):
+        kind = sorted(
+            {path.suffix.lower()[1:].upper() for path in found.pictures if path.parent == folder}
+        )
+        problems.append(
+            Problem(
+                "mask_slice_stack",
+                str(folder),
+                f"mask stored as {n_slices} {'/'.join(kind)} slices; not indexed as a series "
+                "(no geometry in the pictures)",
+            )
+        )
+        if not frame.empty:
+            beside = np.array([Path(str(path)).parent == folder.parent for path in frame["path"]])
+            _add_note(
+                frame,
+                pd.Series(beside, index=frame.index),
+                f"mask for this case as a picture slice stack in '{folder.name}/' ({n_slices} "
+                "slices)",
+            )
     if not frame.empty:
         _split_shared_patient_ids(frame)
         _note_split_patient_ids(frame)
@@ -3458,6 +3670,19 @@ def build_series_index(dataset_dir: str | Path) -> IndexBuild:
         csv_name = key_value_csv_name(name)
         key_values[csv_name] = records
         tables.append(describe_key_values(name, records, csv_name))
+    # JSON clinical tables (KiTS23 kits23.json: a list of per-case records). Sidecars
+    # (BIDS names, or an image of the same stem next to it) are never tables.
+    for path in sorted(found.json_files):
+        if path.name.startswith("sub-") or path in sidecars.used or len(tables) >= MAX_TABLES:
+            continue
+        if any(other != path for other in path.parent.glob(f"{glob.escape(path.stem)}.*")):
+            continue
+        json_records = read_json_records(path)
+        if json_records is None:
+            continue
+        csv_name = json_table_csv_name(path, root)
+        key_values[csv_name] = json_records
+        tables.append(describe_json_records(path, root, json_records, csv_name))
     for archive in found.archives:
         problems.append(
             Problem("archive_not_indexed", str(archive), "archive not opened: extract it first")

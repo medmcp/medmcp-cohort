@@ -29,6 +29,7 @@ Statistics are limited to pandas medians and modes against a stated tolerance.
 
 from __future__ import annotations
 
+import math
 import re
 from collections.abc import Iterable
 from dataclasses import dataclass, field
@@ -262,6 +263,18 @@ _ACTIONS: Final[dict[str, str]] = {
         "not in the index."
     ),
     "unrecognised_file": "Check what the file is; it sits among DICOM files but is not one.",
+    "implausible_date": (
+        "Check the date in the source; a date in the future is wrong or synthetic, and "
+        "intervals computed from it are meaningless."
+    ),
+    "acquired_apart_from_study": (
+        "Check whether each acquisition day is a visit of its own (e.g. radiotherapy "
+        "fractions); the index keeps them in the session of their study."
+    ),
+    "mask_slice_stack": (
+        "Pair the picture slices with their series by slice order (or convert them to one "
+        "NIfTI mask) before using them as a segmentation."
+    ),
     "symlink_loop": "Remove or fix the symlink; it points back to a folder above it.",
     "symlink_not_followed": (
         "Index the folder the symlink points to separately if its images belong to this dataset."
@@ -285,6 +298,12 @@ _ROW_NOTES: Final[tuple[tuple[re.Pattern[str], Severity, str], ...]] = (
         "shared_series_uid",
     ),
     (re.compile(r"mixed matrix sizes in one series[^;]*"), "warning", "mixed_matrix"),
+    (re.compile(r"date \S+ lies in the future[^;]*"), "warning", "implausible_date"),
+    (
+        re.compile(r"acquired \S+ \([+-]\d+ days from StudyDate[^;]*"),
+        "info",
+        "acquired_apart_from_study",
+    ),
     (re.compile(r"invalid scaling[^;]*"), "warning", "invalid_scaling"),
     (
         re.compile(
@@ -1112,7 +1131,7 @@ def _check_duplicates(frame: pd.DataFrame, images: pd.DataFrame, out: _Collector
     timed = rows(
         frame,
         (col(frame, "object_kind") == "image")
-        & col(frame, "series_number").notna()
+        & cast("pd.Series", pd.to_numeric(col(frame, "series_number"), errors="coerce")).notna()
         & (col(frame, "acquisition_time").astype(str) != "")
         & ~col(frame, "path").astype(str).isin(seen_paths),
     ).copy()
@@ -1138,7 +1157,7 @@ def _check_duplicates(frame: pd.DataFrame, images: pd.DataFrame, out: _Collector
         out.add(
             "warning",
             "duplicate_series",
-            f"stored {len(group)} times: series #{float(first['series_number']):g} acquired "
+            f"stored {len(group)} times: series #{_series_number(first['series_number'])} acquired "
             f"{first['acquisition_time']} appears under {len(group)} SeriesInstanceUIDs"
             + (f" in {n_studies} studies (StudyInstanceUID)" if n_studies > 1 else "")
             + ": "
@@ -1150,7 +1169,7 @@ def _check_duplicates(frame: pd.DataFrame, images: pd.DataFrame, out: _Collector
             series=first["series_description"] or Path(str(first["path"])).name,
             path=" ; ".join(map(str, group["path"])),
             value_a=len(group),
-            value_b=f"#{float(first['series_number']):g} {first['acquisition_time']}",
+            value_b=f"#{_series_number(first['series_number'])} {first['acquisition_time']}",
         )
     keyed = rows(images, ~col(images, "path").astype(str).isin(seen_paths)).copy()
     for column in ("voxel_x_mm", "voxel_y_mm", "voxel_z_mm"):
@@ -1192,7 +1211,7 @@ def _check_duplicates(frame: pd.DataFrame, images: pd.DataFrame, out: _Collector
             if len(set(labels)) < 2:
                 continue  # copies of one acquisition, reported above
             numbers = ", ".join(
-                f"#{float(n):g} at {t}"
+                f"#{_series_number(n)} at {t}"
                 for n, t in zip(group["series_number"], group["acquisition_time"], strict=True)
             )
             out.add(
@@ -1265,6 +1284,15 @@ def _check_deep(frame: pd.DataFrame, out: _Collector) -> None:
         )
 
 
+def _series_number(value: object) -> str:
+    """A SeriesNumber for a message: ``3``, ``3.5``, or ``?`` when missing."""
+    try:
+        number = float(str(value))
+    except ValueError:
+        return "?"
+    return "?" if math.isnan(number) else f"{number:g}"
+
+
 def _check_files(frame: pd.DataFrame, problems: pd.DataFrame | None, out: _Collector) -> None:
     lacking = (col(frame, "object_kind") == "image") & col(frame, "problems").str.contains(
         "no JSON sidecar"
@@ -1308,6 +1336,11 @@ def _check_files(frame: pd.DataFrame, problems: pd.DataFrame | None, out: _Colle
             "info",
             "symlink_not_followed",
             "folder symlink, not followed",
+        ),
+        "mask_slice_stack": (
+            "info",
+            "mask_slice_stack",
+            "mask stored as a stack of 2D pictures (PNG ...); not indexed as a series",
         ),
     }
     records = problems.to_dict("records")
