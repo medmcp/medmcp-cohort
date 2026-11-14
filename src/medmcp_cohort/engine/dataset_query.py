@@ -90,6 +90,13 @@ _WITHOUT_CONTRAST = re.compile(
 _GLUED_CONTRAST = re.compile(r"^(?P<seq>t1|t2|flair)w?(?:c|ce|gd|km)$", re.I)
 
 
+def _listed(values: object) -> str:
+    """Criteria values as people write them in a flow box: ``T1+contrast, T2``."""
+    if isinstance(values, (list, tuple, set)):
+        return ", ".join(str(v) for v in values)  # pyright: ignore[reportUnknownVariableType, reportUnknownArgumentType]
+    return str(values)
+
+
 def resolve_index_path(index_path: str | Path) -> Path:
     """Find ``series_index.csv`` from an index path or a dataset folder.
 
@@ -823,21 +830,21 @@ def _run_selection(
         )
     if "session_index" in criteria:
         apply(
-            f"session_index in {criteria['session_index']}",
+            f"session_index in {_listed(criteria['session_index'])}",
             "session_index",
             col(current, "session_index").isin(criteria["session_index"]).fillna(False),
             col(current, "session_index").isna(),
         )
     if "modality" in criteria:
         apply(
-            f"modality in {criteria['modality']}",
+            f"modality in {_listed(criteria['modality'])}",
             "modality",
             col(current, "modality").str.upper().isin(criteria["modality"]),
             col(current, "modality") == "",
         )
     if "sequence" in criteria:
         apply(
-            f"sequence in {criteria['sequence']}",
+            f"sequence in {_listed(criteria['sequence'])}",
             "sequence",
             col(current, "sequence").isin(criteria["sequence"]),
             col(current, "sequence") == "unknown",
@@ -851,7 +858,7 @@ def _run_selection(
         )
     if "plane" in criteria:
         apply(
-            f"plane in {criteria['plane']}",
+            f"plane in {_listed(criteria['plane'])}",
             "plane",
             col(current, "plane").isin(criteria["plane"]),
             col(current, "plane") == "unknown",
@@ -894,7 +901,7 @@ def _run_selection(
             _session_keys(current).isin(list(qualifying)) & (col(current, "session_id") != ""),
         )
         record(
-            f"session holds all of {criteria['require_in_session']}"
+            f"session holds all of {_listed(criteria['require_in_session'])}"
             + (" (unknown contrast counted)" if count_unknown else ""),
             kept,
         )

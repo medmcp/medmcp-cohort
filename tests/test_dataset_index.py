@@ -719,7 +719,7 @@ def test_select_series_flow_and_defaults(tmp_path: Path) -> None:
     steps = {step["criterion"]: step for step in coronal["flow"]}
     assert steps["all series in the index"]["series_left"] == 7
     assert steps["exclude localizers and calibration scans"]["series_removed"] == 1
-    assert steps["plane in ['coronal']"]["series_left"] == 2
+    assert steps["plane in coronal"]["series_left"] == 2
     manifest = pd.read_csv(coronal["selection_path"])
     assert list(manifest.columns) == list(INDEX_COLUMNS)
     assert sorted(manifest["series_description"]) == ["3D T1 MPRAGE", "T2 TSE cor MPR"]
