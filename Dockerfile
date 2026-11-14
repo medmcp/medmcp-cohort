@@ -15,17 +15,6 @@ LABEL org.medmcp.stack='{"name": "medmcp-cohort", "gpu": false, "tool_timeout_se
 
 WORKDIR /app
 
-# scikit-misc (pulled in by ehrapy) ships no linux aarch64 wheel — not in any
-# release, only x86_64/win/macos — so on arm64 uv falls back to the sdist and its
-# meson build needs a C/Fortran toolchain. The base image has no compiler, so the
-# build fails with "Unknown compiler(s): cc, gcc, clang, ...". amd64 installs a
-# prebuilt wheel and needs none of this, hence the arch gate.
-RUN if [ "$(dpkg --print-architecture)" = "arm64" ]; then \
-        apt-get update && \
-        apt-get install -y --no-install-recommends build-essential gfortran python3-dev && \
-        rm -rf /var/lib/apt/lists/*; \
-    fi
-
 # Frozen install from the committed lock (build-time network; runtime offline).
 COPY pyproject.toml uv.lock README.md LICENSE ./
 COPY src ./src

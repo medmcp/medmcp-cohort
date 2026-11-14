@@ -20,6 +20,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `describe_table`'s type and skewness columns and the advisories of stats'
   `compare_groups` and `correlate`.
 
+- Dependencies ehrapy, lifelines, tableone and scikit-learn (direct): nothing
+  imports them any more (ehrapy only computed `qc_report`'s metrics). Without
+  ehrapy the lock no longer contains scikit-misc, which has no aarch64 wheel, so
+  the arm64 image no longer installs a C/Fortran toolchain and `uv sync` works on
+  aarch64 hosts without gfortran. scipy, imported by `extract_lesion_volume`, is
+  now declared directly.
+
 ### Changed
 
 - The cohort-analysis and dataset-overview skills say which stack does what:

@@ -5,8 +5,8 @@ the dataset and cohort logic stays usable from plain Python (notebooks, tests,
 replay) without an MCP round-trip.
 
 Attributes are resolved lazily (PEP 562): importing this package binds no
-submodule until a name is actually used. The submodules pull in ehrapy, anndata,
-pandas and statsmodels — together ~8s on an aarch64 host — and the MCP server
+submodule until a name is actually used. The submodules pull in anndata, pandas,
+pingouin and statsmodels — several seconds on an aarch64 host — and the MCP server
 imports every tool module at startup purely to register tool schemas, so eager
 imports made each stack-discovery handshake pay the full cost before answering a
 single call. Accessing one name now loads only the submodule that provides it.

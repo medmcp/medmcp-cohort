@@ -82,7 +82,7 @@ def extract_lesion_volume(
         ValueError: If a session pattern matches nothing, or two masks collide on
             (subject) / (subject, session).
     """
-    # Imported here, not at module scope: this pulls in ehrapy/anndata/pandas, and
+    # Imported here, not at module scope: this pulls in anndata/pandas, and
     # importing it eagerly makes every stack-discovery handshake pay the full cost.
     import pandas as pd
 

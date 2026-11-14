@@ -68,7 +68,7 @@ def define_cohort(
     Returns:
         A :class:`DefineCohortResult` with the filtered cohort and the flow.
     """
-    # Imported here, not at module scope: this pulls in ehrapy/anndata/pandas, and
+    # Imported here, not at module scope: this pulls in anndata/pandas, and
     # importing it eagerly makes every stack-discovery handshake pay the full cost.
     from medmcp_cohort.engine import (
         filter_cohort,

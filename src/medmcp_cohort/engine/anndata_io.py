@@ -1,7 +1,7 @@
 """Construct and persist the canonical AnnData cohort object.
 
-ehrapy 0.14 removed its CSV/DataFrame readers, so this stack builds the AnnData
-container directly from pandas. Layout convention used throughout the stack:
+The stack builds the AnnData container directly from pandas. Layout convention
+used throughout the stack:
 
 - ``.obs`` holds **every** input column at its original dtype — the source of
   truth for filtering, merging and the exported CSV.
