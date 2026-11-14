@@ -155,6 +155,10 @@ _ACTIONS: Final[dict[str, str]] = {
         "Renumber the sessions or correct the dates; session_index follows the dates."
     ),
     "same_date_sessions": "Check whether these are one visit split in two folders.",
+    "invalid_session_date": (
+        "Correct the session label or take the date from the clinical table; the "
+        "session has no date."
+    ),
     "sex_differs": "Check which value is right; the series may belong to different people.",
     "age_backwards": (
         "Check the dates and the age fields; the series may belong to different people."
@@ -632,6 +636,19 @@ def _check_dates(frame: pd.DataFrame, out: _Collector) -> None:
                         value_a=earlier["age"],
                         value_b=later["age"],
                     )
+    invalid = rows(frame, col(frame, "problems").str.contains("invalid date in session label"))
+    for key, group in invalid.groupby(["subject_id", "session_id"]):
+        subject, session = cast("tuple[str, str]", key)
+        note = re.search(r"invalid date in session label [^;]*", " ".join(group["problems"]))
+        out.add(
+            "warning",
+            "invalid_session_date",
+            f"{note.group(0) if note else 'invalid date in session label'}; the session has "
+            "no usable date",
+            subject=subject,
+            session=session,
+            value_a=session,
+        )
     placeholder = rows(frame, col(frame, "problems").str.contains("placeholder date"))
     for key, group in placeholder.groupby(["subject_id", "session_id"]):
         subject, session = cast("tuple[str, str]", key)

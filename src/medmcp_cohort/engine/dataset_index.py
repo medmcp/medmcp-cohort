@@ -167,9 +167,33 @@ _NON_IMAGE_TYPES: Final = frozenset({"SCREEN SAVE", "DOSE_INFO", "DOSE", "REPORT
 _DOMINANT_PLANE_SHARE: Final = 0.9
 _MISSING: Final = frozenset({"", "n/a", "na", "nan", "none", "null"})
 _SESSION_DIR = re.compile(
-    r"^(?:ses|session|study|visit|tp|timepoint|time|week|month|scan|baseline|followup|fu|bl|"
-    r"t|v|m|w)[-_ ]?\d*$",
+    r"^(?:(?:ses|session|study|visit|tp|timepoint|time|week|month|scan|baseline|followup|fu|bl|"
+    r"t|v|m|w)[-_ ]?\d*(?:[-_]\d+)?|(?:19|20)\d{6}|(?:19|20)\d{2}-\d{2}-\d{2})$",
     re.IGNORECASE,
+)
+#: A folder named like a subject (``Patient-001``, ``sub01``, ``case_12``, ``P7``).
+_SUBJECT_DIR = re.compile(
+    r"^(?:sub|subj|subject|patient|pat|pt|participant|case|p)[-_ ]?\d+[A-Za-z0-9]*$",
+    re.IGNORECASE,
+)
+#: A session label holding a calendar date: ``ses-20181104``, ``20181104``, ``visit_2018-11-04``.
+_LABEL_DATE = re.compile(
+    r"^(?:(?:ses|session|visit|scan|date)[-_]?)?((?:19|20)\d{2})(-?)(\d{2})\2(\d{2})$",
+    re.IGNORECASE,
+)
+#: Folder words (after :func:`_words`) that mark the output of a processing
+#: pipeline below a subject or session folder: skull-stripped, registered or
+#: segmented copies (LUMIERE's ``HD-GLIO-AUTO-segmentation/registered``).
+_PROCESSING_DIR = re.compile(
+    r"(?<![a-z0-9])(?:segmentations?|seg|registered|registration|skull ?strip(?:ped)?|"
+    r"brain ?extract\w*|bet|pre ?processed|processed|atlas|transformations?|transforms?|"
+    r"co ?registered|normali[sz]ed|resampled|bias ?corrected|outputs?|results?|masks?|"
+    r"labels?)(?![a-z0-9])"
+)
+#: File-name words (after :func:`_words`) of a processed copy (``T1_r2s_bet``).
+_PROCESSED_NAME = re.compile(
+    r"(?<![a-z0-9])(?:bet|skull ?strip\w*|brain ?extract\w*|r2s|registered|reg|coreg\w*|"
+    r"warped|resampled|mni|bias ?corr\w*|n4)(?![a-z0-9])"
 )
 _SESSION_IN_NAME = re.compile(
     r"(?:^|[_-])((?:study|ses|session|tp|timepoint|visit|week)[-_]?\d+)(?=[_.-]|$)",
@@ -277,6 +301,47 @@ def parse_date(value: object) -> tuple[date | None, str]:
         return None, f"unreadable date '{text}'"
     if year <= _PLACEHOLDER_YEAR:
         return None, f"placeholder date {parsed.isoformat()} ignored"
+    return parsed, ""
+
+
+def _words(name: str) -> str:
+    """Lower-case *name* with separators as spaces; glued words stay glued.
+
+    Unlike :func:`normalise`, ``MSLesSeg`` stays one word, so a dataset named
+    like that is not read as a segmentation folder.
+    """
+    return re.sub(r"[^a-z0-9]+", " ", name.lower()).strip()
+
+
+def session_label_date(label: str) -> tuple[date | None, str]:
+    """Read a calendar date from a session label such as ``ses-20181104``.
+
+    Only labels that are a date (8 digits starting 19 or 20, or ``YYYY-MM-DD``,
+    after an optional ``ses-``/``session-``/``visit-`` prefix) are read. A label
+    shaped like a date but impossible as one (``ses-20181404``: month 14) is not
+    parsed into another date; it is returned as None with a note.
+
+    Args:
+        label: The session label or folder name.
+
+    Returns:
+        ``(date, note)``: the date or None, and a note when the label looks like
+        a date but is not a valid one (empty otherwise).
+    """
+    match = _LABEL_DATE.match(label.strip())
+    if match is None:
+        return None, ""
+    year, month, day = int(match.group(1)), int(match.group(3)), int(match.group(4))
+    try:
+        parsed = date(year, month, day)
+    except ValueError:
+        reason = f"month {month:02d}" if not 1 <= month <= 12 else f"day {day:02d}"
+        return None, (
+            f"invalid date in session label '{label}' ({reason} does not exist); "
+            "not used as the session date"
+        )
+    if year <= _PLACEHOLDER_YEAR:
+        return None, f"session label '{label}': placeholder date {parsed.isoformat()} ignored"
     return parsed, ""
 
 
@@ -1018,6 +1083,31 @@ def _nifti_row(
     else:
         datatype = ""
         parents = list(folders)
+        # A processing folder below a subject or session folder (``Patient-001/
+        # week-044/HD-GLIO-AUTO-segmentation/registered``) holds processed copies of
+        # that subject's images: they stay with the subject and session above it.
+        cut = next(
+            (
+                i
+                for i, part in enumerate(parents)
+                if _PROCESSING_DIR.search(_words(part))
+                and any(
+                    _SUBJECT_DIR.fullmatch(above) or _SESSION_DIR.fullmatch(above)
+                    for above in parents[:i]
+                )
+            ),
+            None,
+        )
+        if cut is not None:
+            derived = True
+            notes.append(
+                f"in processing folder '{'/'.join(parents[cut:])}': a processed copy, "
+                "treated as derived"
+            )
+            parents = parents[:cut]
+        elif _PROCESSED_NAME.search(_words(stem)):
+            derived = True
+            notes.append("file name marks a processed copy (skull-stripped, registered ...)")
         while parents and parents[-1].lower() in _DERIVED_DIRS | _MASK_DIRS:
             derived = True
             parents.pop()
@@ -1033,6 +1123,18 @@ def _nifti_row(
                 subject, session = parents[-2], parents[-1]
                 subject_dir = "/".join(parents[:-1])
                 name_text = remainder
+        if not session and len(parents) >= 2 and not _SUBJECT_DIR.fullmatch(parents[-1]):
+            # "Patient-001/week-044/nifti/T1.nii.gz": the subject is the nearest
+            # subject-like folder above, the session the timepoint folder below it.
+            above = [i for i, part in enumerate(parents[:-1]) if _SUBJECT_DIR.fullmatch(part)]
+            if above:
+                subject = parents[above[-1]]
+                subject_dir = "/".join(parents[: above[-1] + 1])
+                below = parents[above[-1] + 1 :]
+                # "sub1/T1/image.nii.gz": a T1/T2 folder names the sequence here.
+                if _SESSION_DIR.fullmatch(below[0]) and not re.fullmatch(r"[tT][12]", below[0]):
+                    session = below[0]
+                name_text = _remove_token(_remove_token(stem, subject), session)
         if not session:
             in_name = _SESSION_IN_NAME.search(stem)
             if in_name is not None:
@@ -1119,6 +1221,12 @@ def _nifti_row(
     row["_date"], date_note = _first_date(candidates)
     if date_note:
         notes.append(date_note)
+    # ``ses-20181104``: the label is the date when no header or table gives one.
+    label_date, label_note = session_label_date(session) if session else (None, "")
+    if label_note:
+        notes.append(label_note)
+    if not row["_date"] and label_date is not None:
+        row["_date"] = label_date.isoformat()
 
     tr = _seconds_to_ms(sidecar.get("RepetitionTime"))
     te = _seconds_to_ms(sidecar.get("EchoTime"))
