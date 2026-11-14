@@ -546,6 +546,22 @@ def test_empty_folder_gives_an_empty_index(tmp_path: Path) -> None:
 # --------------------------------------------------------------------------- #
 
 
+def test_index_dataset_never_writes_loose_into_a_folder_above_the_dataset(
+    tmp_path: Path,
+) -> None:
+    """output_dir = the workspace puts the index in its .medmcp/<dataset path>/."""
+    workspace = tmp_path / "ws"
+    root = bids_tree(workspace / "cmb" / "dicom")
+    result = index_dataset(root, output_dir=workspace)
+    expected = workspace / ".medmcp" / "cmb_dicom" / "series_index.csv"
+    assert Path(result["index_path"]) == expected
+    assert not (workspace / "series_index.csv").exists()
+    # A separate folder (not above the dataset) is used as given.
+    elsewhere = tmp_path / "indexes"
+    other = index_dataset(root, output_dir=elsewhere)
+    assert Path(other["index_path"]) == elsewhere / "series_index.csv"
+
+
 def test_index_dataset_writes_into_dot_medmcp_by_default(tmp_path: Path) -> None:
     """Default output is <dataset>/.medmcp/, which a re-index must not walk into."""
     root = bids_tree(tmp_path / "bids")
