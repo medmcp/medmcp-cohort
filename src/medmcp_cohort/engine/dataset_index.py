@@ -654,12 +654,105 @@ def _is_dicom_candidate(path: Path) -> bool:
         return False
 
 
+#: Folders of a BIDS dataset that do not hold its raw data: the original files
+#: it was converted from, analysis code and task stimuli.
+BIDS_SKIPPED_DIRS: Final[dict[str, str]] = {
+    "sourcedata": "BIDS sourcedata/: the original files the dataset was converted from",
+    "code": "BIDS code/: analysis or conversion code",
+    "stimuli": "BIDS stimuli/: task stimuli",
+}
+
+
+def _glob_regex(pattern: str) -> str:
+    """Translate one gitignore glob to a regex: ``*`` and ``?`` stay inside one folder."""
+    out: list[str] = []
+    i = 0
+    while i < len(pattern):
+        char = pattern[i]
+        if pattern.startswith("**/", i):
+            out.append("(?:.*/)?")
+            i += 3
+            continue
+        if pattern.startswith("**", i):
+            out.append(".*")
+            i += 2
+            continue
+        if char == "*":
+            out.append("[^/]*")
+        elif char == "?":
+            out.append("[^/]")
+        elif char == "[":
+            end = pattern.find("]", i + 1)
+            if end < 0:
+                out.append(re.escape(char))
+            else:
+                body = pattern[i + 1 : end]
+                out.append("[" + ("^" + body[1:] if body.startswith("!") else body) + "]")
+                i = end
+        else:
+            out.append(re.escape(char))
+        i += 1
+    return "".join(out)
+
+
+@dataclass(frozen=True)
+class IgnoreRules:
+    """``.bidsignore`` patterns (gitignore syntax) of one BIDS dataset folder.
+
+    Blank lines and ``#`` comments are skipped; ``!`` re-includes; a trailing
+    ``/`` matches folders only; a pattern with a ``/`` elsewhere is anchored at
+    the dataset folder, one without matches a name at any depth; ``*`` and
+    ``?`` stay within one path component, ``**`` crosses them.
+    """
+
+    base: Path
+    rules: tuple[tuple[re.Pattern[str], bool, bool], ...]
+
+    @classmethod
+    def parse(cls, base: Path, text: str) -> IgnoreRules:
+        """Read the patterns of a ``.bidsignore`` file in *base*."""
+        rules: list[tuple[re.Pattern[str], bool, bool]] = []
+        for raw in text.splitlines():
+            line = raw.strip()
+            if not line or line.startswith("#"):
+                continue
+            negate = line.startswith("!")
+            line = line.removeprefix("!")
+            dir_only = line.endswith("/")
+            line = line.rstrip("/")
+            if not line:
+                continue
+            anchored = "/" in line
+            body = _glob_regex(line.lstrip("/"))
+            regex = f"^{body}$" if anchored else f"^(?:.*/)?{body}$"
+            rules.append((re.compile(regex), negate, dir_only))
+        return cls(base, tuple(rules))
+
+    def ignores(self, path: Path, *, is_dir: bool) -> bool:
+        """Whether *path* (below :attr:`base`) is matched; the last matching rule wins."""
+        try:
+            relative = path.relative_to(self.base).as_posix()
+        except ValueError:
+            return False
+        ignored = False
+        for regex, negate, dir_only in self.rules:
+            if (is_dir or not dir_only) and regex.match(relative):
+                ignored = not negate
+        return ignored
+
+
 def _walk(root: Path) -> _Walk:
-    """Collect image, sidecar and table files under *root* (hidden folders skipped)."""
+    """Collect image, sidecar and table files under *root* (hidden folders skipped).
+
+    In a BIDS dataset folder (one holding ``dataset_description.json``) the
+    ``sourcedata/``, ``code/`` and ``stimuli/`` folders and everything its
+    ``.bidsignore`` lists are not walked; each is recorded as a problem
+    (``bids_folder_skipped`` / ``bidsignored``) so the summary says so.
+    """
     found = _Walk()
-    stack = [root]
+    stack: list[tuple[Path, tuple[IgnoreRules, ...]]] = [(root, ())]
     while stack:
-        folder = stack.pop()
+        folder, ignore = stack.pop()
         try:
             entries = sorted(os.scandir(folder), key=lambda entry: entry.name)
         except OSError as exc:
@@ -669,6 +762,16 @@ def _walk(root: Path) -> _Walk:
             found.problems.append(Problem("empty_folder", str(folder), "folder holds no files"))
         if folder.name.lower().startswith("ses-"):
             found.session_dirs.append(folder)
+        names = {entry.name for entry in entries}
+        bids_root = "dataset_description.json" in names
+        if bids_root and ".bidsignore" in names:
+            try:
+                text = (folder / ".bidsignore").read_text(encoding="utf-8", errors="replace")
+                ignore = (*ignore, IgnoreRules.parse(folder, text))
+            except OSError as exc:
+                found.problems.append(
+                    Problem("unreadable_file", str(folder / ".bidsignore"), type(exc).__name__)
+                )
         for entry in entries:
             path = Path(entry.path)
             try:
@@ -676,12 +779,22 @@ def _walk(root: Path) -> _Walk:
                 found.newest = max(found.newest, entry.stat(follow_symlinks=False).st_mtime)
             except OSError:
                 continue
-            if is_dir:
-                # .medmcp (our own output), .git, .datalad ... are never data.
-                if not entry.name.startswith("."):
-                    stack.append(path)
-                continue
             if entry.name.startswith("."):
+                # .medmcp (our own output), .git, .datalad ... are never data.
+                continue
+            if any(rules.ignores(path, is_dir=is_dir) for rules in ignore):
+                found.problems.append(
+                    Problem("bidsignored", str(path), "listed in .bidsignore; not indexed")
+                )
+                continue
+            if is_dir:
+                skipped = BIDS_SKIPPED_DIRS.get(entry.name.lower()) if bids_root else None
+                if skipped is not None:
+                    found.problems.append(
+                        Problem("bids_folder_skipped", str(path), f"{skipped}; not indexed")
+                    )
+                else:
+                    stack.append((path, ignore))
                 continue
             found.n_files += 1
             lower = entry.name.lower()
@@ -1316,6 +1429,77 @@ def _load_sidecar(path: Path, problems: list[Problem]) -> dict[str, Any] | None:
     return cast("dict[str, Any]", loaded) if isinstance(loaded, dict) else None
 
 
+@dataclass
+class _Sidecars:
+    """The JSON files of a dataset, loaded once, and which of them describe an image.
+
+    BIDS metadata follows the inheritance principle: a JSON file applies to every
+    image below its folder whose entities include its own and whose suffix is
+    the same (``T1w.json`` at the dataset root, ``sub-01/sub-01_T1w.json`` for
+    every T1w of sub-01). :meth:`for_image` merges them from the dataset folder
+    down, the nearest (most specific) value winning.
+    """
+
+    root: Path
+    files: set[Path]
+    problems: list[Problem]
+    by_folder: dict[Path, list[Path]] = field(default_factory=lambda: {})
+    bids_roots: set[Path] = field(default_factory=lambda: set())
+    cache: dict[Path, dict[str, Any] | None] = field(default_factory=lambda: {})
+    used: set[Path] = field(default_factory=lambda: set())
+
+    def __post_init__(self) -> None:
+        for path in sorted(self.files):
+            self.by_folder.setdefault(path.parent, []).append(path)
+            if path.name == "dataset_description.json":
+                self.bids_roots.add(path.parent)
+
+    def load(self, path: Path) -> dict[str, Any] | None:
+        """The JSON object in *path* (None and one recorded problem when unreadable)."""
+        if path not in self.cache:
+            self.cache[path] = _load_sidecar(path, self.problems)
+        return self.cache[path]
+
+    def for_image(
+        self, path: Path, stem: str, entities: dict[str, str], suffix: str
+    ) -> tuple[dict[str, Any], list[Path], bool]:
+        """Merged sidecar of one image, the files it came from, and whether one was unreadable.
+
+        A non-BIDS image (no ``sub`` entity) has only its same-stem sidecar.
+        """
+        own = path.with_name(f"{stem}.json")
+        if "sub" not in entities or not suffix:
+            candidates = [own] if own in self.files else []
+        else:
+            folders = [path.parent, *path.parent.parents]
+            if self.root in folders:
+                folders = folders[: folders.index(self.root) + 1]
+            top = next(
+                (i for i, folder in enumerate(folders) if folder in self.bids_roots),
+                len(folders) - 1,
+            )
+            candidates = []
+            for folder in reversed(folders[: top + 1]):
+                applicable: list[tuple[int, Path]] = []
+                for candidate in self.by_folder.get(folder, []):
+                    keys, candidate_suffix = _bids_entities(candidate.name[:-5])
+                    if candidate_suffix == suffix and all(
+                        entities.get(key) == value for key, value in keys.items()
+                    ):
+                        applicable.append((len(keys), candidate))
+                candidates.extend(candidate for _, candidate in sorted(applicable))
+        merged: dict[str, Any] = {}
+        unreadable = False
+        for candidate in candidates:
+            loaded = self.load(candidate)
+            if loaded is None:
+                unreadable = True
+                continue
+            merged.update(loaded)
+            self.used.add(candidate)
+        return merged, candidates, unreadable
+
+
 def _slice_axis(affine: np.ndarray, sidecar: dict[str, Any]) -> int:
     """Voxel axis along which the slices were acquired (2 when unknown)."""
     iop = _floats(sidecar.get("ImageOrientationPatientDICOM"), 6)
@@ -1398,7 +1582,7 @@ def _nifti_row(
     dataset: str,
     root: Path,
     path: Path,
-    sidecars: set[Path],
+    sidecars: _Sidecars,
     tables: _Tables,
     problems: list[Problem],
     layout: Layout | None = None,
@@ -1420,13 +1604,10 @@ def _nifti_row(
     )
     row["input_kind"] = "bids" if is_bids else volume_kind
 
-    sidecar_path = path.with_name(f"{stem}.json")
-    sidecar: dict[str, Any] = {}
-    if sidecar_path in sidecars:
-        sidecar = _load_sidecar(sidecar_path, problems) or {}
-        if not sidecar:
-            notes.append("sidecar could not be read")
-    elif is_bids:
+    sidecar, sources, unreadable = sidecars.for_image(path, stem, entities, suffix)
+    if unreadable:
+        notes.append("sidecar could not be read")
+    elif not sources and is_bids:
         notes.append("no JSON sidecar")
 
     # ---- subject, session, derived ------------------------------------------
@@ -2266,17 +2447,22 @@ def build_series_index(dataset_dir: str | Path) -> IndexBuild:
             dataset = named.strip()
 
     records = _index_dicom(dataset, root, found.dicom, problems)
-    sidecars = set(found.json_files)
+    sidecars = _Sidecars(root, set(found.json_files), problems)
     tables = _load_tables(found.tsv_files, problems)
     layout = read_layout(found.nifti, _strip_nifti_suffix)
     records.extend(
         _nifti_row(dataset, root, path, sidecars, tables, problems, layout) for path in found.nifti
     )
 
-    # Sidecars whose image is missing: a BIDS-named JSON with no sibling data file.
+    # Sidecars whose image is missing: a BIDS-named JSON with no sibling data file
+    # that describes no image by inheritance either.
     for path in found.json_files:
         stem = path.name[:-5]
-        if not stem.startswith("sub-") or stem.endswith(("_scans", "_sessions")):
+        if (
+            not stem.startswith("sub-")
+            or stem.endswith(("_scans", "_sessions"))
+            or path in sidecars.used
+        ):
             continue
         siblings = [other for other in path.parent.glob(f"{stem}.*") if other != path]
         if not siblings:
