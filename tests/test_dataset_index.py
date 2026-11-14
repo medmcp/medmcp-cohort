@@ -599,7 +599,7 @@ def test_index_dataset_writes_into_dot_medmcp_by_default(tmp_path: Path) -> None
         "tables_path",
     ):
         assert key in summary
-    assert summary["schema_version"] == 4
+    assert summary["schema_version"] == 5
     assert summary["object_kinds"] == {"image": 8, "mask": 1}
     assert (summary["collections"], summary["n_tables"]) == ({}, 0)
     assert summary["n_subjects"] == first["n_subjects"] == 3

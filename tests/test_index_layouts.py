@@ -2,7 +2,7 @@
 
 Each test copies the shape of a dataset that broke an earlier version:
 openneuro-ds005096 (dates in ``ses-YYYYMMDD``), LUMIERE (nested timepoints with
-processed copies).
+processed copies) and dcm_qa_enh (enhanced multi-frame DICOM).
 """
 
 from __future__ import annotations
@@ -13,14 +13,18 @@ from typing import cast
 
 import pandas as pd
 import pytest
+from pydicom.uid import generate_uid
 
 from medmcp_cohort.engine.dataset_index import build_series_index, col, rows, session_label_date
 from medmcp_cohort.tools.dataset import check_dataset, index_dataset, summarize_dataset
 from tests.dataset_fixtures import (
+    AXIAL,
     by_file_name,
     distinct,
     where,
+    write_enhanced,
     write_nifti,
+    write_series,
 )
 
 
@@ -221,3 +225,49 @@ def test_processed_file_name_next_to_the_original_is_derived(tmp_path: Path) -> 
     frame = by_file_name(build_series_index(root).frame)
     assert not bool(frame.loc["T1.nii.gz", "is_derived"])
     assert bool(frame.loc["T1_bet.nii.gz", "is_derived"])
+
+
+# --------------------------------------------------------------------------- #
+# Enhanced multi-frame DICOM (dcm_qa_enh)
+# --------------------------------------------------------------------------- #
+
+
+def test_enhanced_multiframe_counts_slices_not_frames(tmp_path: Path) -> None:
+    """520 frames of 40 positions are 40 slices; frames are reported apart."""
+    root = tmp_path / "enh"
+    write_enhanced(
+        root / "dti.dcm",
+        patient="P1",
+        study_date="20200917",
+        iop=AXIAL,
+        frame_z=[3.0 * k for k in range(4)] * 3,
+        description="DTI_PA-ortho",
+    )
+    # Siemens XA: one file per volume, each with the same 2 slice positions.
+    uid = generate_uid()
+    for volume in range(3):
+        write_enhanced(
+            root / "xa" / f"{volume}.dcm",
+            patient="P1",
+            study_date="20200917",
+            iop=AXIAL,
+            frame_z=[0.0, 2.4],
+            series_uid=uid,
+            description="REST1 w SMS",
+        )
+    frame = build_series_index(root).frame.set_index("series_description")
+    dti = frame.loc["DTI_PA-ortho"]
+    assert (dti["n_slices"], dti["n_frames"]) == (4, 12)
+    assert dti["voxel_z_mm"] == 3.0
+    assert "12 frames = 4 slice positions x 3" in dti["problems"]
+    xa = frame.loc["REST1 w SMS"]
+    assert (xa["n_slices"], xa["n_frames"]) == (2, 6)
+    assert "6 frames in 3 files = 2 slice positions x 3" in xa["problems"]
+
+
+def test_classic_dicom_reports_files_as_frames(tmp_path: Path) -> None:
+    """For single-frame DICOM, n_frames is the number of instances."""
+    root = tmp_path / "d"
+    write_series(root / "a", patient="P1", study_date="20200101", description="T1", n=5)
+    row = build_series_index(root).frame.iloc[0]
+    assert (row["n_slices"], row["n_frames"]) == (5, 5)
