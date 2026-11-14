@@ -259,7 +259,11 @@ def review_selection(
                 if review.set_aside
                 else ""
             )
-            + "Say that missing rows (no series for a role) leave that subject-session out of "
+            + "A missing row may name a series 'not counted' with a pixel hint ('header: "
+            "unknown; pixels suggest FLAIR (0.91), unverified'): say it as a hint, never as that "
+            "sequence; after looking at the series the user may include it (select_series "
+            "with unknown_policy {'sequence': 'include'}, then review again).\n"
+            "Say that missing rows (no series for a role) leave that subject-session out of "
             "the roll-out unless the user picks a series for them.\n"
             "STOP HERE: end your turn after showing the table and asking. Do not call "
             "confirm_selection in this turn. NEXT ACTION, after the user replies: call "

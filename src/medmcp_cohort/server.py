@@ -18,6 +18,7 @@ from medmcp_cohort.tools.dataset import (
     check_dataset,
     identify_body_regions,
     index_dataset,
+    pixel_second_opinion,
     query_index,
     select_series,
     summarize_dataset,
@@ -50,6 +51,7 @@ mcp.add_tool(review_selection, annotations=_DATASET_TOOL)
 mcp.add_tool(confirm_selection)
 mcp.add_tool(check_dataset, annotations=_DATASET_TOOL)
 mcp.add_tool(identify_body_regions, annotations=_DATASET_TOOL)
+mcp.add_tool(pixel_second_opinion, annotations=_DATASET_TOOL)
 mcp.add_tool(ingest_table)
 mcp.add_tool(define_cohort)
 mcp.add_tool(export_cohort)
