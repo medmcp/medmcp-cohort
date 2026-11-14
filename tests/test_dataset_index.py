@@ -1194,3 +1194,27 @@ def test_reformat_named_in_the_description_is_derived(tmp_path: Path) -> None:
         "SWIP": True,
         "T1 SE": False,
     }
+
+
+def test_index_folder_mtime_does_not_count(tmp_path: Path) -> None:
+    """Writing .medmcp must not move newest_mtime (it made re-index runs differ by 1 s)."""
+    import os
+
+    root = tmp_path / "ds"
+    (root / "sub-01" / "anat").mkdir(parents=True)
+    nib = pytest.importorskip("nibabel")
+    np = pytest.importorskip("numpy")
+    nib.save(
+        nib.Nifti1Image(np.zeros((4, 4, 4), dtype=np.uint8), np.eye(4)),
+        root / "sub-01" / "anat" / "sub-01_T1w.nii.gz",
+    )
+    for p in [
+        root / "sub-01" / "anat" / "sub-01_T1w.nii.gz",
+        root / "sub-01" / "anat",
+        root / "sub-01",
+    ]:
+        os.utime(p, (1_000_000_000, 1_000_000_000))
+    first = index_dataset(root)
+    os.utime(root / ".medmcp", (2_000_000_000, 2_000_000_000))
+    again = index_dataset(root)
+    assert again["newest_mtime"] == first["newest_mtime"]
