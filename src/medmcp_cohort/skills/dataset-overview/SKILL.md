@@ -234,11 +234,23 @@ flow_diagram(sources=[{"kind": "selection", "path": "<criteria_path of select_se
 
 - Sessions are study dates for DICOM and `ses-*` labels (or timepoint folders)
   for BIDS/NIfTI. A subject without any date whose labels name a time
-  (`week-012`, `day-30`, `month-06` / `M06`, `baseline` / `followup1`) is
-  ordered by it; units give day offsets (week = 7, month = 30.44, year = 365.25
+  (`week-012`, `day-30`, `month-06` / `M06`, `baseline` / `followup1`,
+  `pre` / `post`) is ordered by it; units give day offsets (week = 7, month = 30.44, year = 365.25
   days; `days_basis` says `label_weeks` ...), order-only labels give none. De-identified dates are usually shifted but consistent, so
   intervals are valid even when the calendar dates are not.
-- Placeholder dates (year 1925 or earlier, e.g. `1900-01-01`) are ignored.
+- Placeholder dates (`1900-01-01`, `1899-12-30`, `0001-01-01`, `1970-01-01`)
+  are ignored. Other dates before 1926 are kept when they form a shifted
+  timeline (two or more dates of one subject, or a dataset dated entirely before
+  1931); a lone one among real dates is treated as a placeholder.
+- Visit folders named by dates in any common format (`15.01.2021`,
+  `2021_01_15`, `2021-01-15 MRT Kopf`, `ses-2021-01-15`) are dated visits of the
+  folder above them, never subjects.
+- A PatientID shared by different people (`ANONYMOUS` with different
+  PatientNames, a reused id with two birth dates) is split into `<id>-p1`,
+  `<id>-p2`; `check_dataset` reports `shared_patient_id`. Say so when counting
+  subjects.
+- BIDS `sourcedata/`, `code/`, `stimuli/` and `.bidsignore`d files are not
+  indexed (listed under `problems` of the summary).
 - `oblique` means the slice normal is more than 30° from every anatomical axis.
   An isotropic 3D NIfTI without sidecar has plane `unknown`. A multi-plane
   localizer has plane `mixed`.

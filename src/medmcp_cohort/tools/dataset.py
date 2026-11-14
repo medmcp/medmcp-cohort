@@ -876,6 +876,7 @@ def check_dataset(
     index_path: Path,
     collection: str | None = None,
     output_dir: Path | None = None,
+    deep_check: bool = False,
 ) -> CheckDatasetResult:
     """Use this when asked to check a dataset: anything wrong, inconsistent or implausible?
 
@@ -904,6 +905,10 @@ def check_dataset(
         output_dir: Optional; leave it out. Folder for ``discrepancies.csv``, by
             default next to the index (``<dataset_dir>/.medmcp/``). Writing
             outside it is not permitted.
+        deep_check: Optional, default false. Also read every NIfTI file to the
+            end: finds compressed files damaged inside (bad gzip CRC) and NaN or
+            infinite voxels, which a header cannot show. Slow on large datasets;
+            use it when the user asks for a thorough or integrity check.
 
     Returns:
         A :class:`CheckDatasetResult`: counts per kind and severity, the most
@@ -949,7 +954,9 @@ def check_dataset(
         if pixels_file.is_file()
         else None
     )
-    result = check_index(frame, problems=problems, dataset_dir=dataset_dir, pixels=pixels)
+    result = check_index(
+        frame, problems=problems, dataset_dir=dataset_dir, pixels=pixels, deep_check=deep_check
+    )
     out_dir = _writable_dir(
         Path(output_dir) if output_dir is not None else source.parent,
         "Pass output_dir=<a writable workspace folder> to check_dataset.",

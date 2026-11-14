@@ -6,9 +6,12 @@ every input kind. Subject, session and its date, sequence, contrast, plane,
 geometry and scanner are derived deterministically; every derived label carries
 an evidence string, and what cannot be derived stays ``unknown`` or empty.
 
-Nothing here loads pixel data: DICOM files are read with ``stop_before_pixels``
-and NIfTI files through their header. A file that cannot be read becomes a
-recorded problem, never an exception.
+Nothing here loads pixel data: DICOM files are read with their PixelData
+deferred (only its offset and length are seen, which tells a file cut short),
+and NIfTI files through their header plus the file size or gzip trailer. A file
+that cannot be read becomes a recorded problem, never an exception. What only a
+full read finds (a bad gzip CRC, NaN voxels) is left to the opt-in deep check of
+``check_dataset`` (:mod:`medmcp_cohort.engine.deep_check`).
 """
 
 from __future__ import annotations
@@ -30,6 +33,8 @@ import nibabel as nib
 import numpy as np
 import pandas as pd
 import pydicom
+from nibabel.openers import ImageOpener
+from pydicom.errors import InvalidDicomError
 from pydicom.multival import MultiValue
 
 from medmcp_cohort.engine.geometry import PlaneResult, plane_from_affine, plane_from_iop
@@ -399,7 +404,62 @@ _FAST_TAGS: Final = [
     "ImageOrientationPatient",
     "ImagePositionPatient",
     "InstanceNumber",
+    "SOPClassUID",
+    "Modality",
+    "StudyInstanceUID",
+    "SeriesNumber",
+    "SeriesDescription",
+    "SeriesTime",
+    "Rows",
+    "Columns",
+    "BitsAllocated",
+    "SamplesPerPixel",
+    "NumberOfFrames",
+    "PixelData",
+    "FloatPixelData",
+    "DoubleFloatPixelData",
 ]
+#: Values longer than this many bytes are not read, only located (PixelData).
+_DEFER_BYTES: Final = 512
+_PIXEL_TAGS: Final = (0x7FE00010, 0x7FE00008, 0x7FE00009)
+_UNDEFINED_LENGTH: Final = 0xFFFFFFFF
+#: Standard storage classes below this root hold images, except these branches:
+#: structured reports and key objects, presentation states, encapsulated
+#: documents, RT objects other than RT Image, raw data / registration /
+#: fiducials, MR spectroscopy, waveforms, surfaces and value maps.
+_IMAGE_STORAGE_ROOT: Final = "1.2.840.10008.5.1.4.1.1."
+_NON_IMAGE_STORAGE: Final = tuple(
+    _IMAGE_STORAGE_ROOT + branch
+    for branch in (
+        "88.",
+        "11.",
+        "104.",
+        "481.2",
+        "481.3",
+        "481.4",
+        "481.5",
+        "481.6",
+        "481.7",
+        "481.8",
+        "481.9",
+        "66",
+        "4.2",
+        "9.",
+        "67",
+        "68.",
+        "200.",
+    )
+)
+#: Text attributes checked for their character set and maximum length (VR LO).
+_TEXT_TAGS: Final = (
+    ("SeriesDescription", 0x0008103E),
+    ("StudyDescription", 0x00081030),
+    ("ProtocolName", 0x00181030),
+    ("InstitutionName", 0x00080080),
+)
+_LO_MAX: Final = 64
+#: Modalities whose images must carry ImageOrientationPatient / ImagePositionPatient.
+_CROSS_SECTIONAL: Final = frozenset({"MR", "CT", "PT", "NM"})
 #: ``contrast_agent`` value when the ContrastBolusAgent tag exists but is empty.
 EMPTY_TAG: Final = "(empty)"
 # A qform and sform further apart than this (mm at the field-of-view corners)
@@ -638,21 +698,56 @@ def natural_rank(values: pd.Series) -> pd.Series:
     return values.astype(str).map(ranks)
 
 
-def _is_dicom_candidate(path: Path) -> bool:
-    """True for files worth opening as DICOM (by suffix, else by the DICM magic)."""
+#: First bytes of a raw DICOM dataset (no preamble): an element of group 0002
+#: (meta) or 0008 (identification) in little-endian order.
+_RAW_DICOM_STARTS: Final = (b"\x02\x00", b"\x08\x00")
+
+
+def _dicom_candidate(path: Path) -> str:
+    """How a file looks as DICOM: ``dicom``, ``empty``, ``other`` or ``skip``.
+
+    ``.dcm`` / ``.ima`` / ``.dicom`` / ``.dic`` files are DICOM by name. A file
+    without extension (or with a numeric one, ``IM.0001``) is DICOM when it has
+    the DICM magic at byte 128 or starts like a raw dataset (no preamble); a
+    zero-byte one is ``empty``, anything else ``other``. Files with any other
+    extension are ``skip``: they are not images.
+    """
     suffix = path.suffix.lower()
     if suffix in _DICOM_SUFFIXES:
-        return True
-    if path.name.upper() == "DICOMDIR":
-        return False
-    if suffix and not suffix[1:].isdigit():
-        return False
+        return "dicom"
+    if path.name.upper() == "DICOMDIR" or (suffix and not suffix[1:].isdigit()):
+        return "skip"
     try:
         with path.open("rb") as handle:
-            handle.seek(128)
-            return handle.read(4) == b"DICM"
+            head = handle.read(132)
     except OSError:
-        return False
+        return "skip"
+    if not head:
+        return "empty"
+    if head[128:132] == b"DICM" or head[:2] in _RAW_DICOM_STARTS:
+        return "dicom"
+    return "other"
+
+
+def _folder_symlink(path: Path, folder: Path) -> Problem | None:
+    """A problem for a symlink to a folder (never followed), or None for other entries."""
+    try:
+        if not path.is_symlink() or not path.is_dir():
+            return None
+        target = path.resolve()
+    except (OSError, RuntimeError):
+        return Problem("symlink_loop", str(path), "symlink cannot be resolved (loop); not followed")
+    if target == folder or target in folder.parents:
+        return Problem(
+            "symlink_loop",
+            str(path),
+            f"folder symlink to its own parent folder {target}; not followed",
+        )
+    return Problem(
+        "symlink_not_followed",
+        str(path),
+        f"folder symlink to {target}; not followed (index that folder directly if needed)",
+    )
 
 
 #: Folders of a BIDS dataset that do not hold its raw data: the original files
@@ -751,6 +846,7 @@ def _walk(root: Path) -> _Walk:
     (``bids_folder_skipped`` / ``bidsignored``) so the summary says so.
     """
     found = _Walk()
+    unknown: list[Path] = []
     stack: list[tuple[Path, tuple[IgnoreRules, ...]]] = [(root, ())]
     while stack:
         folder, ignore = stack.pop()
@@ -783,6 +879,11 @@ def _walk(root: Path) -> _Walk:
             if entry.name.startswith("."):
                 # .medmcp (our own output), .git, .datalad ... are never data.
                 continue
+            if not is_dir and entry.is_symlink():
+                linked = _folder_symlink(path, folder)
+                if linked is not None:
+                    found.problems.append(linked)
+                    continue
             if any(rules.ignores(path, is_dir=is_dir) for rules in ignore):
                 found.problems.append(
                     Problem("bidsignored", str(path), "listed in .bidsignore; not indexed")
@@ -809,9 +910,32 @@ def _walk(root: Path) -> _Walk:
                 found.json_files.append(path)
             elif lower.endswith(".tsv"):
                 found.tsv_files.append(path)
-            elif _is_dicom_candidate(path):
-                found.dicom.append(path)
+            else:
+                kind = _dicom_candidate(path)
+                if kind == "dicom":
+                    found.dicom.append(path)
+                elif kind == "empty":
+                    found.problems.append(
+                        Problem("empty_file", str(path), "zero-byte file without extension")
+                    )
+                elif kind == "other":
+                    unknown.append(path)
+    # A file without extension in or next to a DICOM series folder that is not
+    # DICOM itself is worth a note; elsewhere (README, CHANGES, LICENSE) it is text.
+    dicom_folders = {path.parent for path in found.dicom}
+    series_parents = {folder.parent for folder in dicom_folders}
+    for path in unknown:
+        if path.parent in dicom_folders or path.parent.parent in series_parents:
+            found.problems.append(
+                Problem("unrecognised_file", str(path), "file without extension that is not DICOM")
+            )
     return found
+
+
+def _error_text(exc: BaseException) -> str:
+    """An exception as ``Type: message`` (message cut to 160 characters)."""
+    message = str(exc).strip().splitlines()[0] if str(exc).strip() else ""
+    return f"{type(exc).__name__}: {message[:160]}" if message else type(exc).__name__
 
 
 def _number(value: object) -> float | None:
@@ -898,6 +1022,16 @@ class _DicomSeries:
     orientations: dict[Path, tuple[float, ...]] = field(default_factory=lambda: {})
     positions: list[tuple[float, ...]] = field(default_factory=lambda: [])
     instance_numbers: list[int] = field(default_factory=lambda: [])
+    #: Files read only with ``force=True`` (no preamble / DICM prefix).
+    raw: set[Path] = field(default_factory=lambda: set())
+    #: Files whose PixelData is cut short or missing, with the reason.
+    damaged: dict[Path, str] = field(default_factory=lambda: {})
+    matrices: Counter[str] = field(default_factory=lambda: Counter[str]())
+    descriptions: Counter[str] = field(default_factory=lambda: Counter[str]())
+    numbers: Counter[str] = field(default_factory=lambda: Counter[str]())
+    times: set[str] = field(default_factory=lambda: set())
+    study: str = ""
+    notes: list[str] = field(default_factory=lambda: [])
 
 
 def _floats(value: object, length: int) -> tuple[float, ...] | None:
@@ -1065,7 +1199,7 @@ def _dicom_row(
     ds: pydicom.Dataset | None = None
     for candidate in dict.fromkeys((middle, files[0], files[-1])):
         try:
-            ds = pydicom.dcmread(candidate, stop_before_pixels=True)
+            ds = pydicom.dcmread(candidate, stop_before_pixels=True, force=candidate in series.raw)
             break
         except Exception as exc:  # any unreadable header is recorded, never raised
             problems.append(Problem("unreadable_dicom", str(candidate), type(exc).__name__))
@@ -1079,6 +1213,8 @@ def _dicom_row(
         row["problems"] = "DICOM header could not be read"
         return row
 
+    notes.extend(series.notes)
+    notes.extend(_text_issues(ds))
     modality = _text(ds.get("Modality")).upper()
     description = _text(ds.get("SeriesDescription"))
     protocol = _text(ds.get("ProtocolName"))
@@ -1310,8 +1446,152 @@ def _dicom_row(
             f"{plane.evidence}; angulated stacks: {n_steep} of {len(labels)} instances are "
             "tilted more than 30° from this plane"
         )
+    if row["object_kind"] == "image" and modality in _CROSS_SECTIONAL:
+        missing = [
+            name
+            for name, present in (
+                ("ImageOrientationPatient", iop is not None),
+                ("ImagePositionPatient", bool(series.positions)),
+            )
+            if not present
+        ]
+        if missing:
+            notes.append(f"no {' / '.join(missing)}: plane and slice geometry unknown")
+    notes.extend(_instance_notes(series))
     row["problems"] = "; ".join(notes)
     return row
+
+
+def _instance_notes(series: _DicomSeries) -> list[str]:
+    """Notes about the instances of one series: raw files, damage, mixed headers."""
+    notes: list[str] = []
+    if series.raw:
+        notes.append(
+            f"{len(series.raw)} file(s) without DICOM preamble/DICM prefix, read as raw datasets"
+        )
+    if series.damaged:
+        reasons = Counter(series.damaged.values())
+        names = ", ".join(path.name for path in sorted(series.damaged)[:3])
+        more = f" and {len(series.damaged) - 3} more" if len(series.damaged) > 3 else ""
+        notes.append(
+            f"damaged instances ({names}{more}): "
+            + ", ".join(f"{reason} x{count}" for reason, count in reasons.most_common())
+        )
+    if len(series.matrices) > 1:
+        tally = ", ".join(f"{size} x{count}" for size, count in sorted(series.matrices.items()))
+        notes.append(f"mixed matrix sizes in one series: {tally}")
+    if len(series.descriptions) > 1 or len(series.numbers) > 1:
+        parts = []
+        if len(series.descriptions) > 1:
+            parts.append("SeriesDescription " + " / ".join(sorted(series.descriptions)))
+        if len(series.numbers) > 1:
+            parts.append("SeriesNumber " + " / ".join(sorted(series.numbers, key=natural_key)))
+        if len(series.times) > 1:
+            parts.append("SeriesTime " + " / ".join(sorted(series.times)))
+        notes.append(
+            "SeriesInstanceUID shared by different series (" + ", ".join(parts) + "): they "
+            "are indexed as one row"
+        )
+    return notes
+
+
+def _raw_value(ds: pydicom.Dataset, tag: int) -> object:
+    """The value of *tag* as stored: bytes while pydicom has not converted it yet."""
+    return ds.get_item(tag).value if tag in ds else None
+
+
+def _text_issues(ds: pydicom.Dataset) -> list[str]:
+    """Text that does not fit its declared character set, or is longer than its VR allows.
+
+    Checked on the raw bytes before pydicom decodes them (which replaces what it
+    cannot decode silently): bytes beyond ASCII without a SpecificCharacterSet,
+    bytes that are not UTF-8 under ``ISO_IR 192``, and LO values over 64
+    characters.
+    """
+    issues: list[str] = []
+    charset_value = _raw_value(ds, 0x00080005)
+    if isinstance(charset_value, bytes):
+        charset_value = charset_value.decode("ascii", errors="replace")
+    charsets = {part.strip().upper() for part in _text(charset_value).split("\\") if part.strip()}
+    for name, tag in _TEXT_TAGS:
+        raw = _raw_value(ds, tag)
+        if not isinstance(raw, bytes):
+            continue
+        raw = raw.rstrip(b" \x00")
+        try:
+            text = raw.decode("utf-8")
+            utf8 = True
+        except UnicodeDecodeError:
+            text, utf8 = raw.decode("latin-1"), False
+        if len(text) > _LO_MAX:
+            issues.append(f"{name} has {len(text)} characters (LO allows {_LO_MAX})")
+        if not any(byte >= 0x80 for byte in raw):
+            continue
+        if not charsets or charsets <= {"ISO_IR 6"}:
+            issues.append(f"{name} holds non-ASCII bytes but no SpecificCharacterSet is declared")
+        elif "ISO_IR 192" in charsets and not utf8:
+            issues.append(f"{name} is not valid UTF-8 although SpecificCharacterSet is ISO_IR 192")
+    return issues
+
+
+def _is_image_storage(sop_class: str) -> bool:
+    """Whether a SOPClassUID is a standard storage class that holds pixel data."""
+    return sop_class.startswith(_IMAGE_STORAGE_ROOT) and not sop_class.startswith(
+        _NON_IMAGE_STORAGE
+    )
+
+
+def pixel_data_issue(ds: pydicom.Dataset, size: int) -> str:
+    """What is wrong with an instance's pixel data, from its header alone ('' if nothing).
+
+    *ds* must be read with the pixel data deferred (``defer_size``), so the
+    PixelData element is located but not loaded. An image storage class without
+    any pixel data element is reported; for uncompressed (defined-length) pixel
+    data the file must reach the end of the element, and the element must hold
+    Rows x Columns x NumberOfFrames x SamplesPerPixel x BitsAllocated bits.
+    Encapsulated (compressed) pixel data has no length to compare; only a full
+    decode would find damage there.
+    """
+    element = next((ds.get_item(tag) for tag in _PIXEL_TAGS if tag in ds), None)
+    if element is None:
+        return "no PixelData" if _is_image_storage(_text(ds.get("SOPClassUID"))) else ""
+    length = getattr(element, "length", None)
+    tell = getattr(element, "value_tell", None)
+    if length is None or length == _UNDEFINED_LENGTH:
+        return ""
+    if tell is not None and tell + length > size:
+        return f"file ends inside PixelData ({max(0, size - tell)} of {length} bytes present)"
+    dims = [_number(ds.get(key)) for key in ("Rows", "Columns", "BitsAllocated")]
+    if element.tag != 0x7FE00010 or any(value is None for value in dims):
+        return ""
+    rows_px, columns_px, bits = (int(value or 0) for value in dims)
+    frames = int(_number(ds.get("NumberOfFrames")) or 1)
+    samples = int(_number(ds.get("SamplesPerPixel")) or 1)
+    needed = (rows_px * columns_px * frames * samples * bits + 7) // 8
+    if length < needed:
+        return (
+            f"PixelData holds {length} bytes, Rows x Columns x Frames x Samples x Bits need "
+            f"{needed}"
+        )
+    return ""
+
+
+def _read_instance(path: Path) -> tuple[pydicom.Dataset, bool]:
+    """Read the grouping tags of one file, PixelData located but not loaded.
+
+    A file without preamble and DICM prefix (a raw dataset) is read again with
+    ``force=True`` and accepted when it names a SOP class, series or modality.
+
+    Returns:
+        The dataset and whether it was read as a raw dataset.
+    """
+    try:
+        return pydicom.dcmread(path, defer_size=_DEFER_BYTES, specific_tags=_FAST_TAGS), False
+    except InvalidDicomError:
+        ds = pydicom.dcmread(path, defer_size=_DEFER_BYTES, specific_tags=_FAST_TAGS, force=True)
+        if not any(ds.get(key) for key in ("SOPClassUID", "SeriesInstanceUID", "Modality")):
+            raise
+        return ds, True
 
 
 def _describe_frames(
@@ -1364,13 +1644,20 @@ def _index_dicom(
     groups: dict[str, _DicomSeries] = {}
     for path in paths:
         try:
-            ds = pydicom.dcmread(path, stop_before_pixels=True, specific_tags=_FAST_TAGS)
+            ds, raw = _read_instance(path)
+            size = path.stat().st_size
         except Exception as exc:  # a bad file is recorded and skipped
-            problems.append(Problem("unreadable_dicom", str(path), type(exc).__name__))
+            problems.append(Problem("unreadable_dicom", str(path), _error_text(exc)))
             continue
         uid = _text(ds.get("SeriesInstanceUID")) or f"folder:{path.parent}"
         series = groups.setdefault(uid, _DicomSeries())
         series.files.append(path)
+        if raw:
+            series.raw.add(path)
+        damage = pixel_data_issue(ds, size)
+        if damage:
+            series.damaged[path] = damage
+            problems.append(Problem("damaged_dicom", str(path), damage))
         orientation = _floats(ds.get("ImageOrientationPatient"), 6)
         if orientation is not None:
             series.orientations[path] = orientation
@@ -1380,7 +1667,77 @@ def _index_dicom(
         number = _number(ds.get("InstanceNumber"))
         if number is not None:
             series.instance_numbers.append(int(number))
+        rows_px, columns_px = _number(ds.get("Rows")), _number(ds.get("Columns"))
+        if rows_px and columns_px:
+            series.matrices[f"{int(rows_px)}x{int(columns_px)}"] += 1
+        series.descriptions[_text(ds.get("SeriesDescription"))] += 1
+        series_number = _number(ds.get("SeriesNumber"))
+        series.numbers["" if series_number is None else f"{series_number:g}"] += 1
+        series.times.add(parse_time(ds.get("SeriesTime")))
+        series.study = series.study or _text(ds.get("StudyInstanceUID"))
+    for series in groups.values():
+        for values in (series.descriptions, series.numbers):
+            if "" in values and len(values) > 1:
+                del values[""]  # a missing value on some instances is not a second series
+    _note_split_stacks(groups)
     return [_dicom_row(dataset, root, series, problems) for series in groups.values()]
+
+
+def _along_normal(series: _DicomSeries) -> np.ndarray | None:
+    """Slice positions of a single-orientation series projected on its slice normal."""
+    orientations = set(series.orientations.values())
+    if len(orientations) != 1 or not series.positions:
+        return None
+    iop = next(iter(orientations))
+    normal = np.cross(np.asarray(iop[:3]), np.asarray(iop[3:]))
+    return np.round(np.asarray(series.positions) @ normal, 2)
+
+
+def _note_split_stacks(groups: dict[str, _DicomSeries]) -> None:
+    """Note series that are one stack split over several SeriesInstanceUIDs.
+
+    Series of one study with the same SeriesNumber, SeriesDescription,
+    orientation and matrix whose slice positions do not overlap and together
+    form one evenly spaced stack were probably one series that got two UIDs
+    (an export or anonymisation fault). They stay separate rows; each gets a
+    note naming the other.
+    """
+    keyed: dict[tuple[object, ...], list[tuple[str, np.ndarray]]] = {}
+    for uid, series in groups.items():
+        along = _along_normal(series)
+        if along is None or uid.startswith("folder:"):
+            continue
+        orientation = tuple(round(v, 3) for v in next(iter(series.orientations.values())))
+        key = (
+            series.study,
+            tuple(sorted(series.numbers)),
+            tuple(sorted(series.descriptions)),
+            orientation,
+            tuple(sorted(series.matrices)),
+        )
+        keyed.setdefault(key, []).append((uid, along))
+    partners: dict[str, list[str]] = {}
+    for members in keyed.values():
+        for i, (first, along_a) in enumerate(members):
+            for second, along_b in members[i + 1 :]:
+                if _one_stack(along_a, along_b):
+                    partners.setdefault(first, []).append(second)
+                    partners.setdefault(second, []).append(first)
+    for uid, others in partners.items():
+        groups[uid].notes.append(
+            f"one stack split over {len(others) + 1} SeriesInstanceUIDs: same SeriesNumber, "
+            f"description and geometry, consecutive slice positions (other UID: "
+            f"{', '.join(others)})"
+        )
+
+
+def _one_stack(first: np.ndarray, second: np.ndarray) -> bool:
+    """Whether two sets of slice positions do not overlap and form one even stack."""
+    if set(first.tolist()) & set(second.tolist()):
+        return False  # shared positions: echoes, b-values or repeats, not one stack
+    steps = np.diff(np.sort(np.concatenate([first, second])))
+    median = float(np.median(steps)) if steps.size else 0.0
+    return median > 0 and float(np.ptp(steps)) <= max(0.1, 0.1 * median)
 
 
 # --------------------------------------------------------------------------- #
@@ -1591,6 +1948,73 @@ def _nifti_vs_sidecar(
         if apart > _QFORM_SFORM_TOLERANCE_MM:
             issues.append(f"qform_sform: qform and sform place voxels up to {apart:.1f} mm apart")
     return issues
+
+
+_GZIP_FEXTRA: Final = 0x04
+
+
+def nifti_size_issue(path: Path, image: nib.Nifti1Image, shape: Sequence[int]) -> str:
+    """Whether a NIfTI file holds less voxel data than its header promises ('' if not).
+
+    Cheap checks only: a ``.nii`` file must be at least ``vox_offset`` plus the
+    voxel bytes long; a ``.nii.gz`` file's gzip trailer records the
+    uncompressed size (modulo 2**32), which must match. A gzip file with extra
+    header fields (BGZF, several members) has no single trailer to trust and is
+    not checked. A wrong CRC or a damaged stream whose trailer survived needs
+    a full read: ``check_dataset(deep_check=True)``.
+    """
+    try:
+        # nibabel keeps the data offset on the array proxy, not in the loaded header.
+        offset = int(getattr(image.dataobj, "offset"))  # noqa: B009
+        bits = int(image.header["bitpix"])  # pyright: ignore[reportIndexIssue]
+        size = path.stat().st_size
+    except (AttributeError, KeyError, TypeError, ValueError, OSError):
+        return ""
+    expected = offset + (int(np.prod(np.asarray(shape, dtype=np.int64))) * bits + 7) // 8
+    lower = path.name.lower()
+    if lower.endswith(".nii"):
+        if size < expected:
+            return f"truncated: the file holds {size} bytes, the header needs {expected}"
+        return ""
+    if not lower.endswith(".nii.gz") or size < 18:
+        return ""
+    try:
+        with path.open("rb") as handle:
+            head = handle.read(4)
+            handle.seek(-4, os.SEEK_END)
+            stored = int.from_bytes(handle.read(4), "little")
+    except OSError:
+        return ""
+    if head[:2] != b"\x1f\x8b" or head[3] & _GZIP_FEXTRA:
+        return ""
+    if stored != expected % 2**32:
+        return (
+            f"truncated or damaged: the gzip stream ends with an uncompressed size of {stored} "
+            f"bytes, the header needs {expected}"
+        )
+    return ""
+
+
+def _scaling_issue(path: Path, image: nib.Nifti1Image) -> list[str]:
+    """A note when ``scl_slope`` / ``scl_inter`` cannot scale voxels.
+
+    NaN in both (nibabel's "unscaled") and a zero slope mean no scaling; an
+    infinite value, or a NaN intercept under a real slope, is invalid. The
+    values are read from the file's own header bytes: nibabel replaces invalid
+    ones in the header it returns.
+    """
+    try:
+        with ImageOpener(str(path)) as handle:
+            raw = type(image.header).from_fileobj(handle)
+        slope = float(raw["scl_slope"])  # pyright: ignore[reportIndexIssue]
+        inter = float(raw["scl_inter"])  # pyright: ignore[reportIndexIssue]
+    except Exception:  # an unreadable header was reported when the image was loaded
+        return []
+    invalid = np.isinf(slope) or np.isinf(inter)
+    invalid |= bool(np.isfinite(slope) and slope != 0 and np.isnan(inter))
+    if not invalid:
+        return []
+    return [f"invalid scaling: scl_slope {slope:g}, scl_inter {inter:g}"]
 
 
 def _channel_name(layout: Layout, path: Path, case: object, n_volumes: int | None) -> str:
@@ -1810,6 +2234,17 @@ def _nifti_row(
             header = read_volume_header(path)
             shape, zooms, affine = header.shape, list(header.zooms), header.affine
         n_volumes = shape[3] if len(shape) > 3 else 1
+        if image is not None:
+            damage = nifti_size_issue(path, image, shape)
+            if damage:
+                notes.append(damage)
+                problems.append(Problem("damaged_nifti", str(path), damage))
+            notes.extend(_scaling_issue(path, image))
+        determinant = float(np.linalg.det(affine[:3, :3])) if affine.shape[0] >= 3 else 0.0
+        if not np.isfinite(determinant) or abs(determinant) < 1e-12:
+            notes.append(
+                "degenerate affine (determinant 0): orientation and voxel positions unknown"
+            )
         plane = plane_from_affine(affine, shape)
         if len(shape) >= 2:
             row["matrix"] = f"{shape[0]}x{shape[1]}"
@@ -1827,7 +2262,7 @@ def _nifti_row(
         if len(shape) > 3 and shape[3] > 1:
             notes.append(f"4D file with {shape[3]} volumes")
     except Exception as exc:  # truncated, missing annex content, not NIfTI ...
-        problems.append(Problem("unreadable_nifti", str(path), type(exc).__name__))
+        problems.append(Problem("unreadable_nifti", str(path), _error_text(exc)))
         what = "NIfTI" if volume_kind == "nifti" else "image"
         notes.append(f"{what} header could not be read ({type(exc).__name__})")
 

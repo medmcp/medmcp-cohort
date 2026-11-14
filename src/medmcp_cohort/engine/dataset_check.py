@@ -2,9 +2,11 @@
 
 Works on the series index (and the index's own problem list) only; every field
 it needs was stored by ``build_series_index``, so no image or sidecar is read
-again. Each rule compares two sources that should agree — a name and a header,
-two sessions of one person, a series and the rest of its protocol — and reports
-both values. Nothing is corrected and nothing is chosen.
+again, unless the opt-in deep check is asked for, which reads every NIfTI file
+to the end (:mod:`medmcp_cohort.engine.deep_check`). Each rule compares two
+sources that should agree — a name and a header, two sessions of one person, a
+series and the rest of its protocol — and reports both values. Nothing is
+corrected and nothing is chosen.
 
 An unknown value is never a finding by itself: a rule only fires when both
 sides it compares are known.
@@ -209,7 +211,74 @@ _ACTIONS: Final[dict[str, str]] = {
     "qform_sform_mismatch": (
         "The two NIfTI affines disagree; tools may place the image differently."
     ),
+    "damaged_file": (
+        "Re-export or re-copy the file from the source; its image data is incomplete or "
+        "corrupt and must not be used as it is."
+    ),
+    "non_finite_voxels": (
+        "Check how the image was made; NaN or infinite voxels break statistics and most tools."
+    ),
+    "missing_geometry": (
+        "Re-export the series with its geometry; without it the plane and slice order "
+        "are unknown and 3D processing is not possible."
+    ),
+    "text_encoding": (
+        "Check the text in a DICOM viewer; names may show wrong characters (the "
+        "SpecificCharacterSet does not match, or the value is longer than allowed)."
+    ),
+    "split_series": (
+        "Check whether these series are one acquisition; merge them before 3D processing if so."
+    ),
+    "shared_series_uid": (
+        "Separate the series (by SeriesNumber or description) before using them; the index "
+        "shows them as one row."
+    ),
+    "mixed_matrix": "Check whether the series holds several acquisitions; split it before use.",
+    "invalid_scaling": (
+        "Re-convert or fix scl_slope / scl_inter; readers disagree on how to scale these voxels."
+    ),
+    "degenerate_affine": (
+        "Re-convert the image with its orientation; its voxel positions are undefined."
+    ),
+    "raw_dicom": (
+        "Nothing to do unless other tools fail to read these files; they lack the preamble."
+    ),
+    "empty_file": "Find the missing content; the file is empty.",
+    "unrecognised_file": "Check what the file is; it sits among DICOM files but is not one.",
+    "symlink_loop": "Remove or fix the symlink; it points back to a folder above it.",
+    "symlink_not_followed": (
+        "Index the folder the symlink points to separately if its images belong to this dataset."
+    ),
 }
+
+#: Notes in an index row's ``problems`` that become findings: pattern, severity, kind.
+_ROW_NOTES: Final[tuple[tuple[re.Pattern[str], Severity, str], ...]] = (
+    (re.compile(r"damaged instances \([^;]*"), "error", "damaged_file"),
+    (re.compile(r"truncated[^;]*"), "error", "damaged_file"),
+    (re.compile(r"degenerate affine[^;]*"), "error", "degenerate_affine"),
+    (
+        re.compile(r"no ImageOrientationPatient[^;]*|no ImagePositionPatient[^;]*"),
+        "warning",
+        "missing_geometry",
+    ),
+    (re.compile(r"one stack split over[^;]*"), "warning", "split_series"),
+    (
+        re.compile(r"SeriesInstanceUID shared by different series[^;]*"),
+        "warning",
+        "shared_series_uid",
+    ),
+    (re.compile(r"mixed matrix sizes in one series[^;]*"), "warning", "mixed_matrix"),
+    (re.compile(r"invalid scaling[^;]*"), "warning", "invalid_scaling"),
+    (
+        re.compile(
+            r"\w+ holds non-ASCII bytes[^;]*|\w+ is not valid UTF-8[^;]*|"
+            r"\w+ has \d+ characters \(LO allows[^;]*"
+        ),
+        "info",
+        "text_encoding",
+    ),
+    (re.compile(r"\d+ file\(s\) without DICOM preamble[^;]*"), "info", "raw_dicom"),
+)
 
 
 @dataclass
@@ -1056,6 +1125,36 @@ def _check_duplicates(images: pd.DataFrame, out: _Collector) -> None:
         )
 
 
+def _check_row_notes(frame: pd.DataFrame, out: _Collector) -> None:
+    """Findings for damage and header faults the index noted on a row (see :data:`_ROW_NOTES`)."""
+    noted = rows(frame, col(frame, "problems") != "")
+    for row in _each(noted):
+        text = str(row["problems"])
+        for pattern, severity, kind in _ROW_NOTES:
+            matches = [match.group(0).strip() for match in pattern.finditer(text)]
+            if matches:
+                out.add(severity, kind, "; ".join(matches), row=row, value_a=kind)
+
+
+def _check_deep(frame: pd.DataFrame, out: _Collector) -> None:
+    """Findings of the full-read check (:mod:`medmcp_cohort.engine.deep_check`)."""
+    from medmcp_cohort.engine.deep_check import deep_check
+
+    by_path = {str(row["path"]): row for row in _each(frame)}
+    for finding in deep_check(frame):
+        row = by_path.get(finding.path)
+        severity: Severity = "error" if finding.kind == "damaged_file" else "warning"
+        out.add(
+            severity,
+            finding.kind,
+            f"{finding.what} (deep check)",
+            row=row,
+            path=finding.path,
+            value_a=finding.kind,
+            value_b=finding.value,
+        )
+
+
 def _check_files(frame: pd.DataFrame, problems: pd.DataFrame | None, out: _Collector) -> None:
     lacking = (col(frame, "object_kind") == "image") & col(frame, "problems").str.contains(
         "no JSON sidecar"
@@ -1083,6 +1182,18 @@ def _check_files(frame: pd.DataFrame, problems: pd.DataFrame | None, out: _Colle
             "archive not opened: images inside it are not indexed; extract it first",
         ),
         "no_images": ("warning", "no_images", "the folder holds only tables, no images"),
+        "empty_file": ("warning", "empty_file", "zero-byte file without extension"),
+        "unrecognised_file": (
+            "info",
+            "unrecognised_file",
+            "file without extension next to DICOM files that is not DICOM",
+        ),
+        "symlink_loop": ("warning", "symlink_loop", "folder symlink loop, not followed"),
+        "symlink_not_followed": (
+            "info",
+            "symlink_not_followed",
+            "folder symlink, not followed",
+        ),
     }
     records = problems.to_dict("records")
     # An empty session folder is reported once, not again for its empty subfolders.
@@ -1113,6 +1224,7 @@ def check_index(
     problems: pd.DataFrame | None = None,
     dataset_dir: Path | None = None,
     pixels: pd.DataFrame | None = None,
+    deep_check: bool = False,
 ) -> CheckResult:
     """Run every discrepancy rule over a series index.
 
@@ -1123,6 +1235,9 @@ def check_index(
         dataset_dir: The indexed folder, used to compare folder names with
             patient ids.
         pixels: ``pixel_regions.csv`` from ``identify_body_regions``, or None.
+        deep_check: Also read every NIfTI file to the end (bad gzip CRC, damaged
+            streams, NaN or infinite voxels); slow on large datasets. See
+            :mod:`medmcp_cohort.engine.deep_check`.
 
     Returns:
         A :class:`CheckResult` with one row per finding.
@@ -1144,6 +1259,9 @@ def check_index(
     _check_series_integrity(images, out)
     _check_duplicates(images, out)
     _check_files(frame, problems, out)
+    _check_row_notes(frame, out)
+    if deep_check:
+        _check_deep(frame, out)
     findings = pd.DataFrame(out.records, columns=pd.Index(FINDING_COLUMNS))
     if len(findings):
         findings["_order"] = col(findings, "severity").map(SEVERITY_ORDER)
