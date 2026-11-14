@@ -19,6 +19,7 @@ CHECK_OFFER = (
 )
 _MAX_AVAILABILITY_ROWS = 40
 _MAX_SUBJECTS = 60
+_MAX_HINTS = 30
 
 SequenceName = Literal[
     "T1",
@@ -106,6 +107,8 @@ class IndexDatasetResult(TypedDict):
         problem_examples: Up to three example paths per kind.
         description: One line saying what the folder holds (counts, modalities,
             sequences); the MedMCP core quotes it when a chat names the folder.
+        pixel_hints_summary: With ``pixel_hints=True``: what the image model
+            suggested (see ``pixel_second_opinion``); empty otherwise.
         _render: Mandatory display instructions for this result.
     """
 
@@ -154,6 +157,7 @@ class IndexDatasetResult(TypedDict):
     problems: dict[str, int]
     problem_examples: dict[str, list[str]]
     description: str
+    pixel_hints_summary: str
     _render: str
 
 
@@ -191,7 +195,9 @@ def _index_dir(root: Path, output_dir: Path | None, dirname: str) -> Path:
     return out
 
 
-def index_dataset(dataset_dir: Path, output_dir: Path | None = None) -> IndexDatasetResult:
+def index_dataset(
+    dataset_dir: Path, output_dir: Path | None = None, pixel_hints: bool = False
+) -> IndexDatasetResult:
     """Use this when asked what is in a folder of scans: subjects, sessions, sequences, dates.
 
     Call it once, first, for ANY question about the contents of an imaging folder:
@@ -221,6 +227,11 @@ def index_dataset(dataset_dir: Path, output_dir: Path | None = None) -> IndexDat
             contains the dataset (such as the workspace itself) gets the index in
             its own ``.medmcp/<dataset path>/`` instead of loose files at its top.
             Writing outside the workspace is not permitted.
+        pixel_hints: Optional; leave it out (off). True also runs
+            ``pixel_second_opinion`` on the new index: an image model suggests
+            T1/T2/FLAIR for brain MR series whose sequence is unknown and a body
+            region where headers name none (CPU, about half a second per such
+            series). Use it only when the user asks for it.
 
     Returns:
         An :class:`IndexDatasetResult`: counts plus the path of the index. The
@@ -310,6 +321,23 @@ def index_dataset(dataset_dir: Path, output_dir: Path | None = None) -> IndexDat
             f"END your answer with this line (once per dataset): {CHECK_OFFER} If the user "
             "agrees, call check_dataset(index_path)."
         )
+    unsure = int(summary.get("n_unknown_sequence", 0) or 0) + int(
+        summary.get("n_low_confidence_sequence", 0) or 0
+    )
+    summary["pixel_hints_summary"] = ""
+    if pixel_hints and summary["n_series"]:
+        opinion = pixel_second_opinion(index_path)
+        summary["pixel_hints_summary"] = opinion["summary"]
+        render += (
+            f"PIXEL HINTS — say this too: {opinion['summary']} Present them only as hints "
+            "next to the header value, never as the sequence.\n"
+        )
+    elif unsure and summary["n_series"]:
+        render += (
+            f"OFFER (one line): {unsure} series have an unknown or unsure sequence; "
+            "pixel_second_opinion can ask an image model for a T1/T2/FLAIR hint on brain "
+            "MR (unverified, CPU, about half a second per series).\n"
+        )
     return IndexDatasetResult(**summary, _render=render)  # type: ignore[typeddict-item]
 
 
@@ -388,6 +416,10 @@ class SummarizeDatasetResult(TypedDict):
         groups_table_markdown: ``groups`` as a table, ready to show ("" without
             ``group_by``).
         groups_path: CSV of ``groups``, or None.
+        n_pixel_hints: Series with a hint from ``pixel_second_opinion`` (0 if it
+            was not run).
+        pixel_hints: Those hints, one line each: the header value first, then what
+            the pixels suggest, "unverified" (truncated).
         _render: Mandatory display instructions for this result.
     """
 
@@ -442,6 +474,8 @@ class SummarizeDatasetResult(TypedDict):
     group_combinations: dict[str, int] | None
     groups_table_markdown: str
     groups_path: str | None
+    n_pixel_hints: int
+    pixel_hints: list[str]
     _render: str
 
 
@@ -502,6 +536,7 @@ def summarize_dataset(
     # Imported here, not at module scope: this pulls in pandas, and importing it
     # eagerly would slow every startup handshake.
     from medmcp_cohort.engine.dataset_query import (
+        filter_collection,
         load_index,
         load_tables,
         markdown_table,
@@ -510,8 +545,9 @@ def summarize_dataset(
     )
 
     source = resolve_index_path(index_path)
+    index_frame = load_index(source)
     summary = summarize_index(
-        load_index(source),
+        index_frame,
         require or [],
         tables=load_tables(source),
         collection=collection,
@@ -564,6 +600,9 @@ def summarize_dataset(
     facts["groups_table_markdown"] = (
         markdown_table(summary.groups, _MAX_TABLE_ROWS) if group_by else ""
     )
+    hint_lines = _hint_lines(source, filter_collection(index_frame, collection))
+    facts["n_pixel_hints"] = len(hint_lines)
+    facts["pixel_hints"] = hint_lines[:_MAX_HINTS]
     dates_note = str(facts["dates"]["note"])
     facts["_render"] = (
         "DISPLAY RULES — follow exactly. This one result is complete: do NOT call "
@@ -615,6 +654,13 @@ def summarize_dataset(
             "group_combinations (subjects per combination of values, e.g. 'Intraop + Preop' "
             "= subjects with both).\n"
             if group_by
+            else ""
+        )
+        + (
+            "PIXEL HINTS — list pixel_hints as they are (header value first, then what the "
+            "image model suggests, 'unverified'). They are not labels: the counts above "
+            "and select_series use the header labels only.\n"
+            if hint_lines
             else ""
         )
         + "NEXT ACTION: to pick series or subjects by sequence, contrast, plane, "
@@ -1239,7 +1285,12 @@ def check_dataset(
         else None
     )
     result = check_index(
-        frame, problems=problems, dataset_dir=dataset_dir, pixels=pixels, deep_check=deep_check
+        frame,
+        problems=problems,
+        dataset_dir=dataset_dir,
+        pixels=pixels,
+        deep_check=deep_check,
+        pixel_hints=_pixel_hints(source),
     )
     out_dir = _writable_dir(
         Path(output_dir) if output_dir is not None else source.parent,
@@ -1340,7 +1391,14 @@ def check_dataset(
             )
             + "These are findings, not verdicts: say that a person should look at the "
             "series, and do not rename, relabel, move or delete anything.\n"
-            "NEXT ACTION: ask whether the user wants to exclude flagged series "
+            + (
+                "pixel_hint rows are suggestions from an image model for series whose "
+                "header says nothing ('header: unknown; pixels suggest FLAIR (0.91), "
+                "unverified'): quote them that way, never as the sequence or region.\n"
+                if bool((findings["kind"] == "pixel_hint").any())
+                else ""
+            )
+            + "NEXT ACTION: ask whether the user wants to exclude flagged series "
             "(select_series) or go through the errors one by one."
         ),
     )
@@ -1444,5 +1502,190 @@ def identify_body_regions(
             "the body part itself.\n"
             "NEXT ACTION: offer `check_dataset`, which now also reports series whose header "
             "and image disagree."
+        ),
+    )
+
+
+class PixelSecondOpinionResult(TypedDict):
+    """What the pixels suggest where the headers say nothing or are unsure."""
+
+    summary: str
+    available: bool
+    n_looked_at: int
+    n_sequence_hints: int
+    n_region_hints: int
+    statuses: dict[str, int]
+    sequence_hints: dict[str, int]
+    hint_threshold: float
+    hints_table: str
+    pixel_hints_path: str
+    _render: str
+
+
+def _hint_lines(index_csv: Path, frame: pd.DataFrame | None = None) -> list[str]:
+    """One line per pixel hint of the index (within *frame*'s series, if given)."""
+    from medmcp_cohort.engine.pixels import hint_text
+
+    hints = _pixel_hints(index_csv)
+    if hints is None:
+        return []
+    paths = None if frame is None else set(frame["path"].astype(str))
+    lines: list[str] = []
+    for hint in cast("list[dict[str, object]]", hints.to_dict("records")):
+        if paths is not None and str(hint.get("path", "")) not in paths:
+            continue
+        if not hint.get("pixel_sequence_hint") and not (
+            hint.get("pixel_region") and not hint.get("header_region")
+        ):
+            continue
+        name = str(hint.get("series_description", "") or Path(str(hint.get("path", ""))).name)
+        lines.append(
+            f"{hint.get('subject_id', '')} {hint.get('session_id', '')} '{name}': "
+            + hint_text(hint)
+        )
+    return lines
+
+
+def _pixel_hints(index_csv: Path) -> pd.DataFrame | None:
+    """The ``pixel_hints.csv`` next to an index, or None."""
+    import pandas as pd
+
+    from medmcp_cohort.engine.pixels import PIXEL_HINTS_FILENAME
+
+    path = index_csv.with_name(PIXEL_HINTS_FILENAME)
+    if not path.is_file():
+        return None
+    return pd.read_csv(path, dtype=str, keep_default_na=False)
+
+
+def pixel_second_opinion(
+    index_path: Path,
+    collection: str | None = None,
+    max_series: int = 500,
+) -> PixelSecondOpinionResult:
+    """Ask the image model where the headers are silent: sequence hint and body region.
+
+    Looks only at series that need it: MR image series whose sequence is
+    ``unknown`` or low-confidence, and series whose header and name state no body
+    region. One to three slices per series go to BiomedCLIP (on this machine, CPU,
+    no network). For brain MR (header says head, or the image clearly shows a head)
+    it suggests T1, T2 or FLAIR, only those three and only when the model is sure
+    enough (probability >= 0.71; on 1,658 open brain MR series 837 of 842 such
+    hints were right, and 57 % of T1/T2/FLAIR series got one); a DWI, ADC,
+    STIR or PD look gives no hint. Body region as in ``identify_body_regions``.
+    The result is a separate table
+    (``pixel_hints.csv``, ``pixel_source = "pixels, unverified"``): the header
+    labels in the index are never changed, and ``select_series`` still selects by
+    header labels only. ``summarize_dataset``, ``review_selection`` and
+    ``check_dataset`` show the hints as hints. About half a second per series.
+
+    Args:
+        index_path: The indexed dataset folder or its ``series_index.csv``.
+        collection: Optional, one collection only.
+        max_series: Look at no more than this many series.
+    """
+    import pandas as pd
+
+    from medmcp_cohort.engine.dataset_query import (
+        filter_collection,
+        load_index,
+        markdown_table,
+        resolve_index_path,
+    )
+    from medmcp_cohort.engine.pixels import (
+        HINT_STATUSES,
+        PIXEL_HINT_COLUMNS,
+        PIXEL_HINTS_FILENAME,
+        SEQUENCE_HINT_MIN_P,
+        hint_text,
+        pixels_unavailable,
+        second_opinion,
+        wants_sequence_hint,
+    )
+
+    source = resolve_index_path(index_path)
+    out_path = source.with_name(PIXEL_HINTS_FILENAME)
+    unavailable = pixels_unavailable()
+    if unavailable is not None:
+        sentence = f"No second opinion: {unavailable}. The header labels stand as they are."
+        return PixelSecondOpinionResult(
+            summary=sentence,
+            available=False,
+            n_looked_at=0,
+            n_sequence_hints=0,
+            n_region_hints=0,
+            statuses={},
+            sequence_hints={},
+            hint_threshold=SEQUENCE_HINT_MIN_P,
+            hints_table="",
+            pixel_hints_path="",
+            _render=f"SAY THIS SENTENCE: {sentence}\nDo not try to install anything.",
+        )
+    from medmcp_cohort.engine.dataset_check import stated_region
+
+    frame = filter_collection(load_index(source), collection)
+    records = [{str(k): str(v) for k, v in r.items()} for r in frame.to_dict(orient="records")]
+    wanted = [
+        r
+        for r in records
+        if wants_sequence_hint(r)
+        or (
+            not stated_region(r)
+            and r.get("object_kind", "image") in ("image", "")
+            and r.get("is_localizer", "").lower() != "true"
+        )
+    ]
+    results = second_opinion(wanted[:max_series])
+    table = pd.DataFrame(results, columns=pd.Index(PIXEL_HINT_COLUMNS))
+    _save_csv(table, out_path)
+    statuses = {s: int((table["status"] == s).sum()) for s in HINT_STATUSES}
+    hints = table[table["pixel_sequence_hint"] != ""]
+    regions = table[(table["pixel_region"] != "") & (table["header_region"] == "")]
+    shown = cast(
+        "pd.DataFrame",
+        table[(table["pixel_sequence_hint"] != "") | (table["pixel_region"] != "")],
+    ).copy()
+    shown["hint"] = [
+        hint_text(r) for r in cast("list[dict[str, object]]", shown.to_dict("records"))
+    ]
+    n_skipped = max(0, len(wanted) - max_series)
+    sentence = (
+        f"Looked at {len(table)} series whose headers say nothing or are unsure: "
+        f"{len(hints)} with a sequence hint (T1/T2/FLAIR, brain MR only), "
+        f"{statuses['unsure']} unsure, {statuses['not_brain']} not brain MR (no sequence "
+        f"hint), {len(regions)} with a body region the header lacks, "
+        f"{statuses['unreadable']} unreadable"
+        + (f"; {n_skipped} more not looked at (max_series)" if n_skipped else "")
+        + ". All are pixels, unverified; the header labels are unchanged."
+    )
+    return PixelSecondOpinionResult(
+        summary=sentence,
+        available=True,
+        n_looked_at=len(table),
+        n_sequence_hints=len(hints),
+        n_region_hints=len(regions),
+        statuses=statuses,
+        sequence_hints={
+            str(k): int(v)
+            for k, v in cast("pd.Series", hints["pixel_sequence_hint"]).value_counts().items()
+        },
+        hint_threshold=SEQUENCE_HINT_MIN_P,
+        hints_table=markdown_table(
+            cast("pd.DataFrame", shown[["subject_id", "session_id", "series_description", "hint"]]),
+            _MAX_TABLE_ROWS,
+        )
+        if len(shown)
+        else "",
+        pixel_hints_path=str(out_path),
+        _render=(
+            "DISPLAY RULES — follow exactly:\n"
+            f"SAY THIS SENTENCE: {sentence}\n"
+            "Paste hints_table as it is. Every hint is a suggestion from an image model, "
+            "shown next to the header value ('header: unknown; pixels suggest FLAIR (0.91), "
+            "unverified'): never call a series FLAIR (or any sequence) because of a hint, "
+            "never select, count or roll out by hints, and say that a person should look "
+            "at the series to confirm.\n"
+            "NEXT ACTION: summarize_dataset, review_selection and check_dataset now show "
+            "these hints; offer check_dataset."
         ),
     )
