@@ -10,7 +10,7 @@ description: >
   confirm one series per input before a multi-input pipeline roll-out ("pick
   the T1, T1+contrast and FLAIR for every session"), then draw the participant
   flow diagram (CONSORT / STARD) of that selection. Works on DICOM,
-  NIfTI and BIDS folders through one table with a row per series.
+  NIfTI, BIDS, MetaImage and NRRD folders through one table with a row per series.
 license: GPL-3.0-or-later
 compatibility: Requires the medmcp-cohort MCP server (console script medmcp-cohort).
 ---

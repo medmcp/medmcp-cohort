@@ -540,7 +540,7 @@ def test_empty_folder_gives_an_empty_index(tmp_path: Path) -> None:
     (tmp_path / "nothing" / "sub").mkdir(parents=True)
     result = index_dataset(tmp_path / "nothing", tmp_path / "out")
     assert result["n_series"] == 0
-    assert "No DICOM or NIfTI image was found" in result["_render"]
+    assert "No DICOM, NIfTI, MetaImage or NRRD image found" in result["_render"]
     with pytest.raises(NotADirectoryError):
         index_dataset(tmp_path / "missing", tmp_path / "out")
 

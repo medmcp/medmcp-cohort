@@ -139,17 +139,23 @@ _GLUED_PLANE = re.compile(
 )
 
 
+# "3DT1", "2DFLAIR" (WMH 2017): a dimension glued to a weighting.
+_GLUED_DIMENSION = re.compile(r"(?<![a-z0-9])([23]d)(?=(?:t1|t2|pd|flair|stir)(?![0-9]))")
+
+
 def normalise(text: str) -> str:
     """Lower-case *text* and turn separators into single spaces.
 
     ``AddPost`` and ``sT1W`` are split at the lower-to-upper boundary first, so
     vendor prefixes (Philips ``s``/``e``/``d``) and glued words become tokens;
     so are ``STIRtoPET`` (``stir to pet``) and a plane glued to a weighting
-    (``AXT1`` becomes ``ax t1``). ``+`` and ``*`` are kept because ``+C`` and
+    (``AXT1`` becomes ``ax t1``), as is a dimension glued to a weighting
+    (``3DT1`` becomes ``3d t1``). ``+`` and ``*`` are kept because ``+C`` and
     ``T2*`` carry meaning.
     """
     text = _CAMEL.sub(" ", _GLUED_TO.sub(" to ", text)).lower()
-    return _GLUED_PLANE.sub(r"\1 ", _SEPARATORS.sub(" ", text)).strip()
+    text = _GLUED_PLANE.sub(r"\1 ", _SEPARATORS.sub(" ", text))
+    return _GLUED_DIMENSION.sub(r"\1 ", text).strip()
 
 
 @dataclass(frozen=True)
@@ -239,7 +245,7 @@ _BARE_IR = _tok(r"ir")
 # readout-segmented sequence, not a segmentation.
 _SEGMENTATION = _tok(
     r"seg|segmentation|dseg|probseg|lesionseg|mask|masks|consensus|ground ?truth|gt|"
-    r"labels?|labelmap|roi|annotation"
+    r"labels?|labelmap|roi|annotation|wmh|lesions?"
 )
 _TIRM = _tok(r"tirm")
 _T1_TOKEN = re.compile(r"(?<![a-z0-9])t1(?![0-9])")
@@ -433,6 +439,12 @@ def _name_label(
     text: str, params: AcquisitionParams, *, is_filename: bool, modality: str = ""
 ) -> SequenceLabel | None:
     """Apply the name rules to one normalised text."""
+    if is_filename and " to " in f" {text} ":
+        # "FLAIR_to_T1_warped": a registered copy is named after its source first,
+        # the target after "to"; the target's weighting is not the image's.
+        head = f" {text} ".split(" to ")[0].strip()
+        if head:
+            text = head
     if is_filename:
         mask = _SEGMENTATION.search(text)
         if mask is not None:

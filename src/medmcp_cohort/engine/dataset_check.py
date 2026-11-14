@@ -186,6 +186,8 @@ _ACTIONS: Final[dict[str, str]] = {
     ),
     "sidecar_without_image": "Find the missing image or remove the orphaned sidecar.",
     "empty_folder": "Check whether data is missing from this folder.",
+    "archive_not_indexed": "Extract the archive and index the extracted folder.",
+    "no_images": "Point to the folder that holds the images; this one holds only tables.",
     "missing_instances": (
         "Re-export the series; images are missing between the first and last instance."
     ),
@@ -1038,13 +1040,20 @@ def _check_files(frame: pd.DataFrame, problems: pd.DataFrame | None, out: _Colle
         )
     if problems is None or problems.empty:
         return
-    kinds: dict[str, tuple[str, str]] = {
+    kinds: dict[str, tuple[Severity, str, str]] = {
         "sidecar_without_image": (
+            "info",
             "sidecar_without_image",
             "JSON sidecar without an image next to it",
         ),
-        "session_without_images": ("empty_folder", "session folder without any image"),
-        "empty_folder": ("empty_folder", "empty folder"),
+        "session_without_images": ("info", "empty_folder", "session folder without any image"),
+        "empty_folder": ("info", "empty_folder", "empty folder"),
+        "archive_not_indexed": (
+            "warning",
+            "archive_not_indexed",
+            "archive not opened: images inside it are not indexed; extract it first",
+        ),
+        "no_images": ("warning", "no_images", "the folder holds only tables, no images"),
     }
     records = problems.to_dict("records")
     # An empty session folder is reported once, not again for its empty subfolders.
@@ -1056,9 +1065,9 @@ def _check_files(frame: pd.DataFrame, problems: pd.DataFrame | None, out: _Colle
         mapped = kinds.get(str(record["kind"]))
         if mapped is not None:
             out.add(
-                "info",
                 mapped[0],
                 mapped[1],
+                mapped[2],
                 path=record["path"],
                 series=Path(str(record["path"])).name,
             )

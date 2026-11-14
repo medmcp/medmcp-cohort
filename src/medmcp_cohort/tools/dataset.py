@@ -96,6 +96,10 @@ class IndexDatasetResult(TypedDict):
         tables: The first of them: path, rows, columns, and which columns look
             like a subject id, a date, a time span or a visit label.
         tables_path: CSV listing all described tables, or None when there are none.
+        n_archives: Archive files (.zip, .tar, .tar.gz ...) found; never opened.
+        archives: Up to 8 of their paths.
+        no_images_note: Why there are no (or not all) images: archives to extract,
+            or only tables; empty otherwise.
         n_series_with_problems: Series carrying a note in their ``problems`` column.
         n_problems: Dataset-level problems recorded.
         problems: Dataset-level problems per kind.
@@ -140,6 +144,9 @@ class IndexDatasetResult(TypedDict):
     n_tables: int
     tables: list[dict[str, object]]
     tables_path: str | None
+    n_archives: int
+    archives: list[str]
+    no_images_note: str
     n_series_with_problems: int
     n_problems: int
     problems: dict[str, int]
@@ -192,8 +199,9 @@ def index_dataset(dataset_dir: Path, output_dir: Path | None = None) -> IndexDat
     coronal ones". Never list folders or read headers by shell or script for
     these questions.
 
-    Walks a folder holding DICOM, NIfTI (with or without JSON sidecars), BIDS or
-    a mix, reads headers only (no pixel data), and writes ``series_index.csv``:
+    Walks a folder holding DICOM, NIfTI (with or without JSON sidecars), BIDS,
+    MetaImage (.mha/.mhd) or NRRD, or a mix, reads headers only (no pixel data),
+    and writes ``series_index.csv``:
     one row per series with subject, session, session date, sequence, contrast,
     plane, voxel size, scanner, age and sex. If the folder holds several
     collections (e.g. ``cross_sectional/`` and ``longitudinal/``) the counts are
@@ -267,8 +275,8 @@ def index_dataset(dataset_dir: Path, output_dir: Path | None = None) -> IndexDat
     if summary["n_series"] == 0:
         render = (
             "DISPLAY RULES — follow exactly:\n"
-            "No DICOM or NIfTI image was found in this folder. Say so and ask for the "
-            "right folder; do not search by shell.\n"
+            f"SAY THIS: {summary['no_images_note']} Ask for the right folder (or for the "
+            "archives to be extracted); do not search or extract by shell.\n"
         )
     else:
         collections = (
