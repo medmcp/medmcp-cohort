@@ -76,6 +76,7 @@ INDEX_COLUMNS: Final[tuple[str, ...]] = (
     "voxel_z_mm",
     "slice_thickness_mm",
     "n_slices",
+    "n_frames",
     "tr_ms",
     "te_ms",
     "ti_ms",
@@ -107,10 +108,14 @@ INDEX_COLUMNS: Final[tuple[str, ...]] = (
 )
 
 #: Columns added after schema 3; an older index without them still loads (empty).
-OPTIONAL_COLUMNS: Final[tuple[str, ...]] = ("acquisition_time", "extent_mm")
+OPTIONAL_COLUMNS: Final[tuple[str, ...]] = (
+    "acquisition_time",
+    "extent_mm",
+    "n_frames",
+)
 
 #: Version of the index layout; bump when columns or their meaning change.
-INDEX_SCHEMA_VERSION: Final = 4
+INDEX_SCHEMA_VERSION: Final = 5
 #: Folder inside a dataset that holds the index and the tables derived from it.
 INDEX_DIRNAME: Final = ".medmcp"
 INDEX_FILENAME: Final = "series_index.csv"
@@ -582,6 +587,22 @@ def _dicom_value(ds: pydicom.Dataset, key: str, group: str = "", group_key: str 
     return value
 
 
+def _frame_positions(ds: pydicom.Dataset) -> list[tuple[float, ...]]:
+    """ImagePositionPatient of every frame of an enhanced multi-frame instance."""
+    positions: list[tuple[float, ...]] = []
+    try:
+        frames = ds.get("PerFrameFunctionalGroupsSequence") or []
+        for item in frames:
+            planes = item.get("PlanePositionSequence")
+            if planes:
+                position = _floats(planes[0].get("ImagePositionPatient"), 3)
+                if position is not None:
+                    positions.append(position)
+    except (AttributeError, IndexError, KeyError, TypeError):
+        return []
+    return positions
+
+
 def _slice_spacing(
     series: _DicomSeries, iop: tuple[float, ...] | None
 ) -> tuple[float, float] | None:
@@ -738,6 +759,10 @@ def _dicom_row(
     between = _number(
         _dicom_value(ds, "SpacingBetweenSlices", "PixelMeasuresSequence", "SpacingBetweenSlices")
     )
+    frame_positions = _frame_positions(ds) if enhanced else []
+    if enhanced and frame_positions and not series.positions:
+        # Enhanced files carry their slice positions per frame, not per file.
+        series.positions = list(dict.fromkeys(frame_positions))
     spacing_stats = None if len(planes) > 1 else _slice_spacing(series, iop)
     measured = None if spacing_stats is None else spacing_stats[0]
     if spacing_stats is not None:
@@ -746,7 +771,8 @@ def _dicom_row(
         row["voxel_y_mm"], row["voxel_x_mm"] = _round(spacing[0]), _round(spacing[1])
     row["voxel_z_mm"] = _round(measured if measured is not None else between or thickness)
     row["slice_thickness_mm"] = _round(thickness)
-    row["n_slices"] = int(n_frames) if enhanced and n_frames is not None else len(files)
+    row["n_slices"] = len(files)
+    row["n_frames"] = len(files)
     rows_px, columns_px = _number(ds.get("Rows")), _number(ds.get("Columns"))
     if rows_px and columns_px:
         row["matrix"] = f"{int(rows_px)}x{int(columns_px)}"
@@ -769,9 +795,15 @@ def _dicom_row(
     if not enhanced:
         gaps = _instance_gaps(series.instance_numbers)
         row["instance_gaps"] = "" if gaps is None else gaps
-    if enhanced and len(files) > 1:
-        row["n_slices"] = len(files) * int(n_frames or 0)
-        notes.append(f"{len(files)} multi-frame files; n_slices assumes equal frame counts")
+    if enhanced:
+        _describe_frames(
+            row,
+            notes,
+            n_files=len(files),
+            n_frames=int(n_frames or 0),
+            iop=iop,
+            positions=frame_positions,
+        )
 
     texts = [("description", description), ("protocol", protocol), ("sequence name", sequence_name)]
     label = classify_sequence(
@@ -859,6 +891,49 @@ def _dicom_row(
         )
     row["problems"] = "; ".join(notes)
     return row
+
+
+def _describe_frames(
+    row: dict[str, object],
+    notes: list[str],
+    *,
+    n_files: int,
+    n_frames: int,
+    iop: tuple[float, ...] | None,
+    positions: Sequence[tuple[float, ...]],
+) -> None:
+    """Fill ``n_slices`` and ``n_frames`` of an enhanced multi-frame series.
+
+    ``n_frames`` counts every frame of every file (several files are assumed to
+    hold equally many). ``n_slices`` counts distinct slice positions along the
+    slice normal, read from the per-frame functional groups of the representative
+    file; the frames beyond that are further volumes, echoes or image types
+    (magnitude/phase), which the note spells out. Without per-frame positions
+    ``n_slices`` stays the frame count and the note says so.
+    """
+    total = n_files * n_frames
+    row["n_frames"] = total
+    if iop is not None and positions:
+        normal = np.cross(np.asarray(iop[:3]), np.asarray(iop[3:]))
+        n_positions = int(np.unique(np.round(np.asarray(positions) @ normal, 2)).size)
+    else:
+        n_positions = 0
+    files = f" in {n_files} files" if n_files > 1 else ""
+    if n_positions <= 0:
+        row["n_slices"] = total
+        notes.append(
+            f"enhanced multi-frame: {total} frames{files}; no per-frame slice positions, "
+            "so n_slices counts frames"
+        )
+        return
+    row["n_slices"] = n_positions
+    repeats = total / n_positions
+    if repeats > 1:
+        times = f"{repeats:g}" if repeats == int(repeats) else f"{repeats:.2f}"
+        notes.append(
+            f"enhanced multi-frame: {total} frames{files} = {n_positions} slice positions x "
+            f"{times} (volumes, echoes or image types)"
+        )
 
 
 def _index_dicom(

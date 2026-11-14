@@ -97,18 +97,42 @@ def write_series(
     return series_uid
 
 
-def write_enhanced(path: Path, *, patient: str, study_date: str, iop: list[float]) -> None:
-    """Write an enhanced multi-frame MR file with orientation in the shared groups."""
+def write_enhanced(
+    path: Path,
+    *,
+    patient: str,
+    study_date: str,
+    iop: list[float],
+    frame_z: list[float] | None = None,
+    series_uid: str | None = None,
+    description: str = "3D T1 MPRAGE",
+) -> None:
+    """Write an enhanced multi-frame MR file with orientation in the shared groups.
+
+    Without *frame_z* the file has 4 frames and no per-frame groups; with it, one
+    frame per value, each with its ImagePositionPatient (z) in the per-frame
+    functional groups.
+    """
     path.parent.mkdir(parents=True, exist_ok=True)
+    n_frames = 4 if frame_z is None else len(frame_z)
     ds = base_dataset(
         ENHANCED_MR_STORAGE,
         PatientID=patient,
         StudyDate=study_date,
         StudyInstanceUID="1.2.3.9",
-        SeriesInstanceUID=generate_uid(),
-        SeriesDescription="3D T1 MPRAGE",
-        NumberOfFrames=4,
+        SeriesInstanceUID=series_uid or generate_uid(),
+        SeriesDescription=description,
+        NumberOfFrames=n_frames,
     )
+    if frame_z is not None:
+        items: list[Dataset] = []
+        for z in frame_z:
+            position = Dataset()
+            position.ImagePositionPatient = [0.0, 0.0, z]
+            item = Dataset()
+            item.PlanePositionSequence = Sequence([position])
+            items.append(item)
+        ds.PerFrameFunctionalGroupsSequence = Sequence(items)
     orientation = Dataset()
     orientation.ImageOrientationPatient = iop
     measures = Dataset()
@@ -118,7 +142,7 @@ def write_enhanced(path: Path, *, patient: str, study_date: str, iop: list[float
     shared.PlaneOrientationSequence = Sequence([orientation])
     shared.PixelMeasuresSequence = Sequence([measures])
     ds.SharedFunctionalGroupsSequence = Sequence([shared])
-    ds.PixelData = np.zeros((4, 2, 2), dtype=np.uint16).tobytes()
+    ds.PixelData = np.zeros((n_frames, 2, 2), dtype=np.uint16).tobytes()
     ds.save_as(path, enforce_file_format=True)
 
 
