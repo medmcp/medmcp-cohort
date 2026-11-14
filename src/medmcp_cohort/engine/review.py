@@ -39,7 +39,12 @@ import numpy as np
 import pandas as pd
 
 from medmcp_cohort.engine.dataset_index import natural_key
-from medmcp_cohort.engine.dataset_query import PLANES, load_index, parse_requirement
+from medmcp_cohort.engine.dataset_query import (
+    PLANES,
+    load_index,
+    parse_requirement,
+    split_alternatives,
+)
 from medmcp_cohort.engine.series_rules import normalise as normalise_text
 
 #: Bump when a rule's meaning changes; recorded in every review and confirmation.
@@ -146,9 +151,11 @@ class ReviewRole:
 
     Attributes:
         label: The canonical text, as the core's role parser reads it
-            (``"T1+contrast"``, ``"T1-contrast"``, ``"T2@sagittal"``).
+            (``"T1+contrast"``, ``"T1-contrast"``, ``"T2@sagittal"``,
+            ``"T2|STIR"`` for alternatives).
         given: The text the person wrote.
-        sequence: Sequence label of the index (``T1``, ``FLAIR`` ...).
+        sequence: Sequence label of the index (``T1``, ``FLAIR`` ...), or
+            alternatives joined by ``|`` (``T2|STIR``), as the core reads it.
         contrast: ``"yes"``, ``"no"`` or None (any contrast state).
         plane: A plane, or empty for any plane.
         note: Why the label differs from what was written, or empty.
@@ -161,12 +168,56 @@ class ReviewRole:
     plane: str
     note: str = ""
 
+    @property
+    def sequences(self) -> tuple[str, ...]:
+        """The index sequence labels that fill the role (several for alternatives)."""
+        return tuple(self.sequence.split("|"))
+
 
 def _role_label(sequence: str, contrast: str | None, plane: str) -> str:
     return sequence + _CONTRAST_MARK.get(contrast or "", "") + (f"@{plane}" if plane else "")
 
 
-def parse_roles(roles: Sequence[str]) -> list[ReviewRole]:
+def _parse_role_text(item: str | Sequence[str]) -> tuple[str, str | None, str]:
+    """One role as ``(sequence text, contrast, plane)``; alternatives join with ``|``.
+
+    The contrast state and plane hold for the role as a whole, wherever they
+    are written: ``"T2|STIR@sagittal"`` is a sagittal T2 or a sagittal STIR,
+    ``"T1|T2+contrast"`` a contrast-enhanced T1 or T2. The core binds a role by
+    one sequence text with at most one contrast mark and one plane, so
+    alternatives that disagree on either are refused.
+    """
+    parts = split_alternatives(item)
+    if not parts:
+        raise ValueError(f"empty role {item!r}: name a sequence, e.g. 'FLAIR', or 'T2|STIR'")
+    sequences: list[str] = []
+    contrasts: set[str] = set()
+    planes: set[str] = set()
+    for part in parts:
+        base, _, plane = part.partition("@")
+        plane = plane.strip().lower()
+        if plane and plane not in PLANES:
+            raise ValueError(
+                f"unknown plane {plane!r} in role {item!r}. Valid: {', '.join(PLANES)}"
+            )
+        sequence, contrast = parse_requirement(base)
+        if sequence not in sequences:
+            sequences.append(sequence)
+        if contrast is not None:
+            contrasts.add(contrast)
+        if plane:
+            planes.add(plane)
+    if len(contrasts) > 1 or len(planes) > 1:
+        raise ValueError(
+            f"the alternatives of role {item!r} ask for different contrast states or planes; "
+            "one role has one of each (e.g. 'T1|T2+contrast', 'T2|STIR@sagittal'). Make "
+            "separate roles instead."
+        )
+    contrast = next(iter(contrasts)) if contrasts else None
+    return "|".join(sequences), contrast, next(iter(planes)) if planes else ""
+
+
+def parse_roles(roles: Sequence[str | Sequence[str]]) -> list[ReviewRole]:
     """Read the roles and make each one unambiguous.
 
     A bare sequence that is also requested with an explicit contrast state means
@@ -176,7 +227,9 @@ def parse_roles(roles: Sequence[str]) -> list[ReviewRole]:
 
     Args:
         roles: E.g. ``["T1", "T1+contrast", "FLAIR"]``; ``@plane`` narrows a
-            role to one plane (``"T2@sagittal"``).
+            role to one plane (``"T2@sagittal"``). A role may name alternatives,
+            ``"T2|STIR"``, ``"T2 or STIR"`` or ``["T2", "STIR"]``: one series
+            per session, chosen among both sequences; its label is ``T2|STIR``.
 
     Returns:
         The roles, in the order given.
@@ -188,14 +241,10 @@ def parse_roles(roles: Sequence[str]) -> list[ReviewRole]:
     if not roles:
         raise ValueError("give at least one role, e.g. roles=['T1', 'T1+contrast', 'FLAIR']")
     parsed: list[tuple[str, str, str | None, str]] = []
-    for text in roles:
-        raw = str(text).strip()
-        base, _, plane = raw.partition("@")
-        plane = plane.strip().lower()
-        if plane and plane not in PLANES:
-            raise ValueError(f"unknown plane {plane!r} in role {raw!r}. Valid: {', '.join(PLANES)}")
-        sequence, contrast = parse_requirement(base)
-        parsed.append((raw, sequence, contrast, plane))
+    for item in roles:
+        raw = " | ".join(split_alternatives(item)) if isinstance(item, (list, tuple)) else item
+        sequence, contrast, plane = _parse_role_text(item)
+        parsed.append((str(raw).strip(), sequence, contrast, plane))
     out: list[ReviewRole] = []
     for raw, sequence, contrast, plane in parsed:
         note = ""
@@ -229,7 +278,8 @@ def parse_roles(roles: Sequence[str]) -> list[ReviewRole]:
                 or first.contrast == second.contrast
             )
             same_plane = not first.plane or not second.plane or first.plane == second.plane
-            if first.sequence == second.sequence and same_contrast and same_plane:
+            shared = set(first.sequences) & set(second.sequences)
+            if shared and same_contrast and same_plane:
                 raise ValueError(
                     f"roles {first.given!r} and {second.given!r} overlap: one series could "
                     "fill both. Give each a contrast state or a plane (e.g. 'T2@axial', "
@@ -882,7 +932,7 @@ class Review:
 
 
 def _candidate_mask(frame: pd.DataFrame, role: ReviewRole) -> pd.Series:
-    mask = frame["sequence"].astype(str) == role.sequence
+    mask = frame["sequence"].astype(str).isin(role.sequences)
     if role.plane:
         mask &= frame["plane"].astype(str) == role.plane
     if role.contrast is not None:
@@ -927,7 +977,7 @@ def _tie_reason(tied: list[_Candidate]) -> str:
 
 def build_review(
     frame: pd.DataFrame,
-    roles: Sequence[str],
+    roles: Sequence[str | Sequence[str]],
     *,
     prefer: Sequence[str] | None = None,
     criteria: Mapping[str, Any] | None = None,
@@ -1250,7 +1300,7 @@ class ReviewFiles:
 
 def run_review(
     manifest_path: Path,
-    roles: Sequence[str],
+    roles: Sequence[str | Sequence[str]],
     *,
     prefer: Sequence[str] | None = None,
     output_dir: Path | None = None,
@@ -1815,9 +1865,7 @@ def confirm_review(
 
 
 def _split_label(label: str) -> tuple[str, str | None, str]:
-    base, _, plane = label.partition("@")
-    sequence, contrast = parse_requirement(base)
-    return sequence, contrast, plane
+    return _parse_role_text(label)
 
 
 def _session_series(

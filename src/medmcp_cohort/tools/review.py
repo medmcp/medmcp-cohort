@@ -92,7 +92,7 @@ def _short(text: str, limit: int = _MAX_REASON_CHARS) -> str:
 
 def review_selection(
     manifest_path: Path,
-    roles: list[str],
+    roles: list[str | list[str]],
     prefer: list[RuleName] | None = None,
     output_dir: Path | None = None,
 ) -> ReviewSelectionResult:
@@ -120,7 +120,10 @@ def review_selection(
         roles: The pipeline's inputs, e.g. ``["T1", "T1+contrast", "FLAIR"]``
             (``+contrast`` / ``-contrast`` after the sequence, ``@plane`` for one
             plane, e.g. ``"T2@sagittal"``). A bare ``T1`` next to
-            ``T1+contrast`` means the unenhanced T1.
+            ``T1+contrast`` means the unenhanced T1. Alternatives fill one
+            role: ``"T2|STIR"``, ``"T2 or STIR"`` or ``["T2", "STIR"]`` picks
+            one series per session among both sequences; the role is then
+            called ``T2|STIR``.
         prefer: Optional; leave it out. The rule names in the order to apply
             them; rules left out are not applied.
         output_dir: Optional; leave it out. Folder for the review files, by

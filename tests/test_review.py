@@ -83,7 +83,7 @@ def write_manifest(
     return path
 
 
-def review_of(rows: list[dict[str, object]], roles: list[str], **kwargs: Any) -> Any:
+def review_of(rows: list[dict[str, object]], roles: list[Any], **kwargs: Any) -> Any:
     """Build a review from index rows."""
     frame = pd.DataFrame(rows, columns=pd.Index(INDEX_COLUMNS))
     return build_review(frame.astype(str).replace("nan", ""), roles, **kwargs)
@@ -702,3 +702,75 @@ def test_an_index_without_acquisition_time_still_loads(tmp_path: Path) -> None:
     frame = pd.DataFrame([series()], columns=pd.Index(INDEX_COLUMNS))
     frame.drop(columns="acquisition_time").to_csv(path, index=False)
     assert load_index(path)["acquisition_time"].tolist() == [""]
+
+
+# --------------------------------------------------------------------------- #
+# Alternatives in one role
+# --------------------------------------------------------------------------- #
+
+
+@pytest.mark.parametrize("given", ["T2|STIR", "T2 or STIR", ["T2", "STIR"], "t2 | stir"])
+def test_a_role_may_name_alternatives(given: str | list[str]) -> None:
+    """``T2|STIR``, ``T2 or STIR`` and ``["T2", "STIR"]`` are one role labelled T2|STIR."""
+    (role,) = parse_roles([given])
+    assert (role.label, role.sequences, role.contrast, role.plane) == (
+        "T2|STIR",
+        ("T2", "STIR"),
+        None,
+        "",
+    )
+
+
+def test_alternatives_share_contrast_and_plane() -> None:
+    """A contrast mark or plane holds for every alternative; disagreeing ones are refused."""
+    roles = parse_roles(["T1|PD+contrast", "T2|STIR@sagittal", "FLAIR"])
+    assert [r.label for r in roles] == ["T1|PD+contrast", "T2|STIR@sagittal", "FLAIR"]
+    assert roles[0].contrast == "yes" and roles[1].plane == "sagittal"
+    with pytest.raises(ValueError, match="different contrast states or planes"):
+        parse_roles(["T1+contrast|T2-contrast"])
+    with pytest.raises(ValueError, match="different contrast states or planes"):
+        parse_roles([["T2@axial", "STIR@coronal"]])
+    with pytest.raises(ValueError, match="overlap"):
+        parse_roles(["T2|STIR", "STIR"])
+
+
+def test_an_alternative_role_picks_one_series_among_both_sequences() -> None:
+    """The rule order runs over T2 and STIR together: the thinner STIR wins here."""
+    rows = [
+        series(number=1, description="T2 TSE", sequence="T2", slice_thickness_mm=5.0),
+        series(number=2, description="STIR", sequence="STIR", slice_thickness_mm=3.0),
+        series(number=3, description="T1", sequence="T1"),
+    ]
+    review = review_of(rows, ["T1", "T2 or STIR"])
+    row = only_row(review, "T2|STIR")
+    assert row.status == "ok"
+    assert row.chosen is not None and row.chosen["description"] == "STIR"
+    assert len(row.candidates) == 2
+    assert only_row(review, "T1").chosen["description"] == "T1"
+    # A session with only one of the two sequences is still filled.
+    lone = review_of([series(description="T2 TSE", sequence="T2")], [["T2", "STIR"]])
+    assert only_row(lone).status == "ok"
+    missing = review_of([series(description="T1", sequence="T1")], ["T2|STIR"])
+    assert only_row(missing).status == "missing"
+    assert "no T2|STIR series" in only_row(missing).reason
+
+
+def test_confirmed_alternative_role_binds_one_row_in_the_core(tmp_path: Path) -> None:
+    """The confirmed CSV labels the pick T2|STIR, so the core's role finds exactly one row."""
+    rows = [
+        series("P01", number=1, description="T1", sequence="T1"),
+        series("P01", number=2, description="STIR", sequence="STIR"),
+        series("P02", number=1, description="T1", sequence="T1"),
+        series("P02", number=2, description="T2 TSE", sequence="T2"),
+    ]
+    manifest = write_manifest(tmp_path, rows)
+    _, files, _ = run_review(manifest, ["T1", ["T2", "STIR"]])
+    confirmation = confirm_review(files.csv)
+    confirmed = pd.read_csv(confirmation.csv, dtype=str, keep_default_na=False)
+    alternative = confirmed[confirmed["role"] == "T2|STIR"]
+    assert list(alternative["sequence"]) == ["T2|STIR", "T2|STIR"]
+    assert sorted(alternative["index_sequence"]) == ["STIR", "T2"]
+    assert confirmation.record["core_role_labels"] == ["T1", "T2|STIR"]
+    runs, skipped = core_runs(confirmation.csv, {"in_1": "T1", "in_2": "T2|STIR"})
+    assert skipped == []
+    assert len(runs) == 2

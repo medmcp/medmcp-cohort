@@ -205,6 +205,15 @@ Requirement = list[tuple[str, str | None]]
 _ALTERNATIVES = re.compile(r"\s*\|\s*|\s+or\s+", re.IGNORECASE)
 
 
+def split_alternatives(item: object) -> list[str]:
+    """The alternatives of ``"T2|STIR"``, ``"T2 or STIR"`` or ``["T2", "STIR"]``, stripped."""
+    if isinstance(item, (list, tuple)):
+        parts = [str(part) for part in cast("Sequence[object]", item)]
+    else:
+        parts = _ALTERNATIVES.split(str(item).strip())
+    return [part.strip() for part in parts if part.strip()]
+
+
 def parse_requirement_group(item: object) -> Requirement:
     """Parse one requirement that alternatives may satisfy.
 
@@ -221,11 +230,7 @@ def parse_requirement_group(item: object) -> Requirement:
     Raises:
         ValueError: On an empty requirement or an unknown sequence.
     """
-    if isinstance(item, (list, tuple)):
-        parts = [str(part) for part in cast("Sequence[object]", item)]
-    else:
-        parts = _ALTERNATIVES.split(str(item).strip())
-    parts = [part.strip() for part in parts if part.strip()]
+    parts = split_alternatives(item)
     if not parts:
         raise ValueError(
             f"empty requirement {item!r}: name a sequence, e.g. 'FLAIR', or alternatives "
