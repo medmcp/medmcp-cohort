@@ -12,6 +12,11 @@ license: GPL-3.0-or-later
 compatibility: Requires the medmcp-cohort MCP server (console script medmcp-cohort).
 ---
 
+This stack selects and assembles data (which series, which patients). Any test,
+model, Table 1 or figure on a clinical table — including the tables this index
+finds next to the images — is a medmcp-stats tool (`describe_table`, `table_one`,
+`compare_groups`, `regress`, `survival_analysis`, `make_figure`).
+
 ## Rule
 
 For ANY question about a folder's contents, sessions, dates, sequences,
