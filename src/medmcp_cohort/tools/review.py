@@ -170,9 +170,6 @@ def review_selection(
         for row in pending[:_MAX_LISTED]
     ]
     table = files.frame.copy()
-    rank = {"needs_decision": 0, "multiple_stations": 0, "only_derived": 1, "missing": 2, "ok": 3}
-    table["_rank"] = [rank[str(status)] for status in table["status"]]
-    table = table.sort_values("_rank", kind="stable")
     table["chosen"] = [
         "" if not description and not number else f"#{number} {description}".strip()
         for number, description in zip(

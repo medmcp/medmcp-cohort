@@ -493,6 +493,28 @@ def test_review_writes_csv_html_and_record(tmp_path: Path) -> None:
     assert "T1 SE" in p01["alternatives"]
 
 
+def test_rows_needing_action_come_first_and_paths_are_shortened(tmp_path: Path) -> None:
+    """CSV and HTML list needs_decision, multiple_stations, only_derived, missing, ok."""
+    rows = [
+        series("P01", number=3, description="T1 ok"),
+        series("P02", number=3, description="T1 copy"),
+        series("P02", number=3, description="T1 copy"),
+        series("P03", number=3, description="T1 MPR", is_derived=True),
+        series("P04", number=3, description="Csp", center_mm="0;0;0"),
+        series("P04", number=4, description="Tsp", center_mm="0;0;-300"),
+        series("P05", number=3, description="FLAIR", sequence="FLAIR"),
+    ]
+    _, files, _ = run_review(write_manifest(tmp_path, rows), ["T1"])
+    statuses = pd.read_csv(files.csv, dtype=str)["status"].tolist()
+    assert statuses == ["needs_decision", "multiple_stations", "only_derived", "missing", "ok"]
+    page = files.html.read_text(encoding="utf-8")
+    shown = re.findall(r'<tr data-status="(\w+)"', page)
+    assert shown == statuses
+    full = rows[0]["path"]
+    assert f"title='{full}'" in page
+    assert f">…/{'/'.join(str(full).split('/')[-2:])}</div>" in page
+
+
 def test_confirm_refuses_open_decisions_then_writes_core_shaped_manifest(tmp_path: Path) -> None:
     """Confirm refuses open decisions then writes core shaped manifest."""
     manifest = _cohort(tmp_path)
