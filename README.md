@@ -421,8 +421,8 @@ Rules and tolerances:
   `symlink_not_followed`, `mask_slice_stack` become findings of their own.
 - **Dates** — a date after today (`implausible_date`, warning: NEMA WG12 has
   scans dated 2154); one SeriesInstanceUID whose instances carry several dates
-  is part of `shared_series_uid`; an image series acquired on another day than
-  its StudyDate (`acquired_apart_from_study`, info: Pancreatic-CT-CBCT-SEG keeps
+  is part of `shared_series_uid`; an image series acquired two or more days
+  away from its StudyDate (`acquired_apart_from_study`, info: Pancreatic-CT-CBCT-SEG keeps
   a planning CT and the cone-beam CTs of later treatment days in one study).
   The session stays the study: its StudyDate is the visit, and the RT
   structures and doses of the study refer to its images; the note keeps each

@@ -1715,14 +1715,19 @@ def _instance_notes(series: _DicomSeries) -> list[str]:
     return notes
 
 
+#: Days between StudyDate and AcquisitionDate from which a series is noted.
+_APART_DAYS: Final = 2
+
+
 def _acquired_apart(ds: pydicom.Dataset, image_type: Sequence[str]) -> str:
-    """A note when an image series was acquired on another day than its StudyDate.
+    """A note when an image series was acquired 2+ days away from its StudyDate.
 
     Pancreatic-CT-CBCT-SEG keeps a planning CT and cone-beam CTs of later
     treatment days in one study. The session stays the study (its StudyDate is
     the visit, and RT structures and doses refer to the images of that study);
     the note keeps the acquisition day visible. AcquisitionDate is used, else
     SeriesDate for an ORIGINAL image (a derived series gets the day it was made).
+    One day apart is a scan running past midnight, not noted.
     """
     study, _ = parse_date(ds.get("StudyDate"))
     if study is None:
@@ -1732,7 +1737,7 @@ def _acquired_apart(ds: pydicom.Dataset, image_type: Sequence[str]) -> str:
         acquired, _ = parse_date(ds.get("AcquisitionDateTime"))
     if acquired is None and "ORIGINAL" in {part.upper() for part in image_type}:
         acquired, _ = parse_date(ds.get("SeriesDate"))
-    if acquired is None or acquired == study:
+    if acquired is None or abs((acquired - study).days) < _APART_DAYS:
         return ""
     days = (acquired - study).days
     return (

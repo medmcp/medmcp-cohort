@@ -20,8 +20,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `BIDS_ID` is a subject column.
 - Index notes and `check_dataset` findings for dates: `implausible_date` (a
   date after today), several dates under one SeriesInstanceUID (in
-  `shared_series_uid`), and `acquired_apart_from_study` (a series acquired on
-  another day than its StudyDate; the session stays the study).
+  `shared_series_uid`), and `acquired_apart_from_study` (a series acquired 2+
+  days away from its StudyDate; the session stays the study).
 - Siemens TWIST / `fldyn3d` and `dyn` names are DCE (`perfusion`); the
   deprecated BIDS suffix `_FLASH` is `T1` (low); `M3D` objects are `non_image`.
 

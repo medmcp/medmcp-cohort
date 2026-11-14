@@ -116,7 +116,15 @@ def test_bidsignored_table_is_still_offered(tmp_path: Path) -> None:
 def test_series_acquired_after_the_study_date_is_noted(tmp_path: Path) -> None:
     """A CBCT acquired days after its study's date keeps the session, with a note."""
     root = tmp_path / "rt"
-    write_series(root / "p1" / "ct", patient="P1", study_date="20111117", description="CT", n=1)
+    # Past midnight: one day after the study date is not noted.
+    write_series(
+        root / "p1" / "ct",
+        patient="P1",
+        study_date="20111117",
+        description="CT",
+        n=1,
+        AcquisitionDate="20111118",
+    )
     write_series(
         root / "p1" / "cbct",
         patient="P1",
