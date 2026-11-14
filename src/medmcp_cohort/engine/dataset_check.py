@@ -244,6 +244,10 @@ _ACTIONS: Final[dict[str, str]] = {
         "Nothing to do unless other tools fail to read these files; they lack the preamble."
     ),
     "empty_file": "Find the missing content; the file is empty.",
+    "split_patient_id": (
+        "Check whether these subjects are one person; merge their ids before counting "
+        "people or pairing visits if so."
+    ),
     "missing_series_uid": (
         "Check that the grouped instances belong together; without a SeriesInstanceUID they "
         "were grouped by folder and header fields."
@@ -287,6 +291,11 @@ _ROW_NOTES: Final[tuple[tuple[re.Pattern[str], Severity, str], ...]] = (
     ),
     (re.compile(r"\d+ file\(s\) without DICOM preamble[^;]*"), "info", "raw_dicom"),
     (re.compile(r"no SeriesInstanceUID[^;]*"), "warning", "missing_series_uid"),
+    (
+        re.compile(r"possibly one person under several PatientIDs[^;]*"),
+        "warning",
+        "split_patient_id",
+    ),
 )
 
 
@@ -1049,7 +1058,12 @@ def _check_series_integrity(images: pd.DataFrame, out: _Collector) -> None:
         for issue in str(row["header_issues"]).split(" | "):
             head, _, detail = issue.partition(": ")
             if head in issue_kinds:
-                out.add("error", issue_kinds[head], detail, row=row, value_a=head, value_b=detail)
+                # ReconMatrixPE is not always the stored matrix: Philips exports and
+                # resampled or cropped images differ legitimately. A note, not an error.
+                severity: Severity = "info" if head == "dimensions" else "error"
+                if head == "dimensions":
+                    detail += " (may differ legitimately: Philips, resampled or cropped data)"
+                out.add(severity, issue_kinds[head], detail, row=row, value_a=head, value_b=detail)
 
 
 def _check_duplicates(images: pd.DataFrame, out: _Collector) -> None:

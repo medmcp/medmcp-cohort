@@ -261,6 +261,9 @@ def index_dataset(dataset_dir: Path, output_dir: Path | None = None) -> IndexDat
             ),
             out_dir / "index_problems.csv",
         )
+    for csv_name, records in build.key_values.items():
+        # Per-subject key-value files (ACDC Info.cfg) as one table next to the index.
+        _save_csv(pd.DataFrame(records), out_dir / csv_name)
     tables_path = out_dir / TABLES_FILENAME
     if build.tables:
         _save_csv(pd.DataFrame([table.as_record() for table in build.tables]), tables_path)

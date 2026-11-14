@@ -484,7 +484,11 @@ def test_bids_copy_with_same_series_uid(tmp_path: Path) -> None:
 
 
 def test_nifti_header_vs_sidecar_and_affines(tmp_path: Path) -> None:
-    """Spacing and matrix contradicting the sidecar, and qform vs sform, are errors."""
+    """Spacing contradicting the sidecar and qform vs sform are errors; ReconMatrixPE a note.
+
+    ReconMatrixPE differs legitimately from the stored size on Philips exports and on
+    resampled or cropped images (openneuro-ds004265, ds004869), so it is info.
+    """
     root = tmp_path / "bids"
     anat = root / "sub-01" / "anat"
     write_nifti(
@@ -502,7 +506,8 @@ def test_nifti_header_vs_sidecar_and_affines(tmp_path: Path) -> None:
     findings = _check(root, tmp_path)
     sidecar = _of(findings, "nifti_vs_sidecar")
     assert sorted(sidecar["value_a"]) == ["dimensions", "spacing"]
-    assert set(sidecar["severity"]) == {"error"}
+    severity = dict(zip(sidecar["value_a"], sidecar["severity"], strict=True))
+    assert severity == {"dimensions": "info", "spacing": "error"}
     assert "SpacingBetweenSlices 3 mm vs NIfTI slice spacing 1 mm" in " ".join(sidecar["what"])
     affines = _of(findings, "qform_sform_mismatch")
     assert affines["series"].tolist() == ["sub-01_T1w.nii.gz"]

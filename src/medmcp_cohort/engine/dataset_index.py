@@ -50,9 +50,13 @@ from medmcp_cohort.engine.series_rules import (
     normalise,
 )
 from medmcp_cohort.engine.table_inventory import (
+    KEY_VALUE_SUFFIXES,
     TableInfo,
+    collect_key_values,
+    describe_key_values,
     inventory_tables,
     is_inventory_candidate,
+    key_value_csv_name,
 )
 from medmcp_cohort.engine.volume_header import (
     is_volume_file,
@@ -229,6 +233,8 @@ _NON_IMAGE_NAME = re.compile(
     re.IGNORECASE,
 )
 _NON_IMAGE_TYPES: Final = frozenset({"SCREEN SAVE", "DOSE_INFO", "DOSE", "REPORT"})
+#: A description naming a mask (CBIS-DDSM "ROI mask images", "lesion mask").
+_MASK_NAME = re.compile(r"(?<![a-z])(?:roi ?)?masks?(?![a-z])|(?<![a-z])label ?map(?![a-z])", re.I)
 #: A plane must hold at least this share of a series' instances to name the series.
 _DOMINANT_PLANE_SHARE: Final = 0.9
 _MISSING: Final = frozenset({"", "n/a", "na", "nan", "none", "null"})
@@ -499,6 +505,8 @@ class IndexBuild:
         n_files: Number of files visited.
         archives: Archive files (``.zip``, ``.tar``, ``.tar.gz`` ...) found; never
             opened, so their images are not in the index.
+        key_values: Per-subject key-value metadata files (``Info.cfg``) grouped
+            by the name of the CSV they are collected into, one record per file.
     """
 
     frame: pd.DataFrame
@@ -508,12 +516,14 @@ class IndexBuild:
     tables: list[TableInfo] = field(default_factory=lambda: [])
     n_tables_found: int = 0
     archives: list[str] = field(default_factory=lambda: [])
+    key_values: dict[str, list[dict[str, str]]] = field(default_factory=lambda: {})
 
 
 @dataclass
 class _Walk:
     archives: list[Path] = field(default_factory=lambda: [])
     tables: list[Path] = field(default_factory=lambda: [])
+    key_values: list[Path] = field(default_factory=lambda: [])
     nifti: list[Path] = field(default_factory=lambda: [])
     dicom: list[Path] = field(default_factory=lambda: [])
     json_files: list[Path] = field(default_factory=lambda: [])
@@ -1025,6 +1035,8 @@ def _walk(root: Path) -> _Walk:
             lower = entry.name.lower()
             if is_inventory_candidate(path):
                 found.tables.append(path)
+            elif lower.endswith(KEY_VALUE_SUFFIXES):
+                found.key_values.append(path)
             other_format = _other_image_format(path)
             readable = other_format in NIBABEL_FORMATS.values()
             if lower.endswith((".nii", ".nii.gz")) or is_volume_file(lower) or readable:
@@ -1551,7 +1563,17 @@ def _dicom_row(
         or _DERIVED_NAME.search(description) is not None
     )
     secondary_capture = _text(ds.get("SOPClassUID")).startswith(_SECONDARY_CAPTURE_UID)
-    if modality in _MASK_MODALITIES or label.label == "segmentation":
+    # CBIS-DDSM "ROI mask images" are MG series holding binary masks; one bit
+    # per pixel is a mask whatever the modality.
+    named_mask = _MASK_NAME.search(description) is not None
+    binary = _number(ds.get("BitsStored")) == 1
+    if named_mask or binary:
+        row["sequence"], row["sequence_confidence"] = "segmentation", "medium"
+        row["sequence_evidence"] = (
+            f"mask word in description '{description}'" if named_mask else "BitsStored 1 (binary)"
+        )
+        row["is_derived"] = True
+    if modality in _MASK_MODALITIES or label.label == "segmentation" or named_mask or binary:
         row["object_kind"] = "mask"
     elif (
         modality in _NON_IMAGE_MODALITIES
@@ -2246,6 +2268,45 @@ def nibabel_geometry(path: Path, kind: str) -> tuple[tuple[int, ...], list[float
     return shape, zooms, affine, note
 
 
+#: Labels a SeriesDescription can name without contradicting a BIDS suffix.
+_NOT_A_CONTRADICTION: Final = frozenset(
+    {"unknown", "other", "localizer", "calibration", "segmentation"}
+)
+_DIXON_FAMILY: Final = frozenset({"T1", "T2", "PD", "DIXON"})
+
+
+def _suffix_against_description(
+    label: SequenceLabel, suffix: str, description: str, modality: str, notes: list[str]
+) -> SequenceLabel:
+    """The sidecar's SeriesDescription wins over a BIDS suffix it clearly contradicts.
+
+    openneuro-ds004265 stores FLAIR and SWI scans as ``acq-FLAIR1_T1w`` with the
+    SeriesDescription ``cs_3D_Brain_VIEW_FLAIR_SHC``. When the description alone
+    names another sequence with high confidence (a sequence word, not a vendor
+    term), that label is used with medium confidence and a note; check_dataset
+    still reports ``sequence_name_vs_content`` for the suffix.
+    """
+    described = classify_sequence([("description", description)], modality=modality or "MR")
+    labels = {label.label, described.label}
+    if (
+        described.confidence != "high"
+        or described.label in _NOT_A_CONTRADICTION
+        or label.label in _NOT_A_CONTRADICTION
+        or len(labels) == 1
+        or (labels <= _DIXON_FAMILY and "DIXON" in labels)
+    ):
+        return label
+    notes.append(
+        f"BIDS suffix _{suffix} says {label.label}, the SeriesDescription '{description}' "
+        f"says {described.label}: labelled by the description"
+    )
+    return SequenceLabel(
+        described.label,
+        f"{described.evidence}; contradicts the BIDS suffix _{suffix} ({label.label})",
+        "medium",
+    )
+
+
 class _GrayordinateData(Exception):  # noqa: N818  # a signal, not an error
     """Raised inside :func:`_nifti_row` for a CIFTI-2 file (no voxel geometry)."""
 
@@ -2600,6 +2661,8 @@ def _nifti_row(
             n_volumes=n_volumes,
         ),
     )
+    if "sub" in entities and suffix and description:
+        label = _suffix_against_description(label, suffix, description, modality, notes)
     mask_folder = next(
         (
             part
@@ -2739,6 +2802,97 @@ def _split_shared_patient_ids(frame: pd.DataFrame) -> None:
                 f"{name} values: split into {', '.join(labels.values())} by {name}",
             )
             break
+
+
+#: Marker of the note on rows whose PatientID may be one of several of one person.
+SPLIT_ID_NOTE: Final = "possibly one person under several PatientIDs"
+#: Tokens of a PatientID that name a side, a mammography view or an abnormality.
+_VIEW_TOKENS: Final = frozenset(
+    {
+        "left",
+        "right",
+        "l",
+        "r",
+        "cc",
+        "mlo",
+        "ml",
+        "lm",
+        "lmo",
+        "xccl",
+        "xccm",
+        "at",
+        "fb",
+        "sio",
+        "calc",
+        "mass",
+    }
+)
+_ID_CORE = re.compile(r"([A-Za-z]+)[-_ ]?(\d{3,})")
+
+
+def _id_core(subject: str) -> str:
+    """The person part of a PatientID that also names a side or view, or ''.
+
+    ``Calc-Training_P_00016_LEFT_CC_2`` -> ``P_00016``: CBIS-DDSM puts the
+    abnormality, the side and the view into the id of one woman.
+    """
+    tokens = [token.lower() for token in re.split(r"[-_ ]+", subject) if token]
+    if not set(tokens) & (_VIEW_TOKENS - {"calc", "mass"}):
+        return ""
+    cores = [f"{m.group(1).upper()}_{m.group(2)}" for m in _ID_CORE.finditer(subject)]
+    cores = [core for core in cores if core.split("_")[0].lower() not in _VIEW_TOKENS]
+    return max(cores, key=len) if cores else ""
+
+
+def _is_generic_name(name: object) -> bool:
+    return GENERIC_ID.fullmatch(str(name).replace("^", "")) is not None
+
+
+def _note_split_patient_ids(frame: pd.DataFrame) -> None:
+    """Note DICOM subjects that may be one person under several PatientIDs.
+
+    Two signals, neither merges anything: the same PatientName (family and
+    first given name, not a placeholder) with the same PatientBirthDate under
+    different ids, and ids that share a person part once side, view and
+    abnormality tokens are taken out (CBIS-DDSM). check_dataset reports
+    ``split_patient_id``.
+    """
+    dicom = rows(frame, col(frame, "input_kind") == "dicom")
+    if dicom.empty:
+        return
+    names = col(dicom, "_patient_name").map(_person_name)
+    births = col(dicom, "_birth_date").astype(str).str.strip()
+    keyed = pd.DataFrame(
+        {
+            "subject": col(dicom, "subject_id").astype(str),
+            "person": names + "|" + births,
+            "core": col(dicom, "subject_id").astype(str).map(_id_core),
+        },
+        index=dicom.index,
+    )
+    usable = (names != "") & (births != "") & ~names.map(_is_generic_name)
+    for column, mask, why in (
+        ("person", usable, "same PatientName and PatientBirthDate"),
+        ("core", keyed["core"] != "", "same id once side, view and abnormality are taken out"),
+    ):
+        part = keyed[mask]
+        for _, group in part.groupby(column, sort=False):
+            subjects = sorted(set(group["subject"]), key=natural_key)
+            if len(subjects) < 2:
+                continue
+            for subject in subjects:
+                others = [other for other in subjects if other != subject]
+                shown = ", ".join(others[:5]) + (
+                    f" and {len(others) - 5} more" if len(others) > 5 else ""
+                )
+                _add_note(
+                    frame,
+                    pd.Series(
+                        frame.index.isin(group.index[group["subject"] == subject]),
+                        index=frame.index,
+                    ),
+                    f"{SPLIT_ID_NOTE} ({why}): {shown}",
+                )
 
 
 def _assign_collections(frame: pd.DataFrame) -> None:
@@ -3062,7 +3216,16 @@ def _assign_sessions(frame: pd.DataFrame) -> None:
     labelled = frame.groupby("subject_id")["session_id"].transform(_any_label)
     frame.loc[~labelled, "session_id"] = "1"
     orphans = col(frame, "session_id") == ""
-    _add_note(frame, orphans, "not assigned to a session")
+    # BIDS: a subject-level file (sub-01/anat/ next to sub-01/ses-*/pet/) belongs
+    # to the subject, not to one visit; it is never a visit of its own.
+    subject_level = orphans & (col(frame, "input_kind") == "bids")
+    _add_note(
+        frame,
+        subject_level,
+        "subject-level BIDS file (no ses- folder while the subject has sessions): belongs "
+        "to the subject, not to one visit",
+    )
+    _add_note(frame, orphans & ~subject_level, "not assigned to a session")
 
     dated = rows(frame, ~orphans).assign(
         _when=pd.to_datetime(col(frame, "_date"), errors="coerce"),
@@ -3180,6 +3343,7 @@ def build_series_index(dataset_dir: str | Path) -> IndexBuild:
     frame = pd.DataFrame(records, columns=pd.Index([*INDEX_COLUMNS, *_PRIVATE_COLUMNS])).fillna("")
     if not frame.empty:
         _split_shared_patient_ids(frame)
+        _note_split_patient_ids(frame)
         _assign_collections(frame)
         _resolve_early_dates(frame)
         _split_same_date_studies(frame)
@@ -3205,6 +3369,11 @@ def build_series_index(dataset_dir: str | Path) -> IndexBuild:
     newest = datetime.fromtimestamp(found.newest, tz=UTC).isoformat(timespec="seconds")
     index = cast("pd.DataFrame", frame[list(INDEX_COLUMNS)]).copy()
     tables = inventory_tables(found.tables, root)
+    key_values: dict[str, list[dict[str, str]]] = {}
+    for name, records in collect_key_values(found.key_values, root).items():
+        csv_name = key_value_csv_name(name)
+        key_values[csv_name] = records
+        tables.append(describe_key_values(name, records, csv_name))
     for archive in found.archives:
         problems.append(
             Problem("archive_not_indexed", str(archive), "archive not opened: extract it first")
@@ -3214,7 +3383,16 @@ def build_series_index(dataset_dir: str | Path) -> IndexBuild:
             Problem("no_images", str(root), f"only {len(found.tables)} table(s), no images")
         )
     archives = [str(path) for path in found.archives]
-    return IndexBuild(index, problems, newest, found.n_files, tables, len(found.tables), archives)
+    return IndexBuild(
+        index,
+        problems,
+        newest,
+        found.n_files,
+        tables,
+        len(found.tables) + len(key_values),
+        archives,
+        key_values,
+    )
 
 
 def collection_breakdown(frame: pd.DataFrame) -> dict[str, dict[str, int]]:

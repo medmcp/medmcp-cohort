@@ -109,6 +109,50 @@ def other_formats(t: Tree) -> None:
     np.save(t.path("P001/visit1/features.npy"), np.zeros(3))
 
 
+def mammography_masks(t: Tree) -> None:
+    """CBIS-DDSM-like MG: a full mammogram and its "ROI mask images" series (8-bit)."""
+    mammo = T2.but(
+        sop_class="1.2.840.10008.5.1.4.1.1.1.2",
+        tags={
+            "Modality": "MG",
+            "SeriesDescription": "full mammogram images",
+            "ImageType": ["ORIGINAL", "PRIMARY"],
+            "RepetitionTime": None,
+            "EchoTime": None,
+            "ScanningSequence": None,
+        },
+        labels={"object_kind": "image", "sequence": "XR", "is_derived": False},
+        n=1,
+    )
+    t.dicom_series("P_00016/full", key="mammogram", preset=mammo, **_VISIT)
+    t.dicom_series(
+        "P_00016/roi",
+        key="roi mask",
+        preset=mammo.but(
+            tags={"SeriesDescription": "ROI mask images"},
+            labels={"object_kind": "mask", "sequence": "segmentation", "is_derived": True},
+        ),
+        series_number=2,
+        **_VISIT,
+    )
+
+
+def bids_suffix_conflict(t: Tree) -> None:
+    """A FLAIR filed as ``acq-FLAIR1_T1w`` whose SeriesDescription says FLAIR (ds004265)."""
+    t.json("dataset_description.json", {"Name": "suffix", "BIDSVersion": "1.9.0"})
+    for rel, description, sequence in (
+        ("sub-01/anat/sub-01_T1w.nii.gz", "t1_mprage_sag", "T1"),
+        ("sub-01/anat/sub-01_acq-FLAIR1_T1w.nii.gz", "cs_3D_Brain_VIEW_FLAIR_SHC", "FLAIR"),
+    ):
+        t.nifti(
+            rel,
+            person="sub-01",
+            visit="1",
+            labels={"sequence": sequence},
+            sidecar={"SeriesDescription": description, "Modality": "MR"},
+        )
+
+
 VARIANTS: list[Variant] = [
     Variant(
         "dicom_img_suffix", DICOM, "AGFA export 011-0001.img next to an Analyze pair", img_suffix
@@ -133,5 +177,15 @@ VARIANTS: list[Variant] = [
         ".mgz, CIFTI-2, AFNI, MRtrix and .npy next to a NIfTI",
         other_formats,
         findings_present=frozenset({"unsupported_image_format"}),
+    ),
+    Variant(
+        "dicom_mg_masks", DICOM, "MG 'ROI mask images' next to the mammogram", mammography_masks
+    ),
+    Variant(
+        "bids_suffix_conflict",
+        "BIDS",
+        "FLAIR filed with the _T1w suffix, SeriesDescription says FLAIR",
+        bids_suffix_conflict,
+        findings_present=frozenset({"sequence_name_vs_content"}),
     ),
 ]
