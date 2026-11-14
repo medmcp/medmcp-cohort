@@ -7,6 +7,7 @@ check is fed a ``pixel_regions.csv`` as ``identify_body_regions`` writes it.
 from __future__ import annotations
 
 from pathlib import Path
+from typing import cast
 
 import numpy as np
 import pandas as pd
@@ -75,7 +76,7 @@ def _with_pixels(tmp_path: Path, region: str, p: float, body_part: str) -> pd.Da
         columns=pd.Index(PIXEL_REGION_COLUMNS),
     ).to_csv(resolve_index_path(out).with_name(PIXEL_REGIONS_FILENAME), index=False)
     findings = pd.read_csv(check_dataset(out)["discrepancies_path"], keep_default_na=False)
-    return findings[findings["kind"] == "body_part_vs_pixels"]
+    return cast("pd.DataFrame", findings[findings["kind"] == "body_part_vs_pixels"])
 
 
 def test_header_brain_but_image_spine_is_a_finding(tmp_path: Path) -> None:
