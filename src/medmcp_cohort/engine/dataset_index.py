@@ -1648,8 +1648,8 @@ def _instance_notes(series: _DicomSeries) -> list[str]:
         if len(series.times) > 1:
             parts.append("SeriesTime " + " / ".join(sorted(series.times)))
         notes.append(
-            "SeriesInstanceUID shared by different series (" + ", ".join(parts) + "): they "
-            "are indexed as one row"
+            "instances of one SeriesInstanceUID disagree (" + ", ".join(parts) + "): two "
+            "series under one UID, or inconsistent headers; indexed as one row"
         )
     return notes
 
@@ -1852,7 +1852,13 @@ def _index_dicom(
             series.matrices[f"{int(rows_px)}x{int(columns_px)}"] += 1
         series.descriptions[_text(ds.get("SeriesDescription"))] += 1
         series_number = _number(ds.get("SeriesNumber"))
-        series.numbers["" if series_number is None else f"{series_number:g}"] += 1
+        series.numbers[
+            ""
+            if series_number is None
+            else f"{int(series_number)}"
+            if series_number.is_integer()
+            else f"{series_number:g}"
+        ] += 1
         series.times.add(parse_time(ds.get("SeriesTime")))
         series.study = series.study or _text(ds.get("StudyInstanceUID"))
     for series in groups.values():

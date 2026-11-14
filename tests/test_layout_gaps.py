@@ -639,7 +639,7 @@ def test_two_series_sharing_one_uid(tmp_path: Path) -> None:
     frame = build_series_index(root).frame
     assert len(frame) == 1
     problems = frame.iloc[0]["problems"]
-    assert "SeriesInstanceUID shared by different series" in problems
+    assert "instances of one SeriesInstanceUID disagree" in problems
     assert "SeriesDescription flair_tra / t2_tse_tra" in problems
     assert "SeriesNumber 2 / 9" in problems
     assert len(_kind(_findings(root, tmp_path), "shared_series_uid")) == 1

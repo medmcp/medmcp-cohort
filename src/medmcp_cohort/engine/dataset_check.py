@@ -275,7 +275,7 @@ _ROW_NOTES: Final[tuple[tuple[re.Pattern[str], Severity, str], ...]] = (
     ),
     (re.compile(r"one stack split over[^;]*"), "warning", "split_series"),
     (
-        re.compile(r"SeriesInstanceUID shared by different series[^;]*"),
+        re.compile(r"instances of one SeriesInstanceUID disagree[^;]*"),
         "warning",
         "shared_series_uid",
     ),
