@@ -1118,10 +1118,34 @@ def build_review(
     return Review(parsed, order, rows, planes)
 
 
+#: Display order: rows needing action first, then the flagged, then the rest.
+STATUS_ORDER: Final[dict[str, int]] = {
+    "needs_decision": 0,
+    "multiple_stations": 1,
+    "only_derived": 2,
+    "missing": 3,
+    "ok": 4,
+}
+
+
+def action_order(rows: Sequence[ReviewRow]) -> list[ReviewRow]:
+    """The rows with those needing action first; subject and session order kept within."""
+    return sorted(rows, key=lambda row: STATUS_ORDER[row.status])
+
+
+def short_path(path: str, keep: int = 2) -> str:
+    """The last *keep* parts of a path, the rest elided: ``…/series_dir/file.dcm``."""
+    parts = [part for part in str(path).split("/") if part]
+    if len(parts) <= keep:
+        return str(path)
+    tail = "/".join(parts[-keep:])
+    return f"…/{tail}" if len(tail) <= 60 else f"…/{tail[:24]}…{tail[-32:]}"
+
+
 def review_frame(review: Review) -> pd.DataFrame:
-    """The review as a table: one row per subject x session x role."""
+    """The review as a table: one row per subject x session x role, action first."""
     records: list[dict[str, object]] = []
-    for row in review.rows:
+    for row in action_order(review.rows):
         chosen = row.chosen or {}
         records.append(
             {
@@ -1341,9 +1365,21 @@ th { position:sticky; top:0; background:var(--card); font-weight:600; }
 ul { margin:0; padding-left:18px; }
 .reason { max-width:420px; }
 .small { color:var(--muted); font-size:12px; word-break:break-all; }
+.path { cursor:copy; }
+.path.copied::after { content:" copied"; color:var(--ok-fg); }
 """
 
 _SCRIPT = """
+document.querySelectorAll('.path').forEach(function (cell) {
+  cell.addEventListener('click', function () {
+    if (navigator.clipboard) {
+      navigator.clipboard.writeText(cell.dataset.path).then(function () {
+        cell.classList.add('copied');
+        setTimeout(function () { cell.classList.remove('copied'); }, 1200);
+      }).catch(function () {});
+    }
+  });
+});
 document.querySelectorAll('.counts button').forEach(function (button) {
   button.addEventListener('click', function () {
     var wanted = button.dataset.status;
@@ -1369,9 +1405,16 @@ def render_html(review: Review, record: Mapping[str, Any]) -> str:
         for status in STATUSES
     ]
     body: list[str] = []
-    for row in review.rows:
+
+    def path_cell(path: str) -> str:
+        return (
+            f"<div class='small path' title='{esc(path)}' data-path='{esc(path)}'>"
+            f"{esc(short_path(path))}</div>"
+        )
+
+    for row in action_order(review.rows):
         chosen = (
-            f"{esc(series_name(row.chosen))}<div class='small'>{esc(row.chosen['path'])}</div>"
+            f"<strong>{esc(series_name(row.chosen))}</strong>{path_cell(row.chosen['path'])}"
             if row.chosen
             else ""
         )
@@ -1379,7 +1422,7 @@ def render_html(review: Review, record: Mapping[str, Any]) -> str:
             f"<li>{esc(describe_series(a))}"
             + (" <em>(tied)</em>" if a["manifest_row"] in row.tied else "")
             + (f" <em>(chosen for {esc(a['chosen_for'])})</em>" if a.get("chosen_for") else "")
-            + f"<div class='small'>{esc(a['path'])}</div></li>"
+            + f"{path_cell(a['path'])}</li>"
             for a in row.alternatives()
         )
         body.append(
