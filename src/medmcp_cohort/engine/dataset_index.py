@@ -155,6 +155,38 @@ _DERIVED_IMAGE_TYPES: Final = frozenset(
 #: Description words that mark a reformat or a processed copy whatever ImageType
 #: says (``COR T1 MPR`` is ORIGINAL\PRIMARY on Philips; UPenn-GBM's CaPTk copies).
 _DERIVED_NAME = re.compile(r"(?<![a-z])(?:mpr|mip|reformat\w*|processed_captk)(?![a-z])", re.I)
+#: Slice spacing may vary by at most this much (mm) in an MPR-typed acquisition.
+_MPR_SPACING_SPREAD_MM: Final = 0.1
+
+
+def mpr_is_acquisition(image_type: Sequence[str], description: str, *, regular: bool) -> bool:
+    r"""Whether an ``MPR`` ImageType marks an acquisition rather than a reformat.
+
+    Siemens writes ``ORIGINAL\PRIMARY\MPR`` on 3D sequences reconstructed in
+    their acquisition plane (ReMIND: every MR series), which are acquisitions.
+    A real reformat is ``DERIVED\SECONDARY\MPR``, or names itself in the
+    description (vs-bids ``MPR cor``, ``Reformatted``), or has irregular slices.
+
+    Args:
+        image_type: The ImageType values.
+        description: SeriesDescription (or the file name for NIfTI without one).
+        regular: True when the slices form one orientation, evenly spaced,
+            without missing instances.
+
+    Returns:
+        True for ``ORIGINAL\PRIMARY\MPR`` with no other derived ImageType value,
+        no reformat word in the description and regular slice geometry.
+    """
+    kinds = {part.strip().upper() for part in image_type}
+    return (
+        tuple(part.strip().upper() for part in image_type[:2]) == ("ORIGINAL", "PRIMARY")
+        and "MPR" in kinds
+        and not kinds & (_DERIVED_IMAGE_TYPES - {"MPR"})
+        and _DERIVED_NAME.search(description) is None
+        and regular
+    )
+
+
 #: A 2D MR stack with at most this many slice positions, spaced far apart, is a
 #: scanogram (Hitachi ``L-Spine_SAG``: 5 slices of 5 mm, 20 mm apart, no localizer
 #: word), unless it is EPI or diffusion.
@@ -939,10 +971,17 @@ def _dicom_row(
         notes.append(
             f"only {n_positions} slice positions in a 2D stack: treated as a localizer (scanogram)"
         )
+    spread = _number(row.get("slice_spacing_spread_mm"))
+    regular = (
+        len(planes) <= 1
+        and row.get("instance_gaps") in ("", 0)
+        and (spread is None or spread <= _MPR_SPACING_SPREAD_MM)
+    )
+    mpr_acquisition = mpr_is_acquisition(image_type, description, regular=regular)
     row["is_derived"] = bool(
         image_type[:1] == ("DERIVED",)
         or image_type[1:2] == ("SECONDARY",)
-        or kinds & _DERIVED_IMAGE_TYPES
+        or (kinds & _DERIVED_IMAGE_TYPES and not mpr_acquisition)
         or modality in _DERIVED_MODALITIES
         or label.label in {"ADC", "segmentation"}
         or _DERIVED_NAME.search(description) is not None
@@ -1465,11 +1504,12 @@ def _nifti_row(
     )
     kinds = {part.upper() for part in image_type}
     row["is_localizer"] = label.label in {"localizer", "calibration"}
+    mpr_acquisition = mpr_is_acquisition(image_type, description, regular=True)
     row["is_derived"] = bool(
         derived
         or label.label in {"segmentation", "ADC"}
         or "DERIVED" in kinds
-        or kinds & _DERIVED_IMAGE_TYPES
+        or (kinds & _DERIVED_IMAGE_TYPES and not mpr_acquisition)
         or _DERIVED_NAME.search(description) is not None
     )
     row["object_kind"] = "mask" if label.label == "segmentation" else "image"

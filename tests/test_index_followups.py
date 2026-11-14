@@ -1,14 +1,16 @@
-"""Index follow-ups: sessions timed by their labels."""
+"""Index follow-ups: sessions timed by their labels, MPR acquisitions."""
 
 from __future__ import annotations
 
 from pathlib import Path
+from typing import Any
 
 import pytest
 
 from medmcp_cohort.engine.dataset_index import (
     build_series_index,
     col,
+    mpr_is_acquisition,
     session_label_time,
 )
 from medmcp_cohort.engine.dataset_query import load_index, summarize_index
@@ -119,3 +121,61 @@ def test_dated_sessions_keep_date_basis(tmp_path: Path) -> None:
     frame = build_series_index(root).frame
     assert list(frame["days_since_first_session"]) == [0, 30]
     assert set(frame["days_basis"]) == {"date"}
+
+
+# --------------------------------------------------------------------------- #
+# MPR in ImageType
+# --------------------------------------------------------------------------- #
+
+
+def test_mpr_rule() -> None:
+    r"""ORIGINAL\PRIMARY\MPR with regular geometry and a plain name is an acquisition."""
+    acquisition = ("ORIGINAL", "PRIMARY", "MPR")
+    assert mpr_is_acquisition(acquisition, "3D_AX_T1_postcontrast", regular=True)
+    assert not mpr_is_acquisition(acquisition, "MPR cor", regular=True)
+    assert not mpr_is_acquisition(acquisition, "Reformatted", regular=True)
+    assert not mpr_is_acquisition(acquisition, "3D_AX_T1", regular=False)
+    assert not mpr_is_acquisition(("DERIVED", "SECONDARY", "MPR"), "T2 COR", regular=True)
+    assert not mpr_is_acquisition(("ORIGINAL", "PRIMARY", "MPR", "MIP"), "T1", regular=True)
+
+
+def test_remind_style_mpr_acquisitions_are_original_and_reformats_stay_derived(
+    tmp_path: Path,
+) -> None:
+    r"""ReMIND's ORIGINAL\PRIMARY\MPR series are kept; 'MPR cor' and DERIVED MPRs are not."""
+    root = tmp_path / "dicom"
+    common: dict[str, Any] = {"patient": "P1", "study_date": "20200101"}
+    write_series(
+        root / "acq",
+        description="3D_AX_T1_postcontrast",
+        ImageType=["ORIGINAL", "PRIMARY", "MPR"],
+        **common,
+    )
+    write_series(
+        root / "named", description="T2 MPR cor", ImageType=["ORIGINAL", "PRIMARY", "MPR"], **common
+    )
+    write_series(
+        root / "derived",
+        description="T2 SPC COR",
+        ImageType=["DERIVED", "SECONDARY", "MPR"],
+        **common,
+    )
+    frame = build_series_index(root).frame
+    derived = dict(zip(frame["series_description"], frame["is_derived"], strict=True))
+    assert derived == {"3D_AX_T1_postcontrast": False, "T2 MPR cor": True, "T2 SPC COR": True}
+
+
+def test_nifti_sidecar_mpr_follows_the_same_rule(tmp_path: Path) -> None:
+    """vs-bids: a sidecar 'MPR cor' stays derived; a plainly named MPR acquisition does not."""
+    anat = tmp_path / "bids" / "sub-01" / "ses-01" / "anat"
+    write_nifti(
+        anat / "sub-01_ses-01_T2w.nii.gz",
+        sidecar={"SeriesDescription": "MPR cor", "ImageType": ["ORIGINAL", "PRIMARY", "MPR"]},
+    )
+    write_nifti(
+        anat / "sub-01_ses-01_T1w.nii.gz",
+        sidecar={"SeriesDescription": "3D_AX_T1", "ImageType": ["ORIGINAL", "PRIMARY", "MPR"]},
+    )
+    frame = build_series_index(tmp_path / "bids").frame
+    derived = dict(zip(frame["bids_suffix"], frame["is_derived"], strict=True))
+    assert derived == {"T1w": False, "T2w": True}
