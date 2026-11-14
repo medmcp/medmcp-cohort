@@ -165,6 +165,22 @@ def _writable_dir(folder: Path, hint: str) -> Path:
     return folder
 
 
+def _index_dir(root: Path, output_dir: Path | None, dirname: str) -> Path:
+    """Where the index goes: never loose in a folder that contains the dataset.
+
+    A model asked about ``<workspace>/cmb-mml/dicom`` passed the workspace as
+    ``output_dir``, and the index and everything derived from it landed at the
+    top of the workspace, beside every other dataset. A folder above the dataset
+    gets the index in ``<folder>/.medmcp/<dataset path>/`` instead.
+    """
+    if output_dir is None:
+        return root / dirname
+    out = output_dir.resolve()
+    if out != root and out in root.parents:
+        return out / dirname / "_".join(root.relative_to(out).parts)
+    return out
+
+
 def index_dataset(dataset_dir: Path, output_dir: Path | None = None) -> IndexDatasetResult:
     """Use this when asked what is in a folder of scans: subjects, sessions, sequences, dates.
 
@@ -188,9 +204,12 @@ def index_dataset(dataset_dir: Path, output_dir: Path | None = None) -> IndexDat
 
     Args:
         dataset_dir: Absolute path of the dataset folder.
-        output_dir: Folder for the index. Default: ``<dataset_dir>/.medmcp/``.
-            Pass a workspace folder when the dataset is read-only. Writing
-            outside it is not permitted.
+        output_dir: Folder for the index. Leave it out: the default,
+            ``<dataset_dir>/.medmcp/``, is where every other tool looks. Pass a
+            workspace folder only when the dataset is read-only. A folder that
+            contains the dataset (such as the workspace itself) gets the index in
+            its own ``.medmcp/<dataset path>/`` instead of loose files at its top.
+            Writing outside the workspace is not permitted.
 
     Returns:
         An :class:`IndexDatasetResult`: counts plus the path of the index. The
@@ -218,7 +237,7 @@ def index_dataset(dataset_dir: Path, output_dir: Path | None = None) -> IndexDat
     root = Path(dataset_dir).resolve()
     build = build_series_index(root)
     out_dir = _writable_dir(
-        Path(output_dir) if output_dir is not None else root / INDEX_DIRNAME,
+        _index_dir(root, Path(output_dir) if output_dir is not None else None, INDEX_DIRNAME),
         "Pass output_dir=<a writable workspace folder> to index_dataset.",
     )
     index_path = _save_csv(build.frame, out_dir / INDEX_FILENAME)
