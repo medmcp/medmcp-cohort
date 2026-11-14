@@ -9,6 +9,20 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- `review_selection` sets two kinds of subject-session aside instead of
+  reviewing them (`set_aside` in the result and record, a list in the HTML):
+  sessions with no cross-sectional imaging (radiographs only, CR/DX …), which
+  are not "missing" an MR or CT role, and repository copies: sessions whose
+  every image series is also stored in another session (same SeriesInstanceUID,
+  or same modality, series number, description and geometry with acquisition
+  times within 60 s, 15 min between a DICOM series and its conversion; at least
+  two such series; never two visits of one subject, blanked times or differing
+  PatientIDs or dates), counted once under the original (DICOM first).
+  `select_series` names copy sessions in its sentence
+  (`n_selected_sessions_repository_copies`). Rehearsal U3 (CMB-MML sagittal
+  T2): 47 sessions, 10 missing (was 58 / 21); U9 (dcm_qa DWI): 9 sessions with
+  DWI (was 14), the 7 `Ref/` folders set aside.
+
 - Dataset batch 5 (48 open datasets): a follow-up stored as its own BIDS
   subject (`sub-009fu`) is visit `fu` of the base subject (visit `baseline`)
   and joins its participants row, only when the base subject exists and
