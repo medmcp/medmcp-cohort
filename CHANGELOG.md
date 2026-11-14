@@ -9,6 +9,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- Layout-robustness corpus for the dataset index (`tests/layouts/`,
+  `tests/test_layout_corpus.py`): 76 synthetic layouts (PACS DICOM exports, BIDS,
+  nested NIfTI, longitudinal naming, corrupted and odd files) whose ground truth
+  is recorded while they are written, compared per aspect (crash, series,
+  subjects, scan visits, dates, order, labels, findings, fault reporting,
+  selection). Current gaps are strict xfails listed in `tests/layouts/known_gaps.py`;
+  `python -m tests.layouts.report` prints the comparison as markdown. Pytest
+  marker `slow` for the 20 000-file stress layout.
 - `review_selection` and `confirm_selection`: a review-and-confirm step between
   `select_series` and a multi-input roll-out. The review picks one series per
   subject × session × role by named rules (localizers and derived dropped,
