@@ -12,6 +12,7 @@ from pathlib import Path
 from typing import Any, cast
 
 import pandas as pd
+import pydicom
 import pytest
 
 from medmcp_cohort.engine.dataset_index import (
@@ -381,3 +382,44 @@ def test_unused_subject_level_sidecar_is_still_an_orphan(tmp_path: Path) -> None
     (root / "sub-01" / "sub-01_T1w.json").write_text("{}")
     orphans = [p for p in build_series_index(root).problems if p.kind == "sidecar_without_image"]
     assert [Path(p.path).name for p in orphans] == ["sub-01_T1w.json"]
+
+
+# --------------------------------------------------------------------------- #
+# Siemens MOSAIC
+# --------------------------------------------------------------------------- #
+
+
+def _mosaic(root: Path, per_mosaic: int | None) -> None:
+    write_series(
+        root,
+        patient="P1",
+        study_date="20200101",
+        description="ep2d_bold_rest",
+        n=5,
+        ScanningSequence="EP",
+        RepetitionTime=2000.0,
+        EchoTime=30.0,
+        ImageType=["ORIGINAL", "PRIMARY", "M", "ND", "MOSAIC"],
+    )
+    if per_mosaic is None:
+        return
+    for path in sorted(root.iterdir()):
+        ds = pydicom.dcmread(path)
+        ds.private_block(0x0019, "SIEMENS MR HEADER", create=True).add_new(0x0A, "US", per_mosaic)
+        ds.save_as(path)
+
+
+def test_mosaic_slices_come_from_number_of_images_in_mosaic(tmp_path: Path) -> None:
+    """Each MOSAIC file is one volume; n_slices is the slice count per mosaic."""
+    _mosaic(tmp_path / "d" / "bold", 36)
+    row = build_series_index(tmp_path / "d").frame.iloc[0]
+    assert (row["n_slices"], row["n_frames"]) == (36, 5)
+    assert "MOSAIC" not in row["problems"]
+
+
+def test_mosaic_without_slice_count_says_so(tmp_path: Path) -> None:
+    """Without NumberOfImagesInMosaic or a CSA header, n_slices is unknown and noted."""
+    _mosaic(tmp_path / "d" / "bold", None)
+    row = build_series_index(tmp_path / "d").frame.iloc[0]
+    assert (row["n_slices"], row["n_frames"]) == ("", 5)
+    assert "MOSAIC: slices per mosaic not in the header" in row["problems"]

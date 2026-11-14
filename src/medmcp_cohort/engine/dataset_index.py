@@ -17,6 +17,7 @@ import csv
 import json
 import os
 import re
+import warnings
 from collections import Counter
 from collections.abc import Iterable, Sequence
 from dataclasses import dataclass, field
@@ -981,6 +982,34 @@ def _dicom_volumes(
     return len(series.files) // distinct
 
 
+def mosaic_images(ds: pydicom.Dataset) -> int | None:
+    """Slices in one Siemens MOSAIC image, or None when the header does not say.
+
+    Read from NumberOfImagesInMosaic in the Siemens private group (0019,xx0A of
+    ``SIEMENS MR HEADER``), else from the CSA image header (0029,xx10) through
+    nibabel's CSA reader.
+    """
+    try:
+        value: object = ds.private_block(0x0019, "SIEMENS MR HEADER")[0x0A].value
+        if isinstance(value, bytes):
+            value = int.from_bytes(value[:2], "little") if len(value) >= 2 else None
+        number = _number(value)
+        if number is not None and number >= 1:
+            return int(number)
+    except (KeyError, ValueError, TypeError, AttributeError):
+        pass
+    try:
+        with warnings.catch_warnings():
+            # nibabel warns on import that its DICOM readers are experimental.
+            warnings.simplefilter("ignore")
+            from nibabel.nicom import csareader
+        csa = csareader.get_csa_header(ds, "image")
+        number = _number(csareader.get_n_mosaic(csa)) if csa else None
+        return int(number) if number is not None and number >= 1 else None
+    except Exception:  # a malformed CSA header is as good as none
+        return None
+
+
 def _center_text(point: np.ndarray) -> str:
     """Centre of a stack in patient coordinates as ``x;y;z`` (mm, rounded)."""
     return ";".join(f"{float(value):.0f}" for value in point[:3])
@@ -1145,6 +1174,15 @@ def _dicom_row(
     row["slice_thickness_mm"] = _round(thickness)
     row["n_slices"] = len(files)
     row["n_frames"] = len(files)
+    if "MOSAIC" in {part.strip().upper() for part in image_type} and not enhanced:
+        # One MOSAIC file is one volume: its slices are tiled in one image.
+        per_mosaic = mosaic_images(ds)
+        row["n_slices"] = "" if per_mosaic is None else per_mosaic
+        if per_mosaic is None:
+            notes.append(
+                "MOSAIC: slices per mosaic not in the header (no NumberOfImagesInMosaic, no "
+                f"CSA header), so n_slices is unknown; n_frames counts {len(files)} volumes"
+            )
     rows_px, columns_px = _number(ds.get("Rows")), _number(ds.get("Columns"))
     if rows_px and columns_px:
         row["matrix"] = f"{int(rows_px)}x{int(columns_px)}"

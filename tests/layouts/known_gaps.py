@@ -13,10 +13,6 @@ from typing import Final
 
 KNOWN_GAPS: Final[dict[tuple[str, str], str]] = {
     # ---- PACS DICOM ---------------------------------------------------------
-    ("dicom_vendor_siemens", "labels"): (
-        "MOSAIC: n_slices is the number of files (volumes); NumberOfImagesInMosaic "
-        "(0019,100A) / ImageType MOSAIC is not read"
-    ),
     # ---- BIDS ---------------------------------------------------------------
     # ---- Nested NIfTI -------------------------------------------------------
     # ---- Longitudinal -------------------------------------------------------
