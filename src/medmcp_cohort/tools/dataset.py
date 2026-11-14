@@ -375,6 +375,16 @@ class SummarizeDatasetResult(TypedDict):
         sessions_with_each_required: Sessions holding each required sequence.
         requirement_note: How contrast is counted.
         missing_path: CSV listing each session and what it lacks.
+        group_by: The field counted by (``study_description`` or ``session_id``),
+            or None.
+        groups: Per value of that field: ``n_subjects``, ``n_sessions`` and
+            ``n_series`` (every series, masks included), or None.
+        group_combinations: Subjects per combination of values they have, e.g.
+            ``{"Intraop + Preop": 114}``: "how many have both a pre-op and an
+            intra-op study". None without ``group_by``.
+        groups_table_markdown: ``groups`` as a table, ready to show ("" without
+            ``group_by``).
+        groups_path: CSV of ``groups``, or None.
         _render: Mandatory display instructions for this result.
     """
 
@@ -424,6 +434,11 @@ class SummarizeDatasetResult(TypedDict):
     sessions_with_each_required: dict[str, int] | None
     requirement_note: str | None
     missing_path: str | None
+    group_by: str | None
+    groups: list[dict[str, str | int]] | None
+    group_combinations: dict[str, int] | None
+    groups_table_markdown: str
+    groups_path: str | None
     _render: str
 
 
@@ -432,6 +447,7 @@ def summarize_dataset(
     require: list[str | list[str]] | None = None,
     collection: str | None = None,
     output_dir: Path | None = None,
+    group_by: Literal["study_description", "session_id"] | None = None,
 ) -> SummarizeDatasetResult:
     """Use this when asked how many sessions, how far apart they are, or which scans are missing.
 
@@ -463,6 +479,12 @@ def summarize_dataset(
         output_dir: Optional; leave it out. Folder for the tables, by default
             next to the index (``<dataset_dir>/.medmcp/``). Writing outside it is
             not permitted.
+        group_by: Optional. ``"study_description"`` counts subjects, sessions
+            and series per study (visit) description, e.g. ``Preop`` /
+            ``Intraop``, and subjects per combination (``group_combinations``):
+            use it for "how many patients have both a pre-op and an intra-op
+            study". ``"session_id"`` does the same per session label (BIDS
+            ``ses-preop``, which has no study description).
 
     Returns:
         A :class:`SummarizeDatasetResult`: figures, the interval and availability
@@ -470,8 +492,9 @@ def summarize_dataset(
 
     Raises:
         FileNotFoundError: If there is no index yet; run ``index_dataset`` first.
-        ValueError: If ``require`` names an unknown sequence or ``collection``
-            does not exist (valid names are listed).
+        ValueError: If ``require`` names an unknown sequence, ``collection``
+            does not exist or ``group_by`` is not a valid field (valid names
+            are listed).
     """
     # Imported here, not at module scope: this pulls in pandas, and importing it
     # eagerly would slow every startup handshake.
@@ -485,7 +508,11 @@ def summarize_dataset(
 
     source = resolve_index_path(index_path)
     summary = summarize_index(
-        load_index(source), require or [], tables=load_tables(source), collection=collection
+        load_index(source),
+        require or [],
+        tables=load_tables(source),
+        collection=collection,
+        group_by=group_by,
     )
     out_dir = _writable_dir(
         Path(output_dir) if output_dir is not None else source.parent,
@@ -526,6 +553,14 @@ def summarize_dataset(
         if require
         else None
     )
+    facts["groups_path"] = (
+        str(_save_csv(summary.groups, out_dir / f"groups_by_{group_by}.csv").resolve())
+        if group_by
+        else None
+    )
+    facts["groups_table_markdown"] = (
+        markdown_table(summary.groups, _MAX_TABLE_ROWS) if group_by else ""
+    )
     dates_note = str(facts["dates"]["note"])
     facts["_render"] = (
         "DISPLAY RULES — follow exactly. This one result is complete: do NOT call "
@@ -561,12 +596,44 @@ def summarize_dataset(
         "n_unknown_contrast) and mention n_low_confidence_sequence. If 'required' is not "
         "null, report n_subjects_with_all_required_in_one_session and "
         "n_sessions_missing_required and repeat requirement_note.\n"
-        "NEXT ACTION: to pick series or subjects by sequence, contrast, plane or "
-        "session call select_series(index_path, criteria).\n"
+        + (
+            f"GROUPS — counts per {group_by}: paste groups_table_markdown as it is and report "
+            "group_combinations (subjects per combination of values, e.g. 'Intraop + Preop' "
+            "= subjects with both).\n"
+            if group_by
+            else ""
+        )
+        + "NEXT ACTION: to pick series or subjects by sequence, contrast, plane, "
+        "session, series description or study description call select_series(index_path, "
+        "criteria); to require one series per visit type (e.g. a tumour segmentation in "
+        "the pre-op study AND a residual segmentation in the intra-op study) use its "
+        "require_in_visits.\n"
         f"END your answer with this line unless you already offered it for this dataset: "
         f"{CHECK_OFFER} If the user agrees, call check_dataset(index_path)."
     )
     return SummarizeDatasetResult(**facts)  # type: ignore[typeddict-item]
+
+
+class VisitRequirement(TypedDict, total=False):
+    """One item of ``require_in_visits``: what ONE series of the subject must match.
+
+    Give at least one key; all given keys must hold for the same series.
+    Texts are case-insensitive substrings, or a regular expression after
+    ``re:``; a list means any of them.
+
+    Attributes:
+        description: Series description text, e.g. ``["tumor seg"]``.
+        study_description: Visit text: the study description (``Preop``), or
+            the session label where there is none (``ses-preop``).
+        sequence: A sequence in the ``require_in_session`` notation, e.g.
+            ``"T1+contrast"``; a list holds alternatives.
+        modality: DICOM modalities, e.g. ``["MR"]`` or ``["SEG"]``.
+    """
+
+    description: list[str]
+    study_description: list[str]
+    sequence: str | list[str]
+    modality: list[str]
 
 
 class SeriesCriteria(TypedDict, total=False):
@@ -580,6 +647,13 @@ class SeriesCriteria(TypedDict, total=False):
             ``["coronal"]``. ``oblique`` is more than 30 degrees off every axis;
             ``mixed`` is a series holding several planes (multi-plane localizer).
         modality: Keep these DICOM modalities, e.g. ``["MR"]`` or ``["CT"]``.
+        description: Keep series whose SeriesDescription contains one of these
+            texts (case-insensitive), e.g. ``["tumor seg"]``; a text starting
+            with ``re:`` is a regular expression (``"re:^3D_AX_T1"``).
+        study_description: Keep series whose visit is described by one of these
+            texts: the study description (``Preop``, ``Intraop``), or the session
+            label where there is none (``ses-preop``). Same matching as
+            ``description``.
         is_3d: True for 3D acquisitions, False for 2D.
         min_slice_thickness_mm: Smallest slice thickness to keep.
         max_slice_thickness_mm: Largest slice thickness to keep.
@@ -591,6 +665,12 @@ class SeriesCriteria(TypedDict, total=False):
             ``-contrast`` after the sequence). An inner list holds alternatives,
             any one of which is enough: ``[["T2", "STIR"], "T1"]`` keeps
             sessions with a T1 and a T2 or a STIR.
+        require_in_visits: Keep only subjects that, for EVERY item, have one
+            series matching it; each item may be met in a different visit, e.g.
+            ``[{"study_description": "preop", "description": "tumor seg"},
+            {"study_description": "intraop", "description": "tumor_residual
+            seg"}]``. Judged on every series of the subject, masks included; the
+            result counts subjects per item and for all items together.
         include_localizers: Keep localizers, scouts and topograms (excluded by
             default).
         include_masks: Keep segmentation masks and non-image objects such as
@@ -606,6 +686,8 @@ class SeriesCriteria(TypedDict, total=False):
     contrast: Literal["yes", "no"]
     plane: list[PlaneName]
     modality: list[str]
+    description: list[str]
+    study_description: list[str]
     is_3d: bool
     min_slice_thickness_mm: float
     max_slice_thickness_mm: float
@@ -613,6 +695,7 @@ class SeriesCriteria(TypedDict, total=False):
     subjects: list[str]
     collection: str
     require_in_session: list[str | list[str]]
+    require_in_visits: list[VisitRequirement]
     include_localizers: bool
     include_masks: bool
     exclude_derived: bool
@@ -648,6 +731,11 @@ class SelectSeriesResult(TypedDict):
         subjects_not_found: Ids of the ``subjects`` criterion that match no
             subject of the index (case and a ``sub-`` prefix are ignored).
         selected_table_markdown: The selected series as a table, ready to show.
+        visit_requirements: Per ``require_in_visits`` item: ``requirement`` (as
+            text), ``n_subjects`` meeting it on its own and
+            ``n_subjects_without``; empty without that criterion.
+        n_subjects_meeting_all_visit_requirements: Subjects meeting every item,
+            or None.
         _render: Mandatory display instructions for this result.
     """
 
@@ -668,6 +756,8 @@ class SelectSeriesResult(TypedDict):
     selected_subjects: list[str]
     subjects_not_found: list[str]
     selected_table_markdown: str
+    visit_requirements: list[dict[str, object]]
+    n_subjects_meeting_all_visit_requirements: int | None
     _render: str
 
 
@@ -682,10 +772,15 @@ def select_series(
     Examples: "only the coronal ones", "select the axial / sagittal series",
     "only FLAIR", "T1 with contrast", "who has T1 with contrast and FLAIR in one
     session", "only the first session / baseline", "thin slices only", "3D only",
-    "which subjects have both ...". Filters the series index by structured
-    criteria (sequence, contrast, plane / orientation, modality, 3D, slice
-    thickness, session, subjects, collection) and writes a manifest CSV of the
-    selected series. Never filter by shell or script.
+    "which subjects have both ...", "series called 'tumor seg'", "the pre-op
+    study only", "who has a tumour segmentation pre-op and a residual
+    segmentation intra-op". Filters the series index by structured criteria
+    (sequence, contrast, plane / orientation, modality, 3D, slice thickness,
+    session, subjects, collection, series description, study / visit
+    description) and writes a manifest CSV of the selected series. Never
+    filter by shell, grep or script, and never read the index CSV yourself:
+    names in SeriesDescription or StudyDescription are matched by
+    ``description`` / ``study_description`` and ``require_in_visits``.
 
     Reformatted and vendor-processed image series (MPR, "COR BODY") are selected
     like any other and marked ``is_derived``. Localizers / scouts / topograms and
@@ -699,7 +794,13 @@ def select_series(
             is used), or the ``series_index.csv`` written by ``index_dataset``.
         criteria: The conditions, e.g. ``{"plane": ["coronal"]}`` or
             ``{"sequence": ["T1"], "contrast": "yes", "require_in_session":
-            ["T1+contrast", "FLAIR"]}``.
+            ["T1+contrast", "FLAIR"]}``, or for "pre-op tumour segmentation
+            and intra-op residual segmentation" ``{"require_in_visits":
+            [{"study_description": "preop", "description": "tumor seg"},
+            {"study_description": "intraop", "description": "tumor_residual
+            seg"}]}``. Segmentations are masks: add ``"include_masks": true``
+            to have them in the manifest (``require_in_visits`` counts them
+            either way).
         output_dir: Optional; leave it out. Folder for the manifest, by default
             next to the index (``<dataset_dir>/.medmcp/``). Writing outside it is
             not permitted.
@@ -778,6 +879,15 @@ def select_series(
         f"({len(sessions)} sessions), of which {n_derived} are derived (reformatted or "
         "vendor-processed) images" + ("; " + "; ".join(held) if held else "") + "."
     )
+    visit_counts = selection.visit_requirements
+    if visit_counts:
+        first = cast("dict[str, int]", visit_counts[0])
+        n_considered = first["n_subjects"] + first["n_subjects_without"]
+        sentence += (
+            f" Of {n_considered} subjects, "
+            + "; ".join(f"{item['n_subjects']} have {item['requirement']}" for item in visit_counts)
+            + f"; {selection.n_subjects_meeting_all_visit_requirements} have all of these."
+        )
     return SelectSeriesResult(
         summary=sentence,
         selection_path=str(manifest.resolve()),
@@ -798,6 +908,10 @@ def select_series(
         selected_table_markdown=markdown_table(
             cast("pd.DataFrame", selected[table_columns]), _MAX_TABLE_ROWS
         ),
+        visit_requirements=visit_counts,
+        n_subjects_meeting_all_visit_requirements=(
+            selection.n_subjects_meeting_all_visit_requirements
+        ),
         _render=(
             "DISPLAY RULES — follow exactly. This one result is complete: do NOT call the "
             "tool again with the same criteria, open the CSV, use the shell or write a "
@@ -814,6 +928,12 @@ def select_series(
             "value is unknown, not because it is known to differ. Offer to re-run with "
             "unknown_policy {'<field>': 'include'} if the user wants them.\n"
             "Mention n_low_confidence_selected when it is not 0.\n"
+            + (
+                "VISIT REQUIREMENTS — the sentence above already gives subjects per item and "
+                "for all items together; these are subject counts, not series counts.\n"
+                if visit_counts
+                else ""
+            )
             + (
                 f"Say that these requested subjects are not in the index: "
                 f"{', '.join(selection.subjects_not_found)}.\n"
