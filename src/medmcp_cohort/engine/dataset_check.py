@@ -244,6 +244,14 @@ _ACTIONS: Final[dict[str, str]] = {
         "Nothing to do unless other tools fail to read these files; they lack the preamble."
     ),
     "empty_file": "Find the missing content; the file is empty.",
+    "missing_series_uid": (
+        "Check that the grouped instances belong together; without a SeriesInstanceUID they "
+        "were grouped by folder and header fields."
+    ),
+    "unsupported_image_format": (
+        "Convert the image to NIfTI if it is needed (e.g. mrconvert, 3dAFNItoNIFTI); it is "
+        "not in the index."
+    ),
     "unrecognised_file": "Check what the file is; it sits among DICOM files but is not one.",
     "symlink_loop": "Remove or fix the symlink; it points back to a folder above it.",
     "symlink_not_followed": (
@@ -278,6 +286,7 @@ _ROW_NOTES: Final[tuple[tuple[re.Pattern[str], Severity, str], ...]] = (
         "text_encoding",
     ),
     (re.compile(r"\d+ file\(s\) without DICOM preamble[^;]*"), "info", "raw_dicom"),
+    (re.compile(r"no SeriesInstanceUID[^;]*"), "warning", "missing_series_uid"),
 )
 
 
@@ -1189,6 +1198,11 @@ def _check_files(frame: pd.DataFrame, problems: pd.DataFrame | None, out: _Colle
             "file without extension next to DICOM files that is not DICOM",
         ),
         "symlink_loop": ("warning", "symlink_loop", "folder symlink loop, not followed"),
+        "unsupported_image_format": (
+            "info",
+            "unsupported_image_format",
+            "image format not read by this stack; not indexed",
+        ),
         "symlink_not_followed": (
             "info",
             "symlink_not_followed",

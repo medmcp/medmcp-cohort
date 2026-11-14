@@ -43,7 +43,9 @@ _ROLE_PATTERNS: Final[dict[str, re.Pattern[str]]] = {
         re.IGNORECASE,
     ),
     "date": re.compile(
-        r"date|datum|acq[ _-]?time|birth|geburt|\bdob\b|untersuchung|exam", re.IGNORECASE
+        # "exam" only as a word start: BodyPartExamined (IDC manifests) is no date.
+        r"date|datum|acq[ _-]?time|birth|geburt|\bdob\b|untersuchung|(?<![a-z])exam",
+        re.IGNORECASE,
     ),
     "time": re.compile(
         r"days?(?![a-z])|tage?(?![a-z])|interval|intervall|months?(?![a-z])|monate?(?![a-z])|"

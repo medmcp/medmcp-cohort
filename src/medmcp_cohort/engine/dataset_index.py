@@ -17,9 +17,11 @@ full read finds (a bad gzip CRC, NaN voxels) is left to the opt-in deep check of
 from __future__ import annotations
 
 import csv
+import gzip
 import json
 import os
 import re
+import sys
 import warnings
 from collections import Counter
 from collections.abc import Iterable, Sequence
@@ -703,30 +705,151 @@ def natural_rank(values: pd.Series) -> pd.Series:
 _RAW_DICOM_STARTS: Final = (b"\x02\x00", b"\x08\x00")
 
 
+#: Extensions that are never DICOM and not worth opening to check.
+_NOT_DICOM_SUFFIXES: Final = frozenset(
+    {
+        ".txt",
+        ".md",
+        ".rst",
+        ".csv",
+        ".xlsx",
+        ".xls",
+        ".py",
+        ".m",
+        ".r",
+        ".sh",
+        ".html",
+        ".htm",
+        ".xml",
+        ".yaml",
+        ".yml",
+        ".toml",
+        ".cfg",
+        ".ini",
+        ".log",
+        ".pdf",
+        ".png",
+        ".jpg",
+        ".jpeg",
+        ".gif",
+        ".bmp",
+        ".tif",
+        ".tiff",
+        ".svg",
+        ".bval",
+        ".bvec",
+        ".mat",
+        ".h5",
+        ".hdf5",
+        ".pkl",
+        ".gitignore",
+        ".gitattributes",
+        ".lock",
+        ".db",
+        ".ds_store",
+    }
+)
+#: gzip-compressed DICOM files (dcm_qa's Philips enhanced exports): read through gzip.
+_DICOM_GZ_SUFFIXES: Final = (".dcm.gz", ".dicom.gz", ".ima.gz")
+#: Storage class of a DICOMDIR / media directory (DIRFILE on Philips CDs): no image.
+MEDIA_DIRECTORY_UID: Final = "1.2.840.10008.1.3.10"
+
+
 def _dicom_candidate(path: Path) -> str:
     """How a file looks as DICOM: ``dicom``, ``empty``, ``other`` or ``skip``.
 
-    ``.dcm`` / ``.ima`` / ``.dicom`` / ``.dic`` files are DICOM by name. A file
-    without extension (or with a numeric one, ``IM.0001``) is DICOM when it has
-    the DICM magic at byte 128 or starts like a raw dataset (no preamble); a
-    zero-byte one is ``empty``, anything else ``other``. Files with any other
-    extension are ``skip``: they are not images.
+    ``.dcm`` / ``.ima`` / ``.dicom`` / ``.dic`` (and the same gzip-compressed,
+    ``.dcm.gz``) are DICOM by name. Any other file whose extension is not
+    plainly something else (text, pictures, code) is DICOM when it has the DICM
+    magic at byte 128: AGFA exports ``011-0001.img``, Philips ``DIRFILE`` (a
+    media directory, dropped later by its SOP class). An ``.img`` next to an
+    ``.hdr`` is half of an Analyze pair, not DICOM. A file without extension
+    (or with a numeric one, ``IM.0001``) is also DICOM when it starts like a raw
+    dataset (no preamble); a zero-byte one is ``empty``, any other ``other``.
     """
+    name = path.name.lower()
     suffix = path.suffix.lower()
-    if suffix in _DICOM_SUFFIXES:
+    if suffix in _DICOM_SUFFIXES or name.endswith(_DICOM_GZ_SUFFIXES):
         return "dicom"
-    if path.name.upper() == "DICOMDIR" or (suffix and not suffix[1:].isdigit()):
+    if name == "dicomdir" or suffix in _NOT_DICOM_SUFFIXES:
         return "skip"
+    if suffix == ".img" and (
+        path.with_suffix(".hdr").exists() or path.with_suffix(".HDR").exists()
+    ):
+        return "skip"
+    bare = not suffix or suffix[1:].isdigit()
     try:
         with path.open("rb") as handle:
             head = handle.read(132)
     except OSError:
         return "skip"
     if not head:
-        return "empty"
-    if head[128:132] == b"DICM" or head[:2] in _RAW_DICOM_STARTS:
+        return "empty" if bare else "skip"
+    if head[128:132] == b"DICM" or (bare and head[:2] in _RAW_DICOM_STARTS):
         return "dicom"
-    return "other"
+    return "other" if bare else "skip"
+
+
+#: Image formats nibabel reads from their header: suffix -> input_kind.
+NIBABEL_FORMATS: Final[dict[str, str]] = {
+    ".mgz": "mgh",
+    ".mgh": "mgh",
+    ".mnc": "minc",
+    ".hdr": "analyze",
+    ".par": "parrec",
+    ".v": "ecat",
+}
+#: Image or imaging-related formats this stack does not read: suffix -> name.
+_UNSUPPORTED_FORMATS: Final[dict[str, str]] = {
+    ".head": "AFNI image (.HEAD/.BRIK)",
+    ".mif": "MRtrix image (.mif)",
+    ".mif.gz": "MRtrix image (.mif.gz)",
+    ".mih": "MRtrix image header (.mih)",
+    ".npy": "NumPy array (.npy)",
+    ".gii": "GIFTI surface (.gii)",
+    ".gii.gz": "GIFTI surface (.gii.gz)",
+    ".tck": "MRtrix tractogram (.tck)",
+    ".trk": "TrackVis tractogram (.trk)",
+    ".fib.gz": "DSI Studio fibre file (.fib.gz)",
+    ".src.gz": "DSI Studio source file (.src.gz)",
+}
+#: Second halves of a pair whose first half is indexed or reported.
+_PAIRED_SUFFIXES: Final = (".brik", ".brik.gz", ".brik.bz2", ".rec")
+#: CIFTI-2 files: NIfTI-2 containers of grayordinate (surface + volume) data.
+_CIFTI = re.compile(
+    r"\.(?:dtseries|dscalar|dconn|dlabel|ptseries|pscalar|pconn|plabel|dpconn|pdconn|dfan|"
+    r"fiberTEMP)\.nii$",
+    re.IGNORECASE,
+)
+
+
+def _other_image_format(path: Path) -> str:
+    """The input kind of a nibabel-readable format, an unsupported format's name, or ''.
+
+    ``paired`` marks the data half of a pair (``.BRIK``, ``.REC``) that is
+    covered by its header file. An ``.hdr`` counts as Analyze only next to an
+    ``.img``; an ECAT ``.v`` only with its ``MATRIX`` magic.
+    """
+    name = path.name.lower()
+    for suffix, kind in _UNSUPPORTED_FORMATS.items():
+        if name.endswith(suffix):
+            return kind
+    if name.endswith(_PAIRED_SUFFIXES):
+        return "paired"
+    suffix = path.suffix.lower()
+    kind = NIBABEL_FORMATS.get(suffix, "")
+    if kind == "analyze" and not (
+        path.with_suffix(".img").exists() or path.with_suffix(".IMG").exists()
+    ):
+        return ""
+    if kind == "ecat":
+        try:
+            with path.open("rb") as handle:
+                if not handle.read(6).startswith(b"MATRIX"):
+                    return ""
+        except OSError:
+            return ""
+    return kind
 
 
 def _folder_symlink(path: Path, folder: Path) -> Problem | None:
@@ -902,8 +1025,19 @@ def _walk(root: Path) -> _Walk:
             lower = entry.name.lower()
             if is_inventory_candidate(path):
                 found.tables.append(path)
-            if lower.endswith((".nii", ".nii.gz")) or is_volume_file(lower):
+            other_format = _other_image_format(path)
+            readable = other_format in NIBABEL_FORMATS.values()
+            if lower.endswith((".nii", ".nii.gz")) or is_volume_file(lower) or readable:
                 found.nifti.append(path)
+            elif other_format:
+                if other_format != "paired":
+                    found.problems.append(
+                        Problem(
+                            "unsupported_image_format",
+                            str(path),
+                            f"{other_format}: not read by this stack; not indexed",
+                        )
+                    )
             elif lower.endswith(_ARCHIVE_SUFFIXES):
                 found.archives.append(path)
             elif lower.endswith(".json"):
@@ -1199,7 +1333,7 @@ def _dicom_row(
     ds: pydicom.Dataset | None = None
     for candidate in dict.fromkeys((middle, files[0], files[-1])):
         try:
-            ds = pydicom.dcmread(candidate, stop_before_pixels=True, force=candidate in series.raw)
+            ds = _dcmread(candidate, stop_before_pixels=True, force=candidate in series.raw)
             break
         except Exception as exc:  # any unreadable header is recorded, never raised
             problems.append(Problem("unreadable_dicom", str(candidate), type(exc).__name__))
@@ -1244,7 +1378,10 @@ def _dicom_row(
     row["study_description"] = _text(ds.get("StudyDescription"))
     row["series_uid"] = _text(ds.get("SeriesInstanceUID"))
     if not row["series_uid"]:
-        notes.append("no SeriesInstanceUID; grouped by folder")
+        notes.append(
+            "no SeriesInstanceUID; grouped by folder, study, SOP class, modality, matrix, "
+            "description and number"
+        )
     row["series_number"] = _round(_number(ds.get("SeriesNumber")), 0)
     # SeriesTime is one value per series; AcquisitionTime varies per slice.
     row["acquisition_time"] = _first_time(
@@ -1576,6 +1713,23 @@ def pixel_data_issue(ds: pydicom.Dataset, size: int) -> str:
     return ""
 
 
+def _dcmread(path: Path, **options: Any) -> pydicom.Dataset:
+    """``pydicom.dcmread`` that also reads gzip-compressed files (``.dcm.gz``)."""
+    if path.name.lower().endswith(_DICOM_GZ_SUFFIXES):
+        with gzip.open(path, "rb") as handle:
+            return pydicom.dcmread(cast("Any", handle), **options)
+    return pydicom.dcmread(path, **options)
+
+
+def _is_media_directory(ds: pydicom.Dataset) -> bool:
+    """A DICOMDIR or Philips DIRFILE: a media directory, not an image."""
+    meta = getattr(ds, "file_meta", None)
+    classes = {_text(ds.get("SOPClassUID"))}
+    if meta is not None:
+        classes.add(_text(meta.get("MediaStorageSOPClassUID")))
+    return MEDIA_DIRECTORY_UID in classes
+
+
 def _read_instance(path: Path) -> tuple[pydicom.Dataset, bool]:
     """Read the grouping tags of one file, PixelData located but not loaded.
 
@@ -1586,9 +1740,9 @@ def _read_instance(path: Path) -> tuple[pydicom.Dataset, bool]:
         The dataset and whether it was read as a raw dataset.
     """
     try:
-        return pydicom.dcmread(path, defer_size=_DEFER_BYTES, specific_tags=_FAST_TAGS), False
+        return _dcmread(path, defer_size=_DEFER_BYTES, specific_tags=_FAST_TAGS), False
     except InvalidDicomError:
-        ds = pydicom.dcmread(path, defer_size=_DEFER_BYTES, specific_tags=_FAST_TAGS, force=True)
+        ds = _dcmread(path, defer_size=_DEFER_BYTES, specific_tags=_FAST_TAGS, force=True)
         if not any(ds.get(key) for key in ("SOPClassUID", "SeriesInstanceUID", "Modality")):
             raise
         return ds, True
@@ -1645,11 +1799,15 @@ def _index_dicom(
     for path in paths:
         try:
             ds, raw = _read_instance(path)
-            size = path.stat().st_size
+            gz = path.name.lower().endswith(_DICOM_GZ_SUFFIXES)
+            # The file size of a compressed file says nothing about its PixelData.
+            size = sys.maxsize if gz else path.stat().st_size
         except Exception as exc:  # a bad file is recorded and skipped
             problems.append(Problem("unreadable_dicom", str(path), _error_text(exc)))
             continue
-        uid = _text(ds.get("SeriesInstanceUID")) or f"folder:{path.parent}"
+        if _is_media_directory(ds):
+            continue  # DICOMDIR / DIRFILE: lists the files, holds no image
+        uid = _text(ds.get("SeriesInstanceUID")) or _no_uid_key(path, ds)
         series = groups.setdefault(uid, _DicomSeries())
         series.files.append(path)
         if raw:
@@ -1681,6 +1839,26 @@ def _index_dicom(
                 del values[""]  # a missing value on some instances is not a second series
     _note_split_stacks(groups)
     return [_dicom_row(dataset, root, series, problems) for series in groups.values()]
+
+
+def _no_uid_key(path: Path, ds: pydicom.Dataset) -> str:
+    """Group key of an instance without SeriesInstanceUID.
+
+    Instances of one folder are kept together only when they share study, SOP
+    class, modality, matrix, description and number, so unrelated files (a
+    localizer, a report, a screenshot) in one folder are not one pseudo-series.
+    """
+    rows_px, columns_px = _number(ds.get("Rows")), _number(ds.get("Columns"))
+    parts = [
+        str(path.parent),
+        _text(ds.get("StudyInstanceUID")),
+        _text(ds.get("SOPClassUID")),
+        _text(ds.get("Modality")),
+        f"{rows_px or ''}x{columns_px or ''}",
+        _text(ds.get("SeriesDescription")),
+        _text(ds.get("SeriesNumber")),
+    ]
+    return "folder:" + "|".join(parts)
 
 
 def _along_normal(series: _DicomSeries) -> np.ndarray | None:
@@ -1791,7 +1969,11 @@ def _strip_nifti_suffix(name: str) -> str:
     lower = name.lower()
     if is_volume_file(lower):
         return strip_volume_suffix(name)
-    return name[:-7] if lower.endswith(".nii.gz") else name[:-4]
+    if lower.endswith(".nii.gz"):
+        return name[:-7]
+    if lower.endswith(".nii"):
+        return name[:-4]
+    return name.rsplit(".", 1)[0] if "." in name else name
 
 
 def _bids_entities(stem: str) -> tuple[dict[str, str], str]:
@@ -2035,6 +2217,39 @@ def _channel_name(layout: Layout, path: Path, case: object, n_volumes: int | Non
     return ""
 
 
+def nibabel_geometry(path: Path, kind: str) -> tuple[tuple[int, ...], list[float], np.ndarray, str]:
+    """Shape, voxel size and affine of an MGH, MINC, Analyze, PAR/REC or ECAT image.
+
+    Read from the header only. A PAR file is read without its REC data file
+    (a note says when the REC is missing); ECAT voxel sizes come from the
+    affine, since its header has none.
+    """
+    note = ""
+    if kind == "parrec":
+        from nibabel.parrec import PARRECHeader
+
+        with path.open(encoding="latin-1") as handle:
+            header = PARRECHeader.from_fileobj(handle, permit_truncated=True)
+        shape = tuple(int(size) for size in header.get_data_shape())
+        affine = np.asarray(header.get_affine(origin="scanner"), dtype=float)
+        zooms = [float(value) for value in header.get_zooms()[:3]]
+        if not any(path.with_suffix(ext).exists() for ext in (".REC", ".rec")):
+            note = "PAR header without its REC data file"
+        return shape, zooms, affine, note
+    image = cast("Any", nib.ecat.load(str(path)) if kind == "ecat" else nib.load(str(path)))
+    shape = tuple(int(size) for size in image.shape)
+    affine = np.asarray(image.affine, dtype=float)
+    try:
+        zooms = [float(value) for value in image.header.get_zooms()[:3]]
+    except AttributeError:
+        zooms = [float(value) for value in np.linalg.norm(affine[:3, :3], axis=0)]
+    return shape, zooms, affine, note
+
+
+class _GrayordinateData(Exception):  # noqa: N818  # a signal, not an error
+    """Raised inside :func:`_nifti_row` for a CIFTI-2 file (no voxel geometry)."""
+
+
 def _seconds_to_ms(value: object) -> float | None:
     number = _number(value)
     return None if number is None else round(number * 1000.0, 3)
@@ -2062,6 +2277,10 @@ def _nifti_row(
     volume_kind = (
         ("metaimage" if path.name.lower().endswith((".mha", ".mhd")) else "nrrd")
         if is_volume_file(path.name)
+        else NIBABEL_FORMATS.get(path.suffix.lower(), "nifti")
+        if not path.name.lower().endswith((".nii", ".nii.gz"))
+        else "cifti"
+        if _CIFTI.search(path.name)
         else "nifti"
     )
     row["input_kind"] = "bids" if is_bids else volume_kind
@@ -2225,11 +2444,19 @@ def _nifti_row(
     n_volumes: int | None = None
     try:
         image: nib.Nifti1Image | None = None
+        if volume_kind == "cifti":
+            raise _GrayordinateData
         if volume_kind == "nifti":
             image = cast("nib.Nifti1Image", nib.load(str(path)))
+            if image.affine is None:  # a CIFTI-2 file without a CIFTI suffix
+                raise _GrayordinateData
             shape = tuple(int(size) for size in image.shape)
             zooms = [float(value) for value in image.header.get_zooms()[:3]]
             affine = np.asarray(image.affine, dtype=float)
+        elif volume_kind in NIBABEL_FORMATS.values():
+            shape, zooms, affine, note = nibabel_geometry(path, volume_kind)
+            if note:
+                notes.append(note)
         else:
             header = read_volume_header(path)
             shape, zooms, affine = header.shape, list(header.zooms), header.affine
@@ -2261,6 +2488,12 @@ def _nifti_row(
             row["extent_mm"] = _round(shape[2] * zooms[2], 1)
         if len(shape) > 3 and shape[3] > 1:
             notes.append(f"4D file with {shape[3]} volumes")
+    except _GrayordinateData:
+        volume_kind = "cifti"
+        notes.append(
+            "CIFTI-2 grayordinate data (surface vertices and voxels), not a voxel volume: "
+            "no plane or geometry"
+        )
     except Exception as exc:  # truncated, missing annex content, not NIfTI ...
         problems.append(Problem("unreadable_nifti", str(path), _error_text(exc)))
         what = "NIfTI" if volume_kind == "nifti" else "image"
@@ -2426,6 +2659,9 @@ def _nifti_row(
         or _DERIVED_NAME.search(description) is not None
     )
     row["object_kind"] = "mask" if label.label == "segmentation" else "image"
+    if volume_kind == "cifti":
+        row["object_kind"] = "non_image"
+        row["input_kind"] = "bids" if is_bids else "cifti"
     row["problems"] = "; ".join(notes)
     return row
 
