@@ -8,7 +8,9 @@ files. Each test builds the smallest tree that shows one rule.
 from __future__ import annotations
 
 from pathlib import Path
+from typing import Any, cast
 
+import pandas as pd
 import pytest
 
 from medmcp_cohort.engine.dataset_index import (
@@ -18,7 +20,21 @@ from medmcp_cohort.engine.dataset_index import (
     rows,
     session_label_date,
 )
+from medmcp_cohort.tools.dataset import check_dataset, index_dataset
 from tests.dataset_fixtures import write_nifti, write_series
+
+
+def _findings(root: Path, tmp_path: Path, **options: object) -> pd.DataFrame:
+    """Index *root* into a work folder and return check_dataset's findings."""
+    out = tmp_path / "work"
+    index_dataset(root, out)
+    result = check_dataset(out, **options)  # type: ignore[arg-type]
+    return pd.read_csv(result["discrepancies_path"], keep_default_na=False)
+
+
+def _kind(findings: pd.DataFrame, kind: str) -> pd.DataFrame:
+    return cast("pd.DataFrame", findings[findings["kind"] == kind])
+
 
 # --------------------------------------------------------------------------- #
 # Visit folders named by dates
@@ -179,3 +195,83 @@ def test_dates_of_the_1950s_are_untouched(tmp_path: Path) -> None:
     _dicom_visits(tmp_path, {"P001": ["19530101"], "P002": ["20190101"]})
     frame = build_series_index(tmp_path).frame
     assert sorted(frame["session_date"]) == ["1953-01-01", "2019-01-01"]
+
+
+# --------------------------------------------------------------------------- #
+# Shared PatientIDs
+# --------------------------------------------------------------------------- #
+
+
+def _person(root: Path, folder: str, patient: str, study: str, day: str, **tags: str) -> None:
+    write_series(
+        root / folder,
+        patient=patient,
+        study_date=day,
+        description="t1_mprage",
+        study_uid=study,
+        **cast("dict[str, Any]", tags),
+    )
+
+
+def test_placeholder_id_of_two_people_is_split_by_name(tmp_path: Path) -> None:
+    """``ANONYMOUS`` with two PatientNames is two subjects and an error finding."""
+    root = tmp_path / "d"
+    _person(root, "Patient_A/s1", "ANONYMOUS", "1.2.1", "20230301", PatientName="ANON^A")
+    _person(root, "Patient_B/s1", "ANONYMOUS", "1.2.2", "20230411", PatientName="ANON^B")
+    frame = build_series_index(root).frame
+    assert sorted(frame["subject_id"]) == ["ANONYMOUS-p1", "ANONYMOUS-p2"]
+    assert frame["problems"].str.contains("shared PatientID 'ANONYMOUS'").all()
+    assert not frame["problems"].str.contains("ANON^A", regex=False).any()
+    shared = _kind(_findings(root, tmp_path), "shared_patient_id")
+    assert len(shared) == 1
+    assert shared.iloc[0]["severity"] == "error"
+    assert shared.iloc[0]["value_b"] == "PatientName"
+
+
+def test_placeholder_id_without_names_is_split_by_patient_folder(tmp_path: Path) -> None:
+    """``0000`` everywhere, names blank: each top folder holding its own study is a person."""
+    root = tmp_path / "d"
+    _person(root, "Mueller/s1", "0000", "1.2.1", "20230301")
+    _person(root, "Schmidt/s1", "0000", "1.2.2", "20230301")
+    frame = build_series_index(root).frame
+    assert frame["subject_id"].nunique() == 2
+    assert frame["problems"].str.contains("by patient folder").all()
+
+
+def test_same_person_exported_twice_stays_together(tmp_path: Path) -> None:
+    """One real id, the name spelled with a middle name and other case: one person."""
+    root = tmp_path / "d"
+    _person(root, "a", "MS0231", "1.2.1", "20230301", PatientName="DOE^JOHN")
+    _person(root, "b", "MS0231", "1.2.2", "20240301", PatientName="Doe^John^Allan")
+    frame = build_series_index(root).frame
+    assert set(frame["subject_id"]) == {"MS0231"}
+    assert not frame["problems"].str.contains("shared PatientID").any()
+
+
+def test_real_id_with_two_birth_dates_is_split(tmp_path: Path) -> None:
+    """A reused id: same id, different PatientBirthDate."""
+    root = tmp_path / "d"
+    _person(root, "a", "12345", "1.2.1", "20230301", PatientBirthDate="19600101")
+    _person(root, "b", "12345", "1.2.2", "20230302", PatientBirthDate="19810505")
+    frame = build_series_index(root).frame
+    assert sorted(set(frame["subject_id"])) == ["12345-p1", "12345-p2"]
+    assert frame["problems"].str.contains("by PatientBirthDate").all()
+
+
+def test_real_id_differing_only_in_sex_is_one_subject(tmp_path: Path) -> None:
+    """Sex alone does not split a real id; check_dataset reports sex_differs instead."""
+    root = tmp_path / "d"
+    _person(root, "a", "12345", "1.2.1", "20230301", PatientSex="F")
+    _person(root, "b", "12345", "1.2.2", "20240301", PatientSex="M")
+    frame = build_series_index(root).frame
+    assert set(frame["subject_id"]) == {"12345"}
+    assert len(_kind(_findings(root, tmp_path), "sex_differs")) == 1
+
+
+def test_pseudonym_with_digits_is_not_a_placeholder(tmp_path: Path) -> None:
+    """``ANON0042`` in two top folders is one pseudonymised person, not a placeholder."""
+    root = tmp_path / "d"
+    _person(root, "2019/s1", "ANON0042", "1.2.1", "20190301")
+    _person(root, "2020/s1", "ANON0042", "1.2.2", "20200301")
+    frame = build_series_index(root).frame
+    assert set(frame["subject_id"]) == {"ANON0042"}

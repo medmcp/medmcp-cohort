@@ -17,10 +17,6 @@ KNOWN_GAPS: Final[dict[tuple[str, str], str]] = {
         "MOSAIC: n_slices is the number of files (volumes); NumberOfImagesInMosaic "
         "(0019,100A) / ImageType MOSAIC is not read"
     ),
-    ("dicom_anon_same_id", "subjects"): (
-        "subject_id is PatientID whenever it is non-empty; an id shared by different "
-        "PatientNames / StudyInstanceUIDs / patient folders is not questioned"
-    ),
     # ---- BIDS ---------------------------------------------------------------
     ("bids_sidecar_inheritance", "dates"): (
         "only the same-stem sidecar is read (_nifti_row: path.with_name(stem + '.json')); "
