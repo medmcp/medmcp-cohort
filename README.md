@@ -240,8 +240,8 @@ trailer records another size, is `damaged_nifti`. Also noted: image series
 without ImageOrientationPatient / ImagePositionPatient, text that does not fit
 SpecificCharacterSet or exceeds 64 characters, one stack split over two
 SeriesInstanceUIDs (same number, description and geometry, consecutive
-positions), several series sharing one SeriesInstanceUID (different
-descriptions or numbers), mixed matrix sizes in one series, invalid NIfTI
+positions), instances of one SeriesInstanceUID that disagree on description
+or number (two series under one UID, or inconsistent headers), mixed matrix sizes in one series, invalid NIfTI
 scaling (infinite `scl_slope` / `scl_inter`) and a degenerate affine. A bad
 gzip CRC and NaN voxels need every byte read: `check_dataset(deep_check=True)`.
 

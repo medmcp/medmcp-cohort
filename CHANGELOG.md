@@ -100,7 +100,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   symlinks (`symlink_loop`, `symlink_not_followed`; never followed, loops
   cannot hang) are listed. Series notes name missing geometry, text that does
   not fit SpecificCharacterSet or exceeds 64 characters, one stack split over
-  two SeriesInstanceUIDs, several series sharing one UID, mixed matrix sizes,
+  two SeriesInstanceUIDs, instances of one UID that disagree on description or number, mixed matrix sizes,
   invalid NIfTI scaling and a degenerate affine. `check_dataset` turns them
   into findings: `damaged_file`, `degenerate_affine`, `shared_patient_id`
   (errors), `missing_geometry`, `split_series`, `shared_series_uid`,
