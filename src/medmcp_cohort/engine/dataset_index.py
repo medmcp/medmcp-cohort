@@ -739,6 +739,27 @@ def _slice_spacing(
     return float(np.median(steps)), float(np.ptp(steps))
 
 
+def _dicom_volumes(
+    series: _DicomSeries,
+    image_type: Sequence[str],
+    n_frames: int,
+    frame_positions: Sequence[tuple[float, ...]],
+) -> int | None:
+    """How many times the series covers its slice positions (2+ is a time series).
+
+    A Siemens ``MOSAIC`` file holds one whole volume; otherwise the images (files,
+    or frames of an enhanced instance) are divided by the distinct slice positions.
+    """
+    if "MOSAIC" in {part.upper() for part in image_type}:
+        return len(series.files)
+    if n_frames > 1 and frame_positions:
+        return n_frames // max(1, len(set(frame_positions)))
+    distinct = len(set(series.positions))
+    if not distinct:
+        return None
+    return len(series.files) // distinct
+
+
 def _center_text(point: np.ndarray) -> str:
     """Centre of a stack in patient coordinates as ``x;y;z`` (mm, rounded)."""
     return ";".join(f"{float(value):.0f}" for value in point[:3])
@@ -818,7 +839,12 @@ def _dicom_row(
 
     row["subject_id"] = _text(ds.get("PatientID")) or _text(ds.get("PatientName"))
     if not row["subject_id"]:
-        notes.append("no PatientID")
+        # Nothing links the study to other studies: it is its own subject.
+        study = _text(ds.get("StudyInstanceUID"))
+        row["subject_id"] = f"study-{study}" if study else ""
+        notes.append(
+            "no PatientID or PatientName; the study is its own subject" if study else "no PatientID"
+        )
     # Branch above the patient folder, when the tree has one named after the id.
     above = files[0].parent.relative_to(root).parts
     if row["subject_id"] in above:
@@ -939,6 +965,10 @@ def _dicom_row(
             scanning_sequence=_text(ds.get("ScanningSequence")),
             image_type=image_type,
             kernel=_text(ds.get("ConvolutionKernel")),
+            n_volumes=_dicom_volumes(series, image_type, int(n_frames or 0), frame_positions),
+            b_value=_number(
+                _dicom_value(ds, "DiffusionBValue", "MRDiffusionSequence", "DiffusionBValue")
+            ),
         ),
     )
     row["sequence"], row["sequence_evidence"] = label.label, label.evidence
@@ -1366,9 +1396,11 @@ def _nifti_row(
     # ---- header --------------------------------------------------------------
     plane = PlaneResult("unknown", None, "NIfTI header could not be read")
     issues: list[str] = []
+    n_volumes: int | None = None
     try:
         image = cast("nib.Nifti1Image", nib.load(str(path)))
         shape = tuple(int(size) for size in image.shape)
+        n_volumes = shape[3] if len(shape) > 3 else 1
         zooms = [float(value) for value in image.header.get_zooms()[:3]]
         affine = np.asarray(image.affine, dtype=float)
         plane = plane_from_affine(affine, shape)
@@ -1483,6 +1515,7 @@ def _nifti_row(
             ti_ms=ti,
             scanning_sequence=_text(sidecar.get("ScanningSequence")),
             image_type=image_type,
+            n_volumes=n_volumes,
         ),
     )
     row["sequence"], row["sequence_evidence"] = label.label, label.evidence
@@ -1598,10 +1631,27 @@ def _spans_apart(a: tuple[str, str] | None, b: tuple[str, str] | None) -> bool:
     return a is not None and b is not None and (a[1] < b[0] or b[1] < a[0])
 
 
+def study_mr_vendor(group: pd.DataFrame) -> str:
+    """The MR manufacturer of a study's original image series, or '' if not one known."""
+    images = rows(
+        group,
+        (col(group, "modality") == "MR")
+        & (col(group, "object_kind") == "image")
+        & (col(group, "is_derived").astype(str) != "True"),
+    )
+    vendors = {
+        str(value).strip().split(" ")[0].lower()
+        for value in col(images, "manufacturer")
+        if str(value).strip()
+    }
+    return next(iter(vendors)) if len(vendors) == 1 else ""
+
+
 def _same_date_components(
     studies: list[str],
     words: dict[str, str],
     spans: dict[str, tuple[str, str] | None],
+    vendors: dict[str, str] | None = None,
 ) -> list[list[str]]:
     """Group same-date studies into sessions; see :func:`_split_same_date_studies`.
 
@@ -1609,6 +1659,7 @@ def _same_date_components(
     interleaves with two others joins them. Groups are ordered by their first
     scan time.
     """
+    vendors = vendors or {}
     parent = {uid: uid for uid in studies}
 
     def find(uid: str) -> str:
@@ -1623,6 +1674,10 @@ def _same_date_components(
                 and bool(words[second])
                 and words[first] != words[second]
                 and _spans_apart(spans[first], spans[second])
+            ) or (
+                bool(vendors.get(first))
+                and bool(vendors.get(second))
+                and vendors.get(first) != vendors.get(second)
             )
             if not separate:
                 parent[find(second)] = find(first)
@@ -1650,8 +1705,10 @@ def _split_same_date_studies(frame: pd.DataFrame) -> None:
     Rule: two studies of one patient and date are kept apart only when **both**
     StudyDescriptions name a treatment timepoint and the timepoints differ
     (``Preop`` vs ``Intraop``, ``baseline`` vs ``follow-up``) **and** the
-    acquisition times of their original image series do not interleave.
-    Everything else stays merged; ``check_dataset`` reports merged studies whose
+    acquisition times of their original image series do not interleave, or
+    when their MR series come from scanners of different manufacturers (one
+    exam is done on one scanner; dcm_qa's ``DEV`` holds a GE and a Siemens
+    study on one date). Everything else stays merged; ``check_dataset`` reports merged studies whose
     descriptions differ and whose times do not interleave
     (``same_date_studies_merged``), so a reader can decide.
 
@@ -1675,7 +1732,8 @@ def _split_same_date_studies(frame: pd.DataFrame) -> None:
             for uid, part in parts.items()
         }
         spans = {uid: image_time_span(part) for uid, part in parts.items()}
-        ordered = _same_date_components(studies, words, spans)
+        vendors = {uid: study_mr_vendor(part) for uid, part in parts.items()}
+        ordered = _same_date_components(studies, words, spans, vendors)
         if len(ordered) < 2:
             continue
         labels: list[str] = []
@@ -1688,6 +1746,13 @@ def _split_same_date_studies(frame: pd.DataFrame) -> None:
             label = f"{group['_date'].iloc[0]}_{slug}"
             labels.append(label if label not in labels else f"{label}-{len(labels) + 1}")
         names = ", ".join(labels)
+        makers = sorted({vendors[uid] for uid in studies if vendors[uid]})
+        reason = (
+            f"their MR series come from scanners of different manufacturers ({', '.join(makers)})"
+            if len(makers) > 1
+            else "their descriptions name different timepoints and their scan times do not "
+            "interleave"
+        )
         for label, members in zip(labels, ordered, strict=True):
             mask = dicom & col(frame, "subject_id").eq(group["subject_id"].iloc[0])
             mask &= col(frame, "study_uid").isin(members)
@@ -1695,8 +1760,7 @@ def _split_same_date_studies(frame: pd.DataFrame) -> None:
             _add_note(
                 frame,
                 mask,
-                f"same-date studies kept apart ({names}): their descriptions name different "
-                "timepoints and their scan times do not interleave",
+                f"same-date studies kept apart ({names}): {reason}",
             )
 
 
