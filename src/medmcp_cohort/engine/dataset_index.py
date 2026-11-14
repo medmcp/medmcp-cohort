@@ -32,9 +32,11 @@ import pydicom
 from pydicom.multival import MultiValue
 
 from medmcp_cohort.engine.geometry import PlaneResult, plane_from_affine, plane_from_iop
+from medmcp_cohort.engine.layout import ANNOTATION_DIR, MASK_CONTAINER, Layout, read_layout
 from medmcp_cohort.engine.series_rules import (
     MR_LABELS,
     AcquisitionParams,
+    SequenceLabel,
     classify_contrast,
     classify_sequence,
     normalise,
@@ -43,6 +45,11 @@ from medmcp_cohort.engine.table_inventory import (
     TableInfo,
     inventory_tables,
     is_inventory_candidate,
+)
+from medmcp_cohort.engine.volume_header import (
+    is_volume_file,
+    read_volume_header,
+    strip_volume_suffix,
 )
 
 #: Columns of ``series_index.csv``, in order. Other tools rely on these names.
@@ -209,7 +216,7 @@ _NON_IMAGE_TYPES: Final = frozenset({"SCREEN SAVE", "DOSE_INFO", "DOSE", "REPORT
 _DOMINANT_PLANE_SHARE: Final = 0.9
 _MISSING: Final = frozenset({"", "n/a", "na", "nan", "none", "null"})
 _SESSION_DIR = re.compile(
-    r"^(?:(?:ses|session|study|visit|tp|timepoint|time|week|month|scan|baseline|followup|fu|bl|"
+    r"^(?:(?:ses|session|study|visit|tp|timepoint|time|day|week|month|scan|baseline|followup|fu|bl|"
     r"t|v|m|w)[-_ ]?\d*(?:[-_]\d+)?|(?:19|20)\d{6}|(?:19|20)\d{2}-\d{2}-\d{2})$",
     re.IGNORECASE,
 )
@@ -320,7 +327,7 @@ _PROCESSING_DIR = re.compile(
 #: File-name words (after :func:`_words`) of a processed copy (``T1_r2s_bet``).
 _PROCESSED_NAME = re.compile(
     r"(?<![a-z0-9])(?:bet|skull ?strip\w*|brain ?extract\w*|r2s|registered|reg|coreg\w*|"
-    r"warped|resampled|mni|bias ?corr\w*|n4)(?![a-z0-9])"
+    r"warped|resampled|mni|bias ?corr\w*|n4|brain$)(?![a-z0-9])"
 )
 _SESSION_IN_NAME = re.compile(
     r"(?:^|[_-])((?:study|ses|session|tp|timepoint|visit|week)[-_]?\d+)(?=[_.-]|$)",
@@ -329,6 +336,8 @@ _SESSION_IN_NAME = re.compile(
 _SUBJECT_IN_NAME = re.compile(
     r"(?:^|[_-])((?:sub|subject|patient|pat|case|p)[-_]?\d+)(?=[_.-]|$)", re.IGNORECASE
 )
+#: Archives are never opened; a folder holding only these is reported, not indexed.
+_ARCHIVE_SUFFIXES: Final = (".zip", ".tar", ".tar.gz", ".tgz", ".tar.bz2", ".tar.xz", ".7z", ".rar")
 _MASK_DIRS: Final = frozenset({"masks", "mask", "seg", "segmentation", "segmentations", "labels"})
 _ISO_DATE = re.compile(r"^(\d{4})-(\d{1,2})-(\d{1,2})")
 _COMPACT_DATE = re.compile(r"^(\d{4})(\d{2})(\d{2})")
@@ -374,6 +383,8 @@ class IndexBuild:
         newest_mtime: Newest modification time seen in the folder, as an ISO
             timestamp (UTC); lets a reader detect a stale index.
         n_files: Number of files visited.
+        archives: Archive files (``.zip``, ``.tar``, ``.tar.gz`` ...) found; never
+            opened, so their images are not in the index.
     """
 
     frame: pd.DataFrame
@@ -382,10 +393,12 @@ class IndexBuild:
     n_files: int
     tables: list[TableInfo] = field(default_factory=lambda: [])
     n_tables_found: int = 0
+    archives: list[str] = field(default_factory=lambda: [])
 
 
 @dataclass
 class _Walk:
+    archives: list[Path] = field(default_factory=lambda: [])
     tables: list[Path] = field(default_factory=lambda: [])
     nifti: list[Path] = field(default_factory=lambda: [])
     dicom: list[Path] = field(default_factory=lambda: [])
@@ -591,8 +604,10 @@ def _walk(root: Path) -> _Walk:
             lower = entry.name.lower()
             if is_inventory_candidate(path):
                 found.tables.append(path)
-            if lower.endswith((".nii", ".nii.gz")):
+            if lower.endswith((".nii", ".nii.gz")) or is_volume_file(lower):
                 found.nifti.append(path)
+            elif lower.endswith(_ARCHIVE_SUFFIXES):
+                found.archives.append(path)
             elif lower.endswith(".json"):
                 found.json_files.append(path)
             elif lower.endswith(".tsv"):
@@ -1171,6 +1186,8 @@ def _load_tables(paths: Sequence[Path], problems: list[Problem]) -> _Tables:
 
 def _strip_nifti_suffix(name: str) -> str:
     lower = name.lower()
+    if is_volume_file(lower):
+        return strip_volume_suffix(name)
     return name[:-7] if lower.endswith(".nii.gz") else name[:-4]
 
 
@@ -1259,6 +1276,24 @@ def _nifti_vs_sidecar(
     return issues
 
 
+def _channel_name(layout: Layout, path: Path, case: object, n_volumes: int | None) -> str:
+    """The ``dataset.json`` channel name of an image in an MSD / nnU-Net folder, or ''.
+
+    nnU-Net names one file per channel (``case_0001_0002``: channel 2); an MSD
+    file holds every channel in its 4th dimension, so a single-channel task
+    (``{"0": "MRI"}``) names the file and a multi-channel one names none.
+    """
+    names = layout.channels.get(path.parent, {})
+    if not names or case is None:
+        return ""
+    channel = getattr(case, "channel", None)
+    if channel is not None:
+        return names.get(channel, "")
+    if len(names) == 1 and (n_volumes or 1) == 1:
+        return next(iter(names.values()))
+    return ""
+
+
 def _seconds_to_ms(value: object) -> float | None:
     number = _number(value)
     return None if number is None else round(number * 1000.0, 3)
@@ -1271,8 +1306,10 @@ def _nifti_row(
     sidecars: set[Path],
     tables: _Tables,
     problems: list[Problem],
+    layout: Layout | None = None,
 ) -> dict[str, object]:
-    """Describe one NIfTI image from its header, name, sidecar and BIDS tables."""
+    """Describe one NIfTI, MetaImage or NRRD image from its header, name, sidecar and tables."""
+    layout = layout or Layout()
     row = _empty_row(dataset)
     row["path"] = str(path)
     notes: list[str] = []
@@ -1281,7 +1318,12 @@ def _nifti_row(
     entities, suffix = _bids_entities(stem) if stem.startswith("sub-") else ({}, "")
     subject_dirs = [i for i, part in enumerate(folders) if re.fullmatch(r"sub-[A-Za-z0-9]+", part)]
     is_bids = "sub" in entities or bool(subject_dirs)
-    row["input_kind"] = "bids" if is_bids else "nifti"
+    volume_kind = (
+        ("metaimage" if path.name.lower().endswith((".mha", ".mhd")) else "nrrd")
+        if is_volume_file(path.name)
+        else "nifti"
+    )
+    row["input_kind"] = "bids" if is_bids else volume_kind
 
     sidecar_path = path.with_name(f"{stem}.json")
     sidecar: dict[str, Any] = {}
@@ -1297,7 +1339,27 @@ def _nifti_row(
     session = ""
     subject_dir = ""
     name_text = stem
-    if is_bids:
+    case = None if is_bids else layout.cases.get(path)
+    collection_override: str | None = None
+    if case is not None:
+        # "T1/IXI002-Guys-0828-T1.nii.gz", "imagesTr/la_003.nii.gz": the folder holds
+        # many cases; the subject is the case id at the start of the file name.
+        datatype = ""
+        subject = case.subject
+        name_text = case.name_text
+        in_name = _SESSION_IN_NAME.search(stem)
+        if in_name is not None:
+            session = in_name.group(1)
+            name_text = _remove_token(name_text, session)
+        if MASK_CONTAINER.fullmatch(case.container):
+            derived = True
+        above = [part for part in folders[:-1] if not ANNOTATION_DIR.fullmatch(part)]
+        # Held-out cases (imagesTs) are their own collection; training images,
+        # labels and per-channel copies of one case stay one subject.
+        held_out = case.split in {"test", "validation"}
+        collection_override = "/".join([*above, case.split] if held_out else above)
+        notes.append(f"subject '{subject}' from the file name in folder '{case.container}'")
+    elif is_bids:
         subject = f"sub-{entities['sub']}" if "sub" in entities else folders[subject_dirs[-1]]
         session_dir = next((part for part in folders if part.lower().startswith("ses-")), "")
         session = f"ses-{entities['ses']}" if "ses" in entities else session_dir
@@ -1343,6 +1405,12 @@ def _nifti_row(
         elif _PROCESSED_NAME.search(_words(stem)):
             derived = True
             notes.append("file name marks a processed copy (skull-stripped, registered ...)")
+        # WMH 2017 "<case>/orig/" and "<case>/pre/": versions of one case's images.
+        if parents and root.joinpath(*parents) in layout.version_dirs:
+            version = parents.pop()
+            if version.lower() not in {"orig", "original", "raw"}:
+                derived = True
+                notes.append(f"in version folder '{version}': a preprocessed copy, derived")
         while parents and parents[-1].lower() in _DERIVED_DIRS | _MASK_DIRS:
             derived = True
             parents.pop()
@@ -1386,30 +1454,41 @@ def _nifti_row(
         above_subject = list(folders[: subject_dirs[-1]]) if subject_dirs else []
     else:
         above_subject = subject_dir.split("/")[:-1] if subject_dir else []
+    # An annotation tree (additional_annotations/observer_o3/training/...) holds
+    # extra segmentations of cases indexed elsewhere: same collection, same people.
+    above_subject = [part for part in above_subject if not ANNOTATION_DIR.fullmatch(part)]
     # A derivatives tree holds the same people again, not another collection.
     for position, part in enumerate(above_subject):
         if part.lower() in _DERIVED_DIRS:
             above_subject = above_subject[:position]
             break
-    row["_collection"] = "/".join(above_subject)
+    row["_collection"] = (
+        "/".join(above_subject) if collection_override is None else collection_override
+    )
 
     # ---- header --------------------------------------------------------------
-    plane = PlaneResult("unknown", None, "NIfTI header could not be read")
+    plane = PlaneResult("unknown", None, "image header could not be read")
     issues: list[str] = []
     n_volumes: int | None = None
     try:
-        image = cast("nib.Nifti1Image", nib.load(str(path)))
-        shape = tuple(int(size) for size in image.shape)
+        image: nib.Nifti1Image | None = None
+        if volume_kind == "nifti":
+            image = cast("nib.Nifti1Image", nib.load(str(path)))
+            shape = tuple(int(size) for size in image.shape)
+            zooms = [float(value) for value in image.header.get_zooms()[:3]]
+            affine = np.asarray(image.affine, dtype=float)
+        else:
+            header = read_volume_header(path)
+            shape, zooms, affine = header.shape, list(header.zooms), header.affine
         n_volumes = shape[3] if len(shape) > 3 else 1
-        zooms = [float(value) for value in image.header.get_zooms()[:3]]
-        affine = np.asarray(image.affine, dtype=float)
         plane = plane_from_affine(affine, shape)
         if len(shape) >= 2:
             row["matrix"] = f"{shape[0]}x{shape[1]}"
         if len(shape) >= 3:
             middle_voxel = np.array([(size - 1) / 2 for size in shape[:3]] + [1.0])
             row["center_mm"] = _center_text((affine @ middle_voxel)[:3])
-        issues.extend(_nifti_vs_sidecar(image, shape, zooms, sidecar))
+        if image is not None:
+            issues.extend(_nifti_vs_sidecar(image, shape, zooms, sidecar))
         if len(zooms) >= 3:
             row["voxel_x_mm"], row["voxel_y_mm"], row["voxel_z_mm"] = (_round(z) for z in zooms)
             row["slice_thickness_mm"] = _round(max(zooms))
@@ -1420,7 +1499,8 @@ def _nifti_row(
             notes.append(f"4D file with {shape[3]} volumes")
     except Exception as exc:  # truncated, missing annex content, not NIfTI ...
         problems.append(Problem("unreadable_nifti", str(path), type(exc).__name__))
-        notes.append(f"NIfTI header could not be read ({type(exc).__name__})")
+        what = "NIfTI" if volume_kind == "nifti" else "image"
+        notes.append(f"{what} header could not be read ({type(exc).__name__})")
 
     # ---- sidecar and tables --------------------------------------------------
     iop = sidecar.get("ImageOrientationPatientDICOM")
@@ -1505,6 +1585,11 @@ def _nifti_row(
         texts.append(("filename", name_text))
         if folders and folders[-1] != subject and folders[-1] != session:
             texts.append(("folder", folders[-1]))
+    channel_name = _channel_name(layout, path, case, n_volumes)
+    if channel_name:
+        texts.append(("dataset.json channel", channel_name))
+        if not modality and channel_name.strip().upper() in {"MR", "MRI"}:
+            modality = "MR"
     label = classify_sequence(
         texts,
         modality=modality,
@@ -1518,6 +1603,37 @@ def _nifti_row(
             n_volumes=n_volumes,
         ),
     )
+    mask_folder = next(
+        (
+            part
+            for part in reversed(folders)
+            if MASK_CONTAINER.fullmatch(part) or ANNOTATION_DIR.fullmatch(part)
+        ),
+        "",
+    )
+    image_of_mask = layout.linked_masks.get(path)
+    if image_of_mask is not None and label.label != "segmentation":
+        label = SequenceLabel(
+            "segmentation",
+            f"folder '{path.parent.name}': segmentation of "
+            f"{image_of_mask.parent.name}/{image_of_mask.name}",
+            "high",
+        )
+    elif mask_folder and label.label == "unknown":
+        label = SequenceLabel("segmentation", f"folder '{mask_folder}' holds labels", "medium")
+    elif label.label == "unknown" and case is not None and n_volumes and n_volumes > 1:
+        names = layout.channels.get(path.parent, {})
+        if len(names) > 1:
+            if not modality and all(
+                classify_sequence([("channel", name)]).label in MR_LABELS for name in names.values()
+            ):
+                modality = "MR"
+            label = SequenceLabel(
+                "unknown",
+                f"{n_volumes} channels in one file ({', '.join(names[k] for k in sorted(names))}"
+                ", dataset.json)",
+                "low",
+            )
     row["sequence"], row["sequence_evidence"] = label.label, label.evidence
     row["sequence_confidence"] = label.confidence
     if not modality:
@@ -1924,8 +2040,9 @@ def build_series_index(dataset_dir: str | Path) -> IndexBuild:
     records = _index_dicom(dataset, root, found.dicom, problems)
     sidecars = set(found.json_files)
     tables = _load_tables(found.tsv_files, problems)
+    layout = read_layout(found.nifti, _strip_nifti_suffix)
     records.extend(
-        _nifti_row(dataset, root, path, sidecars, tables, problems) for path in found.nifti
+        _nifti_row(dataset, root, path, sidecars, tables, problems, layout) for path in found.nifti
     )
 
     # Sidecars whose image is missing: a BIDS-named JSON with no sibling data file.
@@ -1965,7 +2082,16 @@ def build_series_index(dataset_dir: str | Path) -> IndexBuild:
     newest = datetime.fromtimestamp(found.newest, tz=UTC).isoformat(timespec="seconds")
     index = cast("pd.DataFrame", frame[list(INDEX_COLUMNS)]).copy()
     tables = inventory_tables(found.tables, root)
-    return IndexBuild(index, problems, newest, found.n_files, tables, len(found.tables))
+    for archive in found.archives:
+        problems.append(
+            Problem("archive_not_indexed", str(archive), "archive not opened: extract it first")
+        )
+    if index.empty and found.tables and not found.archives:
+        problems.append(
+            Problem("no_images", str(root), f"only {len(found.tables)} table(s), no images")
+        )
+    archives = [str(path) for path in found.archives]
+    return IndexBuild(index, problems, newest, found.n_files, tables, len(found.tables), archives)
 
 
 def collection_breakdown(frame: pd.DataFrame) -> dict[str, dict[str, int]]:
@@ -1990,6 +2116,30 @@ def collection_breakdown(frame: pd.DataFrame) -> dict[str, dict[str, int]]:
 def _counts(series: pd.Series) -> dict[str, int]:
     """Value counts as a plain ``{value: n}`` dict, most frequent first."""
     return {str(key): int(value) for key, value in series.value_counts().items()}
+
+
+def _no_images_note(build: IndexBuild) -> str:
+    """Why a folder gave no series: archives to extract, or tables only; '' otherwise."""
+    if len(build.frame):
+        return (
+            f"{len(build.archives)} archive(s) were not opened; images inside them are not "
+            "indexed (extract them first)."
+            if build.archives
+            else ""
+        )
+    if build.archives:
+        names = ", ".join(Path(path).name for path in build.archives[:3])
+        more = f" and {len(build.archives) - 3} more" if len(build.archives) > 3 else ""
+        return (
+            f"No images found, but {len(build.archives)} archive(s) ({names}{more}): they are "
+            "not indexed; extract them first, then index the extracted folder."
+        )
+    if build.n_tables_found:
+        return (
+            f"No images found: the folder holds only tables ({build.n_tables_found}), "
+            "listed in 'tables'."
+        )
+    return "No DICOM, NIfTI, MetaImage or NRRD image found in this folder."
 
 
 def stack_version() -> str:
@@ -2089,6 +2239,9 @@ def summarise_index(
                 build.tables, key=lambda table: not (table.date_columns or table.time_columns)
             )[:MAX_SUMMARY_TABLES]
         ],
+        "n_archives": len(build.archives),
+        "archives": build.archives[:MAX_SUMMARY_TABLES],
+        "no_images_note": _no_images_note(build),
         "n_series_with_problems": int((col(frame, "problems") != "").sum()),
         "n_problems": len(build.problems),
         "problems": dict(problem_counts.most_common()),
