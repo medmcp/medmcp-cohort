@@ -225,8 +225,10 @@ def review_selection(
             "them by override if not.\n"
             "Say that missing rows (no series for a role) leave that subject-session out of "
             "the roll-out unless the user picks a series for them.\n"
-            "NEXT ACTION: ask the user to confirm the table or override rows, then call "
-            "confirm_selection(review_path=<review_csv_path>, overrides=[...], note=...). "
+            "STOP HERE: end your turn after showing the table and asking. Do not call "
+            "confirm_selection in this turn. NEXT ACTION, after the user replies: call "
+            "confirm_selection(review_path=<review_csv_path>, user_reply=<their reply, "
+            "verbatim>, overrides=[...]). "
             "NEVER start a roll-out from the select_series manifest or from this review, and "
             "never while a needs_decision or multiple_stations row is unresolved."
         ),
@@ -293,10 +295,17 @@ class ConfirmSelectionResult(TypedDict):
 
 def confirm_selection(
     review_path: Path,
+    user_reply: str,
     overrides: list[SelectionOverride] | None = None,
     note: str = "",
 ) -> ConfirmSelectionResult:
-    """Use this when the user has confirmed (or corrected) the review_selection table.
+    """Use this only after the user has answered the review_selection table you showed them.
+
+    Never call it in the same turn as review_selection: show the picks, the rows
+    to decide and the only_derived / missing rows, then stop and wait. Call it in
+    a later turn with the user's reply quoted verbatim in ``user_reply``; a note
+    you write yourself ("User approved", "Automatic confirmation", a date or
+    channel) is refused, and so is a call within seconds of the review.
 
     Applies the user's overrides (pick another series, or ``"exclude"`` a
     subject-session) to the review and writes the roll-out manifest: exactly one
@@ -309,24 +318,41 @@ def confirm_selection(
 
     Args:
         review_path: The ``review_csv_path`` of ``review_selection``.
+        user_reply: The user's own words in reply to the review, copied
+            verbatim (e.g. ``"yes, but exclude P07"``); recorded in the
+            provenance. Never paraphrase, summarise or invent it.
         overrides: The user's decisions, e.g. ``[{"subject_id": "P01",
             "session_id": "2020-01-03", "role": "T1", "series": "7"},
             {"subject_id": "P02", "role": "FLAIR", "series": "exclude"}]``.
-        note: Who confirmed and anything worth recording (kept in the record).
+        note: Optional; anything else worth recording (kept in the record).
+            Not a substitute for user_reply.
 
     Returns:
         A :class:`ConfirmSelectionResult` with the manifest, its SHA-256 and the
         provenance record.
 
     Raises:
-        ValueError: If a row to decide is unresolved (the rows are listed),
+        ValueError: If user_reply is not the user's reply, the review was
+            written seconds ago (same turn), a row to decide is unresolved (the
+            rows are listed),
             an override matches no row or series, or the review or manifest
             changed since the review.
     """
-    from medmcp_cohort.engine.review import confirm_review
+    from medmcp_cohort.engine.review import (
+        check_review_age,
+        check_user_reply,
+        confirm_review,
+        review_record,
+    )
 
+    reviewed = review_record(Path(review_path))
+    reply = check_user_reply(user_reply, reviewed)
+    check_review_age(reviewed)
     confirmation = confirm_review(
-        Path(review_path), [dict(item) for item in overrides or []], note=note
+        Path(review_path),
+        [dict(item) for item in overrides or []],
+        note=note,
+        user_reply=reply,
     )
     record = confirmation.record
     counts = record["counts"]
