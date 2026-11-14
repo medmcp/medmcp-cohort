@@ -2301,7 +2301,10 @@ def _suffix_against_description(
     described = classify_sequence([("description", description)], modality=modality or "MR")
     labels = {label.label, described.label}
     if (
-        described.confidence != "high"
+        # A field map (fmap/*_epi) is acquired with the DWI or BOLD sequence it
+        # corrects, so its description names that sequence legitimately.
+        label.label == "fieldmap"
+        or described.confidence != "high"
         or described.label in _NOT_A_CONTRADICTION
         or label.label in _NOT_A_CONTRADICTION
         or len(labels) == 1
@@ -2361,7 +2364,8 @@ def _nifti_row(
     sidecar, sources, unreadable = sidecars.for_image(path, stem, entities, suffix)
     if unreadable:
         notes.append("sidecar could not be read")
-    elif not sources and is_bids:
+    elif not sources and is_bids and path.name.lower().endswith((".nii", ".nii.gz")):
+        # FreeSurfer .mgz and other non-NIfTI derivatives never carry a sidecar.
         notes.append("no JSON sidecar")
 
     # ---- subject, session, derived ------------------------------------------
@@ -2767,7 +2771,8 @@ def _name_groups(names: pd.Series) -> pd.Series:
     """PatientNames grouped into people: one key per group of names of one person.
 
     Two names are one person when their family names agree (``1033^6657^ISPY1``
-    and ``1033^I-Spy1`` in ISPY1) or one contains the other once case and
+    and ``1033^I-Spy1`` in ISPY1; not a placeholder family such as ``ANON^A``
+    vs ``ANON^B``) or one contains the other once case and
     punctuation are dropped (``MRI-DIR-zzmeatphantom`` and
     ``MRI-DIR-MRI-DIR-zzmeatphantom``). Empty names stay empty.
     """
@@ -2782,7 +2787,9 @@ def _name_groups(names: pd.Series) -> pd.Series:
     for i, first in enumerate(distinct):
         for second in distinct[i + 1 :]:
             flat_a, flat_b = first.replace("^", ""), second.replace("^", "")
-            if first.split("^")[0] == second.split("^")[0] or flat_a in flat_b or flat_b in flat_a:
+            family = first.split("^")[0]
+            same_family = family == second.split("^")[0] and not _is_generic_name(family)
+            if same_family or flat_a in flat_b or flat_b in flat_a:
                 parent[find(second)] = find(first)
 
     def person(name: object) -> str:
@@ -2801,7 +2808,8 @@ def _split_shared_patient_ids(frame: pd.DataFrame) -> None:
     split into ``<id>-p1``, ``<id>-p2`` ... by the first secondary key whose
     values differ among its series: PatientName (different family names, and
     neither name containing the other; see :func:`_name_groups`), then
-    PatientBirthDate. For a placeholder id, PatientSex and
+    PatientBirthDate. When all series name one and the same person, nothing is
+    split (MIDI-B jitters birth dates per study). For a placeholder id, PatientSex and
     finally the top folder below the dataset root (``Patient_A/``,
     ``Patient_B/``) are tried as well, as long as no study lies in two folders.
     A real id whose series differ only in sex stays one subject (check_dataset
@@ -2814,8 +2822,14 @@ def _split_shared_patient_ids(frame: pd.DataFrame) -> None:
     )
     for subject, group in rows(frame, dicom).groupby("subject_id", sort=False):
         placeholder = GENERIC_ID.fullmatch(str(subject).strip()) is not None
+        names = _name_groups(col(group, "_patient_name"))
+        real_names = {name for name in names if name and not _is_generic_name(name)}
+        if len(real_names) == 1:
+            # One named person: birth dates jittered per study (MIDI-B) do not
+            # make several people of one name and id.
+            continue
         keys: list[tuple[str, pd.Series]] = [
-            ("PatientName", _name_groups(col(group, "_patient_name"))),
+            ("PatientName", names),
             ("PatientBirthDate", col(group, "_birth_date").astype(str).str.strip()),
         ]
         if placeholder:
@@ -3195,37 +3209,48 @@ def _label_timeline(sessions: pd.DataFrame) -> pd.DataFrame:
     return out
 
 
+def _early_timeline(days: pd.Series) -> bool:
+    """Whether one subject's dates form a shifted timeline: 2+ distinct, all early, close."""
+    distinct = days.dropna().drop_duplicates()
+    if len(distinct) < 2 or not bool((distinct.dt.year <= _SHIFTED_DATASET_YEAR).all()):
+        return False
+    return (distinct.max() - distinct.min()).days / 365.25 <= _MAX_TIMELINE_YEARS
+
+
 def _resolve_early_dates(frame: pd.DataFrame) -> None:
     """Keep dates up to 1925 that belong to a shifted timeline; drop lone ones.
 
     Date-shifting anonymisers (CTP ``DateShift``, offsets of decades) move real
     visits into the 1910s, keeping their intervals. A lone early date, however,
-    is far more often a placeholder than a shifted visit. An early date is kept
-    when the dataset is shifted as a whole (every dated series lies in 1930 or
-    before), or when its subject has at least two distinct dates, all in 1930 or
-    before and at most 30 years apart, so the intervals between them are
-    plausible. Otherwise it is cleared with a ``placeholder date`` note, and a
+    is far more often a placeholder than a shifted visit, and it carries no
+    interval. An early date is kept when its subject has at least two distinct
+    dates, all in 1930 or before and at most 30 years apart, so the intervals
+    between them are plausible; or when the dataset is shifted as a whole (every
+    dated series lies in 1930 or before) and at least one subject shows such a
+    timeline. Otherwise it is cleared with a ``placeholder date`` note, and a
     DICOM session keyed by that date falls back to its StudyInstanceUID.
+    (openneuro-ds003688: BIDS ``acq_time`` around 1900 with one imaging visit
+    per subject, so no timeline anywhere: undated, as before.)
     """
     when = pd.to_datetime(col(frame, "_date"), errors="coerce")
     if not bool((when.dt.year <= _EARLY_YEAR).any()):
         return
     dated = when.notna()
-    if bool((cast("pd.Series", when[dated]).dt.year <= _SHIFTED_DATASET_YEAR).all()):
+    groups = frame[dated].groupby("subject_id", sort=False).groups
+    timelines = {
+        subject: _early_timeline(cast("pd.Series", when.loc[pd.Index(members)]))
+        for subject, members in groups.items()
+    }
+    shifted_dataset = bool(
+        (cast("pd.Series", when[dated]).dt.year <= _SHIFTED_DATASET_YEAR).all()
+    ) and any(timelines.values())
+    if shifted_dataset:
         return
-    for _, members in frame[dated].groupby("subject_id", sort=False).groups.items():
+    for subject, members in groups.items():
         index = pd.Index(members)
         days = when.loc[index]
         early = index[(days.dt.year <= _EARLY_YEAR).to_numpy()]
-        if early.empty:
-            continue
-        distinct = days.drop_duplicates()
-        span_years = (distinct.max() - distinct.min()).days / 365.25
-        if (
-            len(distinct) >= 2
-            and bool((distinct.dt.year <= _SHIFTED_DATASET_YEAR).all())
-            and span_years <= _MAX_TIMELINE_YEARS
-        ):
+        if early.empty or timelines[subject]:
             continue
         for position in early:
             old = str(frame.at[position, "_date"])
