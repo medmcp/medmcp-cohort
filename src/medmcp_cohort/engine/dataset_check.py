@@ -36,7 +36,14 @@ from typing import Any, Final, Literal, cast
 
 import pandas as pd
 
-from medmcp_cohort.engine.dataset_index import EMPTY_TAG, col, natural_key, natural_rank, rows
+from medmcp_cohort.engine.dataset_index import (
+    EMPTY_TAG,
+    col,
+    image_time_span,
+    natural_key,
+    natural_rank,
+    rows,
+)
 from medmcp_cohort.engine.series_rules import (
     AcquisitionParams,
     classify_contrast,
@@ -155,6 +162,13 @@ _ACTIONS: Final[dict[str, str]] = {
         "Renumber the sessions or correct the dates; session_index follows the dates."
     ),
     "same_date_sessions": "Check whether these are one visit split in two folders.",
+    "same_date_studies_merged": (
+        "Check whether these studies are one visit or separate exams (e.g. pre- and "
+        "intra-operative); the study_description column of the index tells them apart."
+    ),
+    "same_date_studies_kept_apart": (
+        "Check that these are separate timepoints; their session_date is the same."
+    ),
     "invalid_session_date": (
         "Correct the session label or take the date from the clinical table; the "
         "session has no date."
@@ -572,6 +586,87 @@ def _sessions(frame: pd.DataFrame) -> pd.DataFrame:
     )
     table["_label_rank"] = natural_rank(col(table, "session_id"))
     return table
+
+
+def _study_key(description: object) -> str:
+    """StudyDescription with case and punctuation ignored (``MRI_L_Spine`` = ``MRI LSpine``)."""
+    return re.sub(r"[^a-z0-9]+", "", str(description).lower())
+
+
+def _span_text(span: tuple[str, str] | None) -> str:
+    return "?" if span is None else f"{span[0]}-{span[1]}"
+
+
+def _check_same_date_studies(frame: pd.DataFrame, out: _Collector) -> None:
+    """Report DICOM sessions that hold several studies which may be separate exams.
+
+    A DICOM session is a patient and study date, so every StudyInstanceUID of
+    that date is merged into it. When two of those studies have different
+    StudyDescriptions and the scan times of their image series do not
+    interleave, they may be separate exams (pre- and intra-operative imaging on
+    one shifted date); the session is reported. Studies the index kept apart
+    (their descriptions name different timepoints) are reported as info.
+    """
+    dicom = rows(
+        frame,
+        (col(frame, "input_kind") == "dicom")
+        & (col(frame, "session_id") != "")
+        & (col(frame, "study_uid") != ""),
+    )
+    for key, group in dicom.groupby(["subject_id", "session_id"], sort=False):
+        subject, session = cast("tuple[str, str]", key)
+        studies = list(dict.fromkeys(col(group, "study_uid")))
+        if len(studies) < 2:
+            continue
+        parts = {uid: rows(group, col(group, "study_uid") == uid) for uid in studies}
+        described = {
+            uid: next((str(d) for d in col(part, "study_description") if str(d)), "")
+            for uid, part in parts.items()
+        }
+        spans = {uid: image_time_span(part) for uid, part in parts.items()}
+        apart: set[str] = set()
+        for i, first in enumerate(studies):
+            for second in studies[i + 1 :]:
+                a, b = spans[first], spans[second]
+                if (
+                    _study_key(described[first]) != _study_key(described[second])
+                    and a is not None
+                    and b is not None
+                    and (a[1] < b[0] or b[1] < a[0])
+                ):
+                    apart |= {first, second}
+        if not apart:
+            continue
+        listed = "; ".join(
+            f"'{described[uid] or '(no description)'}' {_span_text(spans[uid])}"
+            for uid in studies
+            if uid in apart
+        )
+        out.add(
+            "warning",
+            "same_date_studies_merged",
+            f"{len(studies)} studies on one date were merged into one session; studies with "
+            f"different descriptions and scan times that do not interleave: {listed}",
+            subject=subject,
+            session=session,
+            series=", ".join(sorted({described[uid] for uid in apart})),
+            value_a=len(studies),
+            value_b=", ".join(sorted({described[uid] for uid in apart})),
+        )
+    kept = rows(dicom, col(dicom, "problems").str.contains("same-date studies kept apart"))
+    for subject, group in kept.groupby("subject_id", sort=False):
+        ordered = group.sort_values("session_index", kind="stable")
+        names = ", ".join(dict.fromkeys(map(str, col(ordered, "session_id"))))
+        out.add(
+            "info",
+            "same_date_studies_kept_apart",
+            f"sessions {names} share one date: their study descriptions name different "
+            "timepoints and their scan times do not interleave, so they were kept apart",
+            subject=subject,
+            session=names,
+            value_a=names,
+            value_b=str(col(group, "session_date").iloc[0]),
+        )
 
 
 def _check_dates(frame: pd.DataFrame, out: _Collector) -> None:
@@ -999,6 +1094,7 @@ def check_index(
     _check_pixel_regions(images, pixels, out)
     _check_subject_ids(frame, dataset_dir, out)
     _check_dates(frame, out)
+    _check_same_date_studies(frame, out)
     _check_protocol(images, out, notes)
     _check_missing_sequences(images, out)
     _check_series_integrity(images, out)
