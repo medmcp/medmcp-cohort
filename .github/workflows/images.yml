@@ -86,7 +86,8 @@ jobs:
           print('registered tools:', names)
           for expected in ('ingest_table', 'merge_biomarkers', 'export_cohort'):
               assert expected in names, names
-          for expected in ('index_dataset', 'select_series', 'define_cohort', 'flow_diagram'):
+          for expected in ('index_dataset', 'select_series', 'review_selection',
+                           'confirm_selection', 'define_cohort', 'flow_diagram'):
               assert expected in names, names
           # Every statistic, table and figure is a medmcp-stats tool.
           for moved in ('correlate', 'compare_groups', 'plot', 'qc_report',

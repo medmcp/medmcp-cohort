@@ -7,6 +7,9 @@ reasons (missing sequence, wrong plane, failed QC, failed segmentation), so the
 flow here chains, in the order given:
 
 - the per-criterion flow of ``select_series`` (its criteria JSON and manifest),
+- the confirmation of ``confirm_selection`` (its ``<name>_confirmed.json``):
+  subject-sessions left out for a missing role or by the user, and the series
+  not chosen for any role,
 - the flow of ``define_cohort`` (its ``<name>_flow.json``),
 - exclusion lists the user exports (subject / session / series + reason),
 - ``check_dataset`` findings of the kinds the user chose to exclude.
@@ -28,7 +31,7 @@ from typing import Any, Final, Literal, cast
 import numpy as np
 import pandas as pd
 
-SourceKind = Literal["selection", "cohort", "exclusions", "findings"]
+SourceKind = Literal["selection", "confirmed", "cohort", "exclusions", "findings"]
 UNITS: Final = ("subjects", "sessions", "series")
 #: Columns of the row set the flow carries from step to step.
 _KEYS: Final = ("subject_id", "session_id", "series_uid", "path")
@@ -363,6 +366,67 @@ def _exclusion_step(
     return FlowStep(label, kind, str(path), after, _difference(before, after), reasons), kept
 
 
+def _confirmed_steps(
+    path: Path, previous: pd.DataFrame | None, warnings: list[str]
+) -> tuple[list[FlowStep], pd.DataFrame]:
+    """The confirmation step: left-out subject-sessions, then series not chosen.
+
+    First in the list, the selection it was made from is chained in front.
+    """
+    record = cast("dict[str, Any]", json.loads(path.read_text(encoding="utf-8")))
+    if record.get("kind") != "medmcp-cohort confirm_selection":
+        raise ValueError(f"{path} is not a confirm_selection record (<name>_confirmed.json)")
+    steps: list[FlowStep] = []
+    if previous is None:
+        manifest = Path(str(cast("dict[str, Any]", record["manifest"])["path"]))
+        steps, previous = _selection_steps(manifest)
+    rows = previous
+    entries = [
+        {
+            "subject_id": str(item["subject_id"]),
+            "session_id": str(item["session_id"]),
+            "series_uid": "",
+            "path": "",
+            "reason": str(item["reason"]),
+        }
+        for item in cast("list[dict[str, Any]]", record.get("excluded", []))
+    ]
+    before = _count(rows, UNITS)
+    kept, reasons, unmatched = _exclude(rows, entries, UNITS)
+    if unmatched:
+        shown = ", ".join(_describe_entry(entry) for entry in unmatched[:5])
+        warnings.append(
+            f"{path.name}: {len(unmatched)} left-out subject-sessions match nothing still in "
+            f"the flow: {shown}" + (" ..." if len(unmatched) > 5 else "")
+        )
+    confirmed_info = cast("dict[str, Any]", record["confirmed_csv"])
+    confirmed = _rows(pd.read_csv(str(confirmed_info["path"]), dtype=str, keep_default_na=False))
+    chosen = set(confirmed.itertuples(index=False, name=None))
+    in_confirmed = pd.Series(
+        [key in chosen for key in kept.itertuples(index=False, name=None)],
+        index=kept.index,
+        dtype=bool,
+    )
+    after = _subset(kept, in_confirmed)
+    not_chosen = _difference(_count(kept, UNITS), _count(after, UNITS))
+    if not_chosen.any():
+        reasons.append(Reason("other series of the session, not chosen for a role", not_chosen))
+    roles = ", ".join(str(label) for label in record.get("core_role_labels", []))
+    steps.append(
+        FlowStep(
+            f"one series per role confirmed ({roles})",
+            "confirmed",
+            str(path),
+            _count(after, UNITS),
+            _difference(before, _count(after, UNITS)),
+            reasons,
+            f"rules v{record.get('rule_version')}; "
+            f"{len(cast('list[object]', record.get('overrides', [])))} override(s)",
+        )
+    )
+    return steps, after
+
+
 def _cohort_pairs(record: dict[str, Any], key: str) -> list[tuple[str, str]]:
     return [(str(pair[0]), str(pair[1] or "")) for pair in record.get(key, [])]
 
@@ -473,7 +537,9 @@ def build_flow(sources: list[dict[str, Any]]) -> Flow:
     """Chain the step sources, in order, into one flow.
 
     Args:
-        sources: Each ``{"kind": SourceKind, "path": str}`` plus, for
+        sources: Each ``{"kind": SourceKind, "path": str}`` (``confirmed``: the
+            ``<name>_confirmed.json`` of ``confirm_selection``, after the
+            selection or first) plus, for
             ``exclusions`` and ``findings``, an optional ``label`` (the box
             text); ``findings`` also takes ``kinds`` (required: which
             ``check_dataset`` kinds to exclude) and optional ``severities``.
@@ -503,6 +569,15 @@ def build_flow(sources: list[dict[str, Any]]) -> Flow:
                     "whole index. Put exclusion lists and cohort flows after it."
                 )
             new_steps, rows = _selection_steps(path)
+            units = UNITS
+            steps += new_steps
+        elif kind == "confirmed":
+            if rows is not None and units != UNITS:
+                raise ValueError(
+                    "a confirm_selection record counts series: put it right after the "
+                    "select_series flow (or first, which chains its selection in front)"
+                )
+            new_steps, rows = _confirmed_steps(path, rows, warnings)
             units = UNITS
             steps += new_steps
         elif kind == "cohort":
@@ -545,8 +620,8 @@ def build_flow(sources: list[dict[str, Any]]) -> Flow:
             steps.append(step)
         else:
             raise ValueError(
-                f"source {position + 1}: kind must be selection, cohort, exclusions or "
-                f"findings, got {kind!r}"
+                f"source {position + 1}: kind must be selection, confirmed, cohort, "
+                f"exclusions or findings, got {kind!r}"
             )
     return Flow(steps, units, warnings)
 

@@ -158,7 +158,7 @@ _NAME_RULES: Final[tuple[_Rule, ...]] = (
         "localizer",
         _tok(
             r"localizer|localiser|locali[sz]ers|scout|topogram|topo|surview|survey|scano|"
-            r"scanogram|loc|3 ?pl(?:ane)? ?loc|tri ?plan(?:e|ar)"
+            r"scanogram|loc|3 ?pl(?:ane)? ?loc|tri ?plan(?:e|ar)|counting"
         ),
         "high",
     ),

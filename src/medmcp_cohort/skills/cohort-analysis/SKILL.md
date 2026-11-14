@@ -75,7 +75,17 @@ The `.h5ad` is for this stack only; medmcp-stats reads the exported CSV.
 When the user wants the *same* per-subject pipeline applied to **many** subjects
 or sessions (e.g. "segment lesions for every patient, then correlate to EDSS"),
 do **not** hand-write a bash loop and do **not** try to iterate the tool call
-yourself one subject at a time. Instead:
+yourself one subject at a time.
+
+**Images in an indexed folder (DICOM / NIfTI / BIDS):** select with
+`select_series`; if the pipeline reads several series per session (T1 +
+T1+contrast + FLAIR), call `review_selection(manifest_path, roles)`, show the
+table, get the user's decision for every `needs_decision` / `multiple_stations`
+row, then `confirm_selection(review_path, overrides, note)` and roll out over
+its `confirmed_path` only (see the `dataset-overview` skill). Never roll out a
+multi-input pipeline over the `select_series` manifest.
+
+**Files matched by name next to a cohort table:** plan with `plan_batch`:
 
 1. **Plan the roll-out first with `plan_batch`.** Pass the cohort `.h5ad`, the
    `scans_dir`, and an `inputs` map of role → glob (e.g. `{"flair":

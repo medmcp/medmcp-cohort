@@ -7,6 +7,45 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- `review_selection` and `confirm_selection`: a review-and-confirm step between
+  `select_series` and a multi-input roll-out. The review picks one series per
+  subject × session × role by named rules (localizers and derived dropped,
+  requested plane, identical copies counted once, complementary AP/PA or b-value
+  series flagged, different body stations flagged, partial coverage dropped,
+  3D, thinnest slices, in-plane resolution, latest series), writes the reason in
+  words and marks `ok`, `only_derived`, `needs_decision`, `multiple_stations` or
+  `missing` (CSV, HTML, JSON). The confirmation applies overrides, refuses while
+  a decision is open, and writes a manifest with exactly one series per role
+  per subject-session in the layout the core's `runs_from_selection` reads, plus
+  a provenance record (SHA-256 of the manifest, selection and index, rule
+  version and order, every decision and override with its time, a note, counts).
+- `flow_diagram` source kind `confirmed`: the subject-sessions left out at the
+  review and the series not chosen for a role.
+- Series index columns `acquisition_time` (DICOM SeriesTime / AcquisitionTime,
+  sidecar AcquisitionTime, scans.tsv `acq_time`) and `extent_mm` (through-plane
+  coverage from the slice positions, so repeated needle-check passes over three
+  positions are not mistaken for a 21-slice scan); schema version 4. A version 3
+  index still loads with the columns empty.
+- `select_series` records the index's SHA-256 and the time in
+  `<name>_criteria.json`; `review_selection` refuses a manifest whose index
+  changed since. Its result now points multi-input roll-outs to the review.
+
+### Fixed
+
+- `select_series` with `sequence: ["unknown"]` returned nothing: the series
+  asked for by name were dropped as unknown values.
+- `select_series` with `subjects` matched ids exactly only, so `"001"` found no
+  BIDS subject `sub-001` and nothing said so. Case and a `sub-` prefix are now
+  ignored, and ids matching nothing are returned as `subjects_not_found`.
+- Localizers without a localizer word were selected: vertebra-counting scouts
+  (`COUNTING`, `T1 SAG COUNTING`) and Hitachi `L-Spine_*` scanograms (2D, at most
+  5 slices spaced at least twice their thickness apart).
+- Reformats marked only by name or by ImageType `PROJECTION IMAGE` were not
+  derived (cmb-mml `COR T1 MPR`, ORIGINAL\PRIMARY\PROJECTION IMAGE). Names with
+  `MPR`, `MIP`, `reformat` or `Processed_CaPTk` now mark a series derived.
+
 ### Removed
 
 - `summarize_cohort`, `qc_report`, `regress`, `survival` and `impute`: moved to

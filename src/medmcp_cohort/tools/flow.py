@@ -16,7 +16,10 @@ class FlowSource(TypedDict):
 
     Attributes:
         kind: ``"selection"``: the ``criteria_path`` (or ``selection_path``) of
-            ``select_series``; must come first. ``"cohort"``: the ``flow_path``
+            ``select_series``; must come first. ``"confirmed"``: the
+            ``provenance_path`` of ``confirm_selection`` (subject-sessions left out
+            at the review, series not chosen for a role); right after the
+            selection, or first. ``"cohort"``: the ``flow_path``
             of ``define_cohort``. ``"exclusions"``: a CSV with ``subject_id``
             and a ``reason``, optionally ``session_id`` and ``series_uid`` or
             ``path`` (e.g. failed QC, failed segmentation). ``"findings"``: the
@@ -27,7 +30,7 @@ class FlowSource(TypedDict):
         severities: For findings: optionally only these severities.
     """
 
-    kind: Literal["selection", "cohort", "exclusions", "findings"]
+    kind: Literal["selection", "confirmed", "cohort", "exclusions", "findings"]
     path: str
     label: NotRequired[str]
     kinds: NotRequired[list[str]]
@@ -100,8 +103,9 @@ def flow_diagram(
 
     Draws who was assessed, excluded at each step and why, and analysed, from
     the files the selection tools wrote: the ``select_series`` flow (index ->
-    localizers -> plane / sequence -> same-session requirement), then in the
-    given order exclusion lists (failed QC, failed segmentation), chosen
+    localizers -> plane / sequence -> same-session requirement), the
+    ``confirm_selection`` record (one series per role), then in the given order
+    exclusion lists (failed QC, failed segmentation), chosen
     ``check_dataset`` findings and a ``define_cohort`` flow. Every count is
     computed from those files and given in subjects, sessions and series. Offer
     it after the selection is final and before the analysis.

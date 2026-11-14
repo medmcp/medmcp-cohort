@@ -6,8 +6,10 @@ description: >
   dates, how far apart the sessions are, which sequences (T1, T2, FLAIR, DWI, CT
   ...), with or without contrast, in which orientation (axial, coronal,
   sagittal), which scans are missing — and select / filter series ("only the
-  coronal ones", "T1 with contrast and FLAIR in one session"), then draw the
-  participant flow diagram (CONSORT / STARD) of that selection. Works on DICOM,
+  coronal ones", "T1 with contrast and FLAIR in one session"), review and
+  confirm one series per input before a multi-input pipeline roll-out ("pick
+  the T1, T1+contrast and FLAIR for every session"), then draw the participant
+  flow diagram (CONSORT / STARD) of that selection. Works on DICOM,
   NIfTI and BIDS folders through one table with a row per series.
 license: GPL-3.0-or-later
 compatibility: Requires the medmcp-cohort MCP server (console script medmcp-cohort).
@@ -45,6 +47,7 @@ shown. If the tools cannot answer, say so and ask — do not fall back to a scri
 | "How many subjects in the cross-sectional part?" (folder with several collections) | `index_dataset` → `collections`; `summarize_dataset(collection=...)` |
 | "Only the coronal ones" / "only FLAIR" / "only the first session" | `select_series` |
 | "Who has T1 with contrast and FLAIR in one session?" | `select_series` with `require_in_session` |
+| "Pick the T1, T1+contrast and FLAIR for every session" / "run this pipeline on every session" (several inputs) | `select_series` → `review_selection` → user confirms → `confirm_selection` (see below) |
 | "Is anything wrong / inconsistent?" / "Are the labels right?" | `check_dataset` (skill `dataset-audit`) |
 | "Flow diagram" / "CONSORT / STARD figure" / "how many were excluded and why?" | `flow_diagram` (see below) |
 
@@ -89,6 +92,50 @@ Other criteria: `sequence`, `contrast` (`"yes"`/`"no"`), `modality`, `is_3d`,
 `min_slice_thickness_mm` / `max_slice_thickness_mm`, `session_index` (1 = first
 session), `subjects`, `collection`, `include_localizers`, `include_masks`,
 `exclude_derived`, `unknown_policy`.
+
+## Before a roll-out that reads several series: review, then confirm
+
+After `select_series`, for a pipeline that reads more than one series per
+session (T1 + T1+contrast + FLAIR, T2 + FLAIR ...), ALWAYS review and confirm
+before rolling out. Never hand the `select_series` manifest to a multi-input
+roll-out: a session often holds two T1s (a repeat, a reformat, a second plane),
+and the roll-out cannot choose.
+
+```
+select_series(index_path="/data/study", criteria={"sequence": ["T1", "FLAIR"]})
+review_selection(manifest_path="<selection_path>", roles=["T1", "T1+contrast", "FLAIR"])
+```
+
+- Select broadly (the sequences of all roles, no `contrast` criterion): the
+  roles narrow per session. `roles` use the `require_in_session` notation;
+  `@plane` narrows one role (`"T2@sagittal"`). A bare `T1` next to
+  `T1+contrast` means the unenhanced T1 (`T1-contrast`).
+- Show `review_table_markdown` and give `review_html_path`. Statuses:
+  `ok`; `only_derived` (only a reformat or processed copy exists, e.g. UPenn-GBM
+  CaPTk copies: say so and ask whether that is acceptable); `needs_decision` (a
+  tie, AP/PA or b-value partners, a file name contradicting the header, a pick
+  whose contrast is unknown); `multiple_stations` (C/T/L spine or body stations
+  in one visit: not alternatives); `missing` (that session drops out).
+- For every `needs_decision` and `multiple_stations` row, list the options and
+  ask the user to pick one series (number, UID or path) or `exclude`. Never
+  pick for them.
+- Then confirm with ALL the user's overrides and who confirmed:
+
+```
+confirm_selection(review_path="<review_csv_path>",
+                  overrides=[{"subject_id": "P02", "session_id": "2020-03-01",
+                              "role": "T1-contrast", "series": "7"},
+                             {"subject_id": "P05", "role": "FLAIR", "series": "exclude"}],
+                  note="confirmed by Dr X")
+```
+
+- It refuses while a row to decide has no override and lists them: ask again,
+  do not work around it. On success, roll out over `confirmed_path` (never the
+  `select_series` manifest), assigning each pipeline input one of `roles`.
+  `provenance_path` is the record of what was decided; for the flow diagram add
+  `{"kind": "confirmed", "path": <provenance_path>}` after the selection.
+- A pipeline that reads ONE series per run (each station, each series) needs no
+  review: it runs over the `select_series` manifest.
 
 ## Reporting
 
@@ -148,7 +195,9 @@ flow_diagram(sources=[{"kind": "selection", "path": "<criteria_path of select_se
              output_dir="/work/figures", title="...")
 ```
 
-- The `select_series` flow comes first. Then, in the order they happened:
+- The `select_series` flow comes first, then the `confirm_selection` record if
+  there was one (`{"kind": "confirmed", "path": "<provenance_path>"}`). Then, in
+  the order they happened:
   exclusion lists the user has (a CSV with `subject_id` and `reason`, optionally
   `session_id` and `series_uid` or `path`: failed QC, failed segmentation),
   `check_dataset` findings the user chose to exclude (`{"kind": "findings",
@@ -174,5 +223,9 @@ flow_diagram(sources=[{"kind": "selection", "path": "<criteria_path of select_se
   localizer has plane `mixed`.
 - Outputs go to `<dataset_dir>/.medmcp/` unless `output_dir` is given; pass
   `output_dir` when the dataset folder is read-only.
-- After selecting, hand `selection_path` (the manifest CSV) to the pipeline or
-  batch step; do not copy or loop over files by shell.
+- After selecting, hand `selection_path` (the manifest CSV) to a one-input
+  pipeline, or `confirmed_path` of `confirm_selection` to a multi-input one; do
+  not copy or loop over files by shell.
+- Sessions are PatientID + study date for DICOM, not StudyInstanceUID: one visit
+  is often spread over several studies (UPenn-GBM: 158 study UIDs for 30
+  sessions).

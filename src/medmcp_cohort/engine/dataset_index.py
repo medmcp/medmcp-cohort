@@ -56,6 +56,7 @@ INDEX_COLUMNS: Final[tuple[str, ...]] = (
     "study_uid",
     "series_uid",
     "series_number",
+    "acquisition_time",
     "path",
     "input_kind",
     "modality",
@@ -100,12 +101,16 @@ INDEX_COLUMNS: Final[tuple[str, ...]] = (
     "instance_gaps",
     "slice_spacing_spread_mm",
     "center_mm",
+    "extent_mm",
     "header_issues",
     "problems",
 )
 
+#: Columns added after schema 3; an older index without them still loads (empty).
+OPTIONAL_COLUMNS: Final[tuple[str, ...]] = ("acquisition_time", "extent_mm")
+
 #: Version of the index layout; bump when columns or their meaning change.
-INDEX_SCHEMA_VERSION: Final = 3
+INDEX_SCHEMA_VERSION: Final = 4
 #: Folder inside a dataset that holds the index and the tables derived from it.
 INDEX_DIRNAME: Final = ".medmcp"
 INDEX_FILENAME: Final = "series_index.csv"
@@ -125,8 +130,27 @@ _MR_DATATYPES: Final = frozenset({"anat", "func", "dwi", "fmap", "perf"})
 _DERIVED_DIRS: Final = frozenset({"derivatives", "derivative", "derived"})
 _DERIVED_ENTITIES: Final = frozenset({"desc", "space", "label", "res", "den", "from", "to"})
 _DERIVED_IMAGE_TYPES: Final = frozenset(
-    {"MPR", "REFORMATTED", "MIP", "MNIP", "MINIP", "SUB", "SUBTRACT", "SUBTRACTION"}
+    {
+        "MPR",
+        "REFORMATTED",
+        "MIP",
+        "MNIP",
+        "MINIP",
+        "SUB",
+        "SUBTRACT",
+        "SUBTRACTION",
+        "PROJECTION IMAGE",
+    }
 )
+#: Description words that mark a reformat or a processed copy whatever ImageType
+#: says (``COR T1 MPR`` is ORIGINAL\PRIMARY on Philips; UPenn-GBM's CaPTk copies).
+_DERIVED_NAME = re.compile(r"(?<![a-z])(?:mpr|mip|reformat\w*|processed_captk)(?![a-z])", re.I)
+#: A 2D MR stack with at most this many slice positions, spaced far apart, is a
+#: scanogram (Hitachi ``L-Spine_SAG``: 5 slices of 5 mm, 20 mm apart, no localizer
+#: word), unless it is EPI or diffusion.
+_SCANOGRAM_MAX_SLICES: Final = 5
+#: ... and its slices lie at least this many slice thicknesses apart.
+_SCANOGRAM_GAP: Final = 2.0
 _DERIVED_MODALITIES: Final = frozenset({"SEG", "RTSTRUCT", "SR", "PR", "KO"})
 _MASK_MODALITIES: Final = frozenset({"SEG", "RTSTRUCT"})
 _NON_IMAGE_MODALITIES: Final = frozenset(
@@ -270,6 +294,35 @@ def _first_date(candidates: Iterable[tuple[str, object]]) -> tuple[str, str]:
         if note and not first_note:
             first_note = f"{source}: {note}"
     return "", first_note
+
+
+_TIME = re.compile(r"(?:^|[T ])(\d{2}):?(\d{2}):?(\d{2})(?:[.,]\d*)?(?:[+-]\d{2}:?\d{2}|Z)?$")
+_DICOM_DATETIME = re.compile(r"^\d{8}(\d{2})(\d{2})(\d{2})")
+
+
+def parse_time(value: object) -> str:
+    """Read a time of day as ``HH:MM:SS`` from DICOM, BIDS or ISO text.
+
+    Accepts DICOM TM (``142530.123``) and DT (``20240101142530``) values, BIDS
+    ``14:25:30.123`` and ISO datetimes (``2024-01-01T14:25:30``). Fractions and
+    time zones are dropped. Returns an empty string when there is no usable time.
+    """
+    text = str(value).strip() if value is not None else ""
+    if not text or text.lower() in _MISSING:
+        return ""
+    match = _DICOM_DATETIME.match(text) if text[:8].isdigit() and len(text) >= 14 else None
+    if match is None:
+        match = _TIME.search(text)
+    if match is None:
+        return ""
+    hours, minutes, seconds = (int(part) for part in match.groups())
+    if hours > 23 or minutes > 59 or seconds > 60:
+        return ""
+    return f"{hours:02d}:{minutes:02d}:{seconds:02d}"
+
+
+def _first_time(values: Iterable[object]) -> str:
+    return next((parsed for parsed in map(parse_time, values) if parsed), "")
 
 
 def natural_key(text: str) -> list[int | str]:
@@ -567,6 +620,11 @@ def _dicom_row(
     if not row["series_uid"]:
         notes.append("no SeriesInstanceUID; grouped by folder")
     row["series_number"] = _round(_number(ds.get("SeriesNumber")), 0)
+    # SeriesTime is one value per series; AcquisitionTime varies per slice.
+    row["acquisition_time"] = _first_time(
+        ds.get(key)
+        for key in ("SeriesTime", "AcquisitionTime", "AcquisitionDateTime", "ContentTime")
+    )
     row["modality"] = modality
     row["body_part"] = _text(ds.get("BodyPartExamined"))
     row["series_description"] = description
@@ -636,6 +694,13 @@ def _dicom_row(
     row["n_orientations"] = max(1, len(planes))
     if series.positions:
         row["center_mm"] = _center_text(np.mean(np.asarray(series.positions), axis=0))
+        if iop is not None:
+            # Through-plane coverage: the span of the slice positions plus one
+            # slice. Repeated passes over a few positions (needle checks) stay short
+            # however many images they hold.
+            normal = np.cross(np.asarray(iop[:3]), np.asarray(iop[3:]))
+            along = np.asarray(series.positions) @ normal
+            row["extent_mm"] = _round(float(np.ptp(along)) + (thickness or measured or 0.0), 1)
     if not enhanced:
         gaps = _instance_gaps(series.instance_numbers)
         row["instance_gaps"] = "" if gaps is None else gaps
@@ -669,12 +734,30 @@ def _dicom_row(
     )
     kinds = {part.upper() for part in image_type}
     row["is_localizer"] = label.label in {"localizer", "calibration"}
+    n_positions = len(set(series.positions)) if series.positions else len(files)
+    if (
+        not row["is_localizer"]
+        and modality == "MR"
+        and row["is_3d"] is not True
+        and not enhanced
+        and len(planes) <= 1
+        and 0 < n_positions <= _SCANOGRAM_MAX_SLICES
+        and thickness
+        and (measured or between or 0) >= _SCANOGRAM_GAP * thickness
+        and "EP" not in _text(ds.get("ScanningSequence")).upper()
+        and label.label not in {"DWI", "ADC", "perfusion", "bold", "fieldmap"}
+    ):
+        row["is_localizer"] = True
+        notes.append(
+            f"only {n_positions} slice positions in a 2D stack: treated as a localizer (scanogram)"
+        )
     row["is_derived"] = bool(
         image_type[:1] == ("DERIVED",)
         or image_type[1:2] == ("SECONDARY",)
         or kinds & _DERIVED_IMAGE_TYPES
         or modality in _DERIVED_MODALITIES
         or label.label in {"ADC", "segmentation"}
+        or _DERIVED_NAME.search(description) is not None
     )
     secondary_capture = _text(ds.get("SOPClassUID")).startswith(_SECONDARY_CAPTURE_UID)
     if modality in _MASK_MODALITIES or label.label == "segmentation":
@@ -993,6 +1076,7 @@ def _nifti_row(
             row["slice_thickness_mm"] = _round(max(zooms))
         if len(shape) >= 3:
             row["n_slices"] = shape[2]
+            row["extent_mm"] = _round(shape[2] * zooms[2], 1)
         if len(shape) > 3 and shape[3] > 1:
             notes.append(f"4D file with {shape[3]} volumes")
     except Exception as exc:  # truncated, missing annex content, not NIfTI ...
@@ -1047,6 +1131,14 @@ def _nifti_row(
     row["study_uid"] = _text(sidecar.get("StudyInstanceUID"))
     row["series_uid"] = _text(sidecar.get("SeriesInstanceUID"))
     row["series_number"] = _round(_number(sidecar.get("SeriesNumber")), 0)
+    row["acquisition_time"] = _first_time(
+        (
+            sidecar.get("AcquisitionTime"),
+            sidecar.get("AcquisitionDateTime"),
+            sidecar.get("SeriesTime"),
+            scan.get("acq_time"),
+        )
+    )
     row["body_part"] = _text(sidecar.get("BodyPartExamined"))
     row["manufacturer"] = _text(sidecar.get("Manufacturer"))
     row["model"] = _text(sidecar.get("ManufacturersModelName"))
@@ -1104,6 +1196,7 @@ def _nifti_row(
         or label.label in {"segmentation", "ADC"}
         or "DERIVED" in kinds
         or kinds & _DERIVED_IMAGE_TYPES
+        or _DERIVED_NAME.search(description) is not None
     )
     row["object_kind"] = "mask" if label.label == "segmentation" else "image"
     row["problems"] = "; ".join(notes)

@@ -26,6 +26,7 @@ from medmcp_cohort.tools.flow import flow_diagram
 from medmcp_cohort.tools.imaging import extract_lesion_volume
 from medmcp_cohort.tools.ingest import ingest_table
 from medmcp_cohort.tools.merge import merge_biomarkers
+from medmcp_cohort.tools.review import confirm_selection, review_selection
 
 mcp = FastMCP("medmcp-cohort")
 
@@ -42,6 +43,9 @@ _DATASET_TOOL = ToolAnnotations(destructiveHint=False, idempotentHint=True, open
 mcp.add_tool(index_dataset, annotations=_DATASET_TOOL)
 mcp.add_tool(summarize_dataset, annotations=_DATASET_TOOL)
 mcp.add_tool(select_series, annotations=_DATASET_TOOL)
+mcp.add_tool(review_selection, annotations=_DATASET_TOOL)
+# Writes the roll-out manifest and its provenance record (with a timestamp).
+mcp.add_tool(confirm_selection)
 mcp.add_tool(check_dataset, annotations=_DATASET_TOOL)
 mcp.add_tool(identify_body_regions, annotations=_DATASET_TOOL)
 mcp.add_tool(ingest_table)
