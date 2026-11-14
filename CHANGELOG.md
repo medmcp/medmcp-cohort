@@ -119,8 +119,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   date folder is never the subject. An impossible date stays an undated visit
   with the `invalid_session_date` note.
 - A PatientID shared by different people (`ANONYMOUS`, `0000`, a reused id)
-  merged them silently. Different PatientNames or birth dates (for placeholder
-  ids also sex or the patient folder) now split the subject into `<id>-p1`,
+  merged them silently. Different PatientNames (different family names,
+  neither containing the other) or, without names, birth dates (for
+  placeholder ids also sex or the patient folder) now split the subject into `<id>-p1`,
   `<id>-p2` ..., noted per row and reported as `shared_patient_id`; one person
   exported twice stays one subject.
 - BIDS: `sourcedata/`, `code/` and `stimuli/` were indexed as raw data (the
@@ -133,9 +134,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Dates up to 1925 were all dropped as placeholders, also anonymiser-shifted
   real visits (CTP DateShift). Now only the placeholder values 1900-01-01,
   1899-12-30, 0001-01-01 and 1970-01-01 are rejected per value; other early
-  dates are kept when the dataset is shifted as a whole or the subject has a
-  plausible timeline of several distinct dates, so intervals and order survive.
-  A lone early date next to real ones is still a placeholder.
+  dates are kept when the subject has a plausible timeline of several distinct
+  dates, or the dataset is shifted as a whole and some subject has one, so
+  intervals and order survive. A lone early date without any timeline is still
+  a placeholder (openneuro-ds003688 unchanged).
 - Undated `pre` / `post` sessions were ordered alphabetically (post first);
   `screening` < `baseline` / `pre` < `intra` < `post` < `followupN` now.
 - The DICOM date fallback ends with ContentDate (secondary captures and

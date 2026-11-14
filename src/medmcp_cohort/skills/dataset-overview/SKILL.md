@@ -240,8 +240,9 @@ flow_diagram(sources=[{"kind": "selection", "path": "<criteria_path of select_se
   intervals are valid even when the calendar dates are not.
 - Placeholder dates (`1900-01-01`, `1899-12-30`, `0001-01-01`, `1970-01-01`)
   are ignored. Other dates before 1926 are kept when they form a shifted
-  timeline (two or more dates of one subject, or a dataset dated entirely before
-  1931); a lone one among real dates is treated as a placeholder.
+  timeline (two or more dates of one subject; in a dataset dated entirely
+  before 1931, all of them once one subject has such a timeline); a lone one
+  without any timeline is treated as a placeholder.
 - Visit folders named by dates in any common format (`15.01.2021`,
   `2021_01_15`, `2021-01-15 MRT Kopf`, `ses-2021-01-15`) are dated visits of the
   folder above them, never subjects.
