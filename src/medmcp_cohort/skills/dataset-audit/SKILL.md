@@ -53,6 +53,9 @@ check compares every series deterministically and records both values.
 - `shared_patient_id`: the index split one PatientID into `<id>-p1`, `<id>-p2`
   because the series carry different names or birth dates. Ask whether they
   are different people; the subject counts depend on it.
+- `split_patient_id`: one person may be filed under several PatientIDs (same
+  name and birth date, or ids that differ only by side and view). Nothing was
+  merged; ask before counting people.
 - `damaged_file`: the file is cut short or corrupt. Name the files and say they
   must be re-copied or re-exported before use.
 - `same_date_studies_merged`: one DICOM session holds studies that may be

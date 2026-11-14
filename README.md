@@ -71,7 +71,7 @@ medmcp-stats as `describe_table`, `table_one`, `regress`, `survival_analysis`
 |---|---|
 | `series_index.csv` | One row per DICOM series or NIfTI image. |
 | `dataset_summary.json` | The compact summary the tool returns; read by the MedMCP core. |
-| `index_problems.csv` | Unreadable files, empty folders, sidecars without image, session folders without images (only when there are any). |
+| `index_problems.csv` | Unreadable or damaged files (`unreadable_dicom`, `damaged_dicom`, `unreadable_nifti`, `damaged_nifti`), zero-byte or unrecognised files without extension next to DICOM (`empty_file`, `unrecognised_file`), folder symlinks (`symlink_loop`, `symlink_not_followed`; never followed), BIDS folders and files left out (`bids_folder_skipped`, `bidsignored`), empty folders, sidecars without image, session folders without images (only when there are any). |
 | `tables.csv` | Tabular files (CSV/TSV/XLSX) found in the folder: path, rows, column names and which columns look like a subject id, a date, a time span or a visit label. Header rows only; nothing is computed from them. |
 
 `check_dataset` adds `discrepancies.csv` (see below). `summarize_dataset` adds `sessions.csv`, `availability.csv`,
@@ -91,8 +91,8 @@ come from a session label such as `week-012` rather than from dates; empty witho
 (yes\|no\|unknown), `contrast_evidence`, `plane`
 (axial\|coronal\|sagittal\|oblique\|mixed\|unknown), `plane_evidence`, `obliquity_deg`,
 `is_3d`, `voxel_x_mm`, `voxel_y_mm`, `voxel_z_mm`, `slice_thickness_mm`,
-`n_slices` (distinct slice positions for enhanced multi-frame DICOM), `n_frames` (images: DICOM
-instances, or all frames of an enhanced series), `tr_ms`, `te_ms`, `ti_ms`, `image_type`, `is_localizer`,
+`n_slices` (distinct slice positions for enhanced multi-frame DICOM; slices per mosaic for Siemens
+MOSAIC), `n_frames` (images: DICOM instances, MOSAIC volumes, or all frames of an enhanced series), `tr_ms`, `te_ms`, `ti_ms`, `image_type`, `is_localizer`,
 `is_derived`, `object_kind` (image\|mask\|non_image), `manufacturer`, `model`, `field_strength_t`, `age_at_scan`, `sex`,
 then the raw header fields `check_dataset` compares — `bids_suffix`, `name_text` (file-name tokens of a
 non-BIDS NIfTI), `protocol_name`, `scanning_sequence`, `contrast_agent` (empty when the tag is absent,
@@ -150,14 +150,98 @@ a time is ordered by it: `week-012`, `week-000-2` (second scan of week 0),
 365.25 / 12, year = 365.25 days) with `days_basis` `label_weeks` etc.;
 `summarize_dataset` then reports intervals marked as derived from labels
 (`interval_basis`, `interval_in_label_unit_*`, `followup_in_label_unit`), never
-as dates. Order-only labels (`baseline`, `followup1`) give an order, no days.
+as dates. Order-only labels give an order, no days: `screening` < `baseline` /
+`pre` (`preop`, `pre-treatment`) < `intra` < `post` (`post-op`) < `followup1` <
+`followup2`.
 
 **DICOM subjects and visits.** The subject is the PatientID (else PatientName);
 with neither, nothing links a study to another, so each study is its own
-subject `study-<StudyInstanceUID>`. A visit is a study date (else the
-StudyInstanceUID); same-date studies stay one visit unless their descriptions
-name different timepoints with non-interleaving scan times, or their MR series
-come from scanners of different manufacturers.
+subject `study-<StudyInstanceUID>`. A PatientID shared by different people is
+split: when its series carry different PatientNames (family and first given
+name, case ignored) or PatientBirthDates, the subject becomes `<id>-p1`,
+`<id>-p2` ... by that key; for a generic placeholder (`ANONYMOUS`, `0000`,
+`UNKNOWN`) PatientSex and the top patient folder (`Patient_A/`, `Patient_B/`,
+when no study lies in two) are tried too. The rows get a `shared PatientID`
+note naming the key, never the values, and `check_dataset` reports
+`shared_patient_id`. One person exported twice (same name and birth date) stays
+one subject; a real id differing only in sex stays one subject too
+(`sex_differs`). A visit is a study date (else the StudyInstanceUID);
+same-date studies stay one visit unless their descriptions name different
+timepoints with non-interleaving scan times, or their MR series come from
+scanners of different manufacturers. The date is the first usable of
+StudyDate, AcquisitionDate, AcquisitionDateTime, SeriesDate and ContentDate:
+the acquisition dates come before SeriesDate because a derived series is dated
+when it was made, and ContentDate (secondary captures, post-processing
+exports) is the last resort.
+
+**Visit folders named by dates.** One recogniser reads `20210115`,
+`2021-01-15`, `2021_01_15`, `2021.01.15` and `15.01.2021`, after an optional
+`ses-` / `visit-` / `scan-` / `date-` prefix and before free text or a time
+(`2021-01-15 MRT Kopf`, `20210115_143000`, `2021-01-15T14:30`), inside BIDS or
+not. A date folder is a visit wherever it sits and never the subject: in
+`MSB-0231/15.01.2021/T1.nii.gz` the subject is `MSB-0231`. A date that does
+not exist (`31.02.2021`) leaves the visit undated with a note
+(`invalid_session_date`).
+
+**BIDS.** In a folder holding `dataset_description.json`, `sourcedata/`,
+`code/` and `stimuli/` are not walked, nor anything its `.bidsignore` lists
+(gitignore syntax); each is listed in `index_problems.csv`
+(`bids_folder_skipped`, `bidsignored`). `derivatives/` is indexed as derived.
+Sidecar fields follow the BIDS inheritance principle: every JSON between the
+dataset folder and the image whose entities the image has and whose suffix it
+shares (`T1w.json` at the root, `sub-01/sub-01_T1w.json`) is merged top-down,
+the nearest value winning; such files are not orphans, and their images are
+not "without sidecar".
+
+**More file names and formats.** Any file whose extension is not plainly
+something else is opened for the DICM magic, so AGFA exports named
+`011-0001.img` are DICOM (an `.img` next to an `.hdr` stays Analyze);
+`.dcm.gz` instances are read through gzip. Media directories (DICOMDIR,
+Philips `DIRFILE`, `DICOMDIR-bigEnd`) are recognised by their SOP class and
+never become series. Instances without SeriesInstanceUID are grouped by
+folder, study, SOP class, modality, matrix, description and number
+(`missing_series_uid`). MGH/MGZ, MINC, Analyze, PAR/REC (header only) and ECAT
+images are indexed from their headers (`input_kind` `mgh`, `minc`, `analyze`,
+`parrec`, `ecat`); CIFTI-2 files (`.dscalar.nii` ...) are `non_image` rows
+(`input_kind` `cifti`); AFNI, MRtrix, NumPy, GIFTI and tractography files are
+listed as `unsupported_image_format`. A series described as a mask (CBIS-DDSM
+`ROI mask images`) or with 1-bit pixels is a mask whatever its modality.
+Per-subject key-value files (ACDC `Info.cfg`) are collected into
+`key_values_<name>.csv` next to the index (one row per folder) and listed in
+`tables`.
+
+**One person under several ids.** The same PatientName and birth date under
+different PatientIDs, or ids that share a person part once side, view and
+abnormality are taken out (CBIS-DDSM `Calc-Training_P_00016_LEFT_CC_2`), are
+noted and reported as `split_patient_id`; nothing is merged.
+
+**BIDS suffix vs description.** When a sidecar's SeriesDescription names
+another sequence with a sequence word (`cs_3D_Brain_VIEW_FLAIR_SHC` in an
+`acq-FLAIR1_T1w` file), the description wins with medium confidence and a
+note; `check_dataset` still reports `sequence_name_vs_content`. A BIDS file
+without `ses-` folder next to sessions of the same subject (`sub-01/anat/`
+beside `sub-01/ses-*/pet/`) is a subject-level file, not a visit.
+
+**Siemens MOSAIC.** A MOSAIC file is one volume with its slices tiled in one
+image: `n_slices` is NumberOfImagesInMosaic (or the CSA header's count),
+`n_frames` the number of files (volumes); without either count `n_slices` is
+empty and noted.
+
+**Damaged files.** Headers are read with the PixelData located but not
+loaded, so a DICOM file that ends inside its PixelData, or whose PixelData is
+shorter than Rows x Columns x Frames x Samples x BitsAllocated (uncompressed
+transfer syntaxes), or an image storage class without PixelData, is a
+`damaged_dicom` problem and a note on its series. Raw DICOM datasets without
+preamble or `DICM` prefix (with or without `.dcm`) are read with `force=True`
+and noted. A `.nii` shorter than its header promises, or a `.nii.gz` whose gzip
+trailer records another size, is `damaged_nifti`. Also noted: image series
+without ImageOrientationPatient / ImagePositionPatient, text that does not fit
+SpecificCharacterSet or exceeds 64 characters, one stack split over two
+SeriesInstanceUIDs (same number, description and geometry, consecutive
+positions), several series sharing one SeriesInstanceUID (different
+descriptions or numbers), mixed matrix sizes in one series, invalid NIfTI
+scaling (infinite `scl_slope` / `scl_inter`) and a degenerate affine. A bad
+gzip CRC and NaN voxels need every byte read: `check_dataset(deep_check=True)`.
 
 **Sequences from the header alone.** When no name rule matches: ImageType
 `ADC` / `DIFFUSION` / `PERFUSION`, a DiffusionBValue above 0 (DWI), ImageType
@@ -225,17 +309,22 @@ them.
 
 ### Discrepancy check
 
-`check_dataset(index_path, collection?, output_dir?)` reads the index (and
+`check_dataset(index_path, collection?, output_dir?, deep_check?)` reads the index (and
 `index_problems.csv`) only and writes `discrepancies.csv`, one row per finding:
 `severity`, `kind`, `subject_id`, `session_id`, `series`, `path`, `what`,
 `value_a`, `value_b`, `action`. Nothing is changed or chosen, and an unknown
 value is never a finding: a rule only fires when both sides it compares are known.
+With `deep_check=True` it also reads every NIfTI file to the end (in chunks):
+`damaged_file` for a stream that cannot be read to its end (bad gzip CRC, cut
+data) and `non_finite_voxels` for NaN or infinite values. DICOM pixel data is
+not decoded (uncompressed data is checked against its header at index time;
+compressed data would need codecs), nor are MetaImage / NRRD files.
 
 | Severity | Meaning | Kinds |
 |---|---|---|
-| `error` | Two headers contradict each other about identity or geometry; results built on the series may be wrong. | `subject_id_vs_header`, `sex_differs`, `age_backwards`, `nifti_vs_sidecar`, `qform_sform_mismatch` |
-| `warning` | Probably needs a human look. | `sequence_name_vs_content`, `plane_name_vs_orientation`, `contrast_name_vs_tag` (agent set but name says pre/nativ, or tag says none), `body_part_vs_description`, `session_order_vs_dates`, `same_date_sessions`, `same_date_studies_merged`, `invalid_session_date`, `missing_sequence`, `missing_instances`, `mixed_orientation`, `duplicate_series` (same name), `archive_not_indexed` (info when the folder also holds images), `no_images` |
-| `info` | Often legitimate; listed so nothing is hidden. | `protocol_outlier`, `placeholder_date`, `same_date_studies_kept_apart`, `contrast_name_vs_tag` (name says contrast, tag present but empty), `irregular_slice_spacing`, `duplicate_series` (different names: possible repeat), `image_without_sidecar`, `sidecar_without_image`, `empty_folder` |
+| `error` | Two headers contradict each other about identity or geometry, or the image data is damaged; results built on the series may be wrong. | `subject_id_vs_header`, `shared_patient_id`, `sex_differs`, `age_backwards`, `nifti_vs_sidecar`, `qform_sform_mismatch`, `damaged_file`, `degenerate_affine` |
+| `warning` | Probably needs a human look. | `sequence_name_vs_content`, `plane_name_vs_orientation`, `contrast_name_vs_tag` (agent set but name says pre/nativ, or tag says none), `body_part_vs_description`, `session_order_vs_dates`, `same_date_sessions`, `same_date_studies_merged`, `invalid_session_date`, `missing_sequence`, `missing_instances`, `mixed_orientation`, `duplicate_series` (same name), `archive_not_indexed` (info when the folder also holds images), `no_images`, `missing_geometry`, `split_series`, `shared_series_uid`, `mixed_matrix`, `invalid_scaling`, `non_finite_voxels`, `empty_file`, `symlink_loop`, `missing_series_uid`, `split_patient_id` |
+| `info` | Often legitimate; listed so nothing is hidden. | `protocol_outlier`, `placeholder_date`, `same_date_studies_kept_apart`, `contrast_name_vs_tag` (name says contrast, tag present but empty), `irregular_slice_spacing`, `duplicate_series` (different names: possible repeat), `image_without_sidecar`, `sidecar_without_image`, `empty_folder`, `text_encoding`, `raw_dicom`, `unrecognised_file`, `symlink_not_followed`, `unsupported_image_format`, `nifti_vs_sidecar` for ReconMatrixPE (Philips, resampled or cropped data differ legitimately) |
 
 Rules and tolerances:
 
@@ -263,6 +352,15 @@ Rules and tolerances:
   studies the index split into separate sessions (see *Sessions and dates*).
 - **Invalid session date** — a session label shaped like a date that is not one
   (`ses-20181404`); the session has no date.
+- **Shared PatientID** — one finding per PatientID the index split because its
+  series carried different PatientNames, birth dates (or, for a placeholder,
+  sexes or patient folders); see *DICOM subjects and visits*.
+- **Damaged files and header faults** — the index notes listed under *Damaged
+  files* become findings on their series (`damaged_file`, `missing_geometry`,
+  `text_encoding`, `split_series`, `shared_series_uid`, `mixed_matrix`,
+  `invalid_scaling`, `degenerate_affine`, `raw_dicom`), and the file-level
+  problems `empty_file`, `unrecognised_file`, `symlink_loop`,
+  `symlink_not_followed` become findings of their own.
 - **Missing sequence** — a sequence held by at least 80 % (but not all) of at
   least 5 sessions of a collection.
 - **Duplicates** — same SeriesInstanceUID in two files; or same subject,
@@ -296,12 +394,18 @@ How the labels are derived:
 - **Contrast** — BIDS `ce-`, a non-empty `ContrastBolusAgent`, or keywords
   (`+C`, `post`, `Gd`, `KM` → yes; `pre`, `nativ`, `ohne KM` → no). A missing tag
   never means "no": it stays `unknown`.
-- **Sessions and dates** — study date (DICOM) or session label; placeholder
-  dates (year ≤ 1925) are ignored and noted. When a sidecar or `scans.tsv` /
-  `sessions.tsv` gives no date, a session label that is a date (`ses-20181104`,
-  a folder `20181104` or `2018-11-04`) is the session date; a label shaped like a
-  date that does not exist (`ses-20181404`) is noted and left undated, never
-  read as another date. Intervals are pandas date differences between
+- **Sessions and dates** — study date (DICOM) or session label. The values
+  anonymisers write instead of a date (1900-01-01, 1899-12-30, 0001-01-01,
+  1970-01-01) are ignored and noted. Other dates up to 1925 are kept when the
+  dataset is shifted as a whole (every date in 1930 or before) or the subject
+  has two or more distinct dates, all in 1930 or before and at most 30 years
+  apart (date-shifting anonymisers keep the intervals); a lone early date next
+  to real ones is still treated as a placeholder. When a sidecar or
+  `scans.tsv` / `sessions.tsv` gives no date, a session label that is a date
+  (`ses-20181104`, a folder `15.01.2021` or `2021-01-15 MRT Kopf`; see *Visit
+  folders named by dates*) is the session date; a label shaped like a date that
+  does not exist (`ses-20181404`) is noted and left undated, never read as
+  another date. Intervals are pandas date differences between
   consecutive sessions; sessions without a date are left out and listed.
 - **Several studies on one date (DICOM)** — a session is patient + study date,
   so every StudyInstanceUID of that date is one session (UPENN-GBM stores one
