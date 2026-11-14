@@ -18,30 +18,6 @@ KNOWN_GAPS: Final[dict[tuple[str, str], str]] = {
         "(0019,100A) / ImageType MOSAIC is not read"
     ),
     # ---- BIDS ---------------------------------------------------------------
-    ("bids_sidecar_inheritance", "dates"): (
-        "only the same-stem sidecar is read (_nifti_row: path.with_name(stem + '.json')); "
-        "the BIDS inheritance principle is not applied"
-    ),
-    ("bids_sidecar_inheritance", "labels"): (
-        "dataset-level T1w.json / task-rest_bold.json are not inherited, so TR and field "
-        "strength stay empty"
-    ),
-    ("bids_sidecar_inheritance", "findings"): (
-        "image_without_sidecar fires although a dataset-level sidecar applies, and "
-        "sidecar_without_image fires on the subject-level sub-01_T1w.json"
-    ),
-    ("bids_bidsignore", "series"): ".bidsignore is not read; ignored files are indexed as raw",
-    ("bids_bidsignore", "subjects"): (
-        "a non-BIDS folder at the dataset root (extra_data/) becomes a subject"
-    ),
-    ("bids_bidsignore", "sessions"): "the extra_data/ 'subject' brings its own session",
-    ("bids_sourcedata", "series"): (
-        "sourcedata/ is walked like raw data; its DICOMs become raw series"
-    ),
-    ("bids_sourcedata", "subjects"): (
-        "sourcedata DICOMs are grouped by their original PatientID: extra subjects"
-    ),
-    ("bids_sourcedata", "sessions"): "sourcedata DICOMs add dated sessions of their own",
     # ---- Nested NIfTI -------------------------------------------------------
     # ---- Longitudinal -------------------------------------------------------
     # ---- Faults -------------------------------------------------------------

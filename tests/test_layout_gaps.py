@@ -7,6 +7,7 @@ files. Each test builds the smallest tree that shows one rule.
 
 from __future__ import annotations
 
+import json
 from pathlib import Path
 from typing import Any, cast
 
@@ -14,6 +15,7 @@ import pandas as pd
 import pytest
 
 from medmcp_cohort.engine.dataset_index import (
+    IgnoreRules,
     build_series_index,
     col,
     is_date_label,
@@ -21,7 +23,7 @@ from medmcp_cohort.engine.dataset_index import (
     session_label_date,
 )
 from medmcp_cohort.tools.dataset import check_dataset, index_dataset
-from tests.dataset_fixtures import write_nifti, write_series
+from tests.dataset_fixtures import by_file_name, write_nifti, write_series
 
 
 def _findings(root: Path, tmp_path: Path, **options: object) -> pd.DataFrame:
@@ -275,3 +277,107 @@ def test_pseudonym_with_digits_is_not_a_placeholder(tmp_path: Path) -> None:
     _person(root, "2020/s1", "ANON0042", "1.2.2", "20200301")
     frame = build_series_index(root).frame
     assert set(frame["subject_id"]) == {"ANON0042"}
+
+
+# --------------------------------------------------------------------------- #
+# BIDS: skipped folders, .bidsignore, sidecar inheritance
+# --------------------------------------------------------------------------- #
+
+
+@pytest.mark.parametrize(
+    ("pattern", "path", "is_dir", "ignored"),
+    [
+        ("extra_data/", "extra_data", True, True),
+        ("extra_data/", "extra_data", False, False),
+        ("extra_data/", "sub-01/extra_data", True, True),
+        ("sub-*/ses-*/qa/", "sub-01/ses-01/qa", True, True),
+        ("sub-*/ses-*/qa/", "sub-01/qa", True, False),
+        ("*_snr.nii.gz", "sub-01/anat/sub-01_snr.nii.gz", False, True),
+        ("/notes.txt", "notes.txt", False, True),
+        ("/notes.txt", "sub-01/notes.txt", False, False),
+        ("**/physio", "sub-01/ses-01/physio", True, True),
+        ("sub-0[12]", "sub-02", True, True),
+        ("sub-0[12]", "sub-03", True, False),
+    ],
+)
+def test_bidsignore_patterns(pattern: str, path: str, is_dir: bool, ignored: bool) -> None:
+    """``.bidsignore`` follows gitignore: folders-only, anchored, any-depth and ``**`` rules."""
+    rules = IgnoreRules.parse(Path("/ds"), f"# comment\n\n{pattern}\n")
+    assert rules.ignores(Path("/ds") / path, is_dir=is_dir) is ignored
+
+
+def test_bidsignore_negation_reincludes() -> None:
+    """A later ``!`` pattern takes a file back."""
+    rules = IgnoreRules.parse(Path("/ds"), "*.nii.gz\n!sub-01_T1w.nii.gz\n")
+    assert rules.ignores(Path("/ds/sub-01/anat/sub-01_FLAIR.nii.gz"), is_dir=False)
+    assert not rules.ignores(Path("/ds/sub-01/anat/sub-01_T1w.nii.gz"), is_dir=False)
+
+
+def _bids(root: Path) -> None:
+    root.mkdir(parents=True, exist_ok=True)
+    (root / "dataset_description.json").write_text('{"Name": "t", "BIDSVersion": "1.9.0"}')
+
+
+def test_bids_sourcedata_code_stimuli_and_ignored_files_are_skipped(tmp_path: Path) -> None:
+    """Only sub-*/ is raw data; skipped folders and ignored files are listed as problems."""
+    root = tmp_path / "bids"
+    _bids(root)
+    (root / ".bidsignore").write_text("extra/\n")
+    write_nifti(root / "sub-01" / "anat" / "sub-01_T1w.nii.gz")
+    write_series(
+        root / "sourcedata" / "sub-01" / "dicom",
+        patient="MS0231",
+        study_date="20220101",
+        description="t1",
+    )
+    write_nifti(root / "code" / "template.nii.gz")
+    write_nifti(root / "stimuli" / "face.nii.gz")
+    write_nifti(root / "extra" / "phantom.nii.gz")
+    build = build_series_index(root)
+    assert list(build.frame["subject_id"]) == ["sub-01"]
+    skipped = {Path(p.path).name: p.kind for p in build.problems}
+    assert skipped["sourcedata"] == skipped["code"] == skipped["stimuli"] == "bids_folder_skipped"
+    assert skipped["extra"] == "bidsignored"
+
+
+def test_sourcedata_outside_bids_is_ordinary_data(tmp_path: Path) -> None:
+    """Without dataset_description.json a folder named sourcedata is walked as usual."""
+    write_nifti(tmp_path / "d" / "sourcedata" / "P001" / "T1.nii.gz")
+    assert len(build_series_index(tmp_path / "d").frame) == 1
+
+
+def test_bids_sidecar_inheritance(tmp_path: Path) -> None:
+    """Dataset-, subject- and file-level JSON merge top-down; the nearest value wins."""
+    root = tmp_path / "bids"
+    _bids(root)
+    (root / "T1w.json").write_text(
+        json.dumps({"RepetitionTime": 2.3, "MagneticFieldStrength": 3, "EchoTime": 0.003})
+    )
+    (root / "task-rest_bold.json").write_text(json.dumps({"RepetitionTime": 2.0}))
+    (root / "task-motor_bold.json").write_text(json.dumps({"RepetitionTime": 1.0}))
+    (root / "sub-01" / "sub-01_T1w.json").parent.mkdir(parents=True)
+    (root / "sub-01" / "sub-01_T1w.json").write_text(
+        json.dumps({"RepetitionTime": 2.4, "AcquisitionDateTime": "2022-02-02T08:00:00"})
+    )
+    write_nifti(root / "sub-01" / "anat" / "sub-01_T1w.nii.gz", sidecar={"EchoTime": 0.004})
+    write_nifti(root / "sub-01" / "func" / "sub-01_task-rest_bold.nii.gz", shape=(4, 4, 4, 3))
+    write_nifti(root / "sub-02" / "anat" / "sub-02_FLAIR.nii.gz")
+    build = build_series_index(root)
+    frame = by_file_name(build.frame)
+    t1 = frame.loc["sub-01_T1w.nii.gz"]
+    assert (t1["tr_ms"], t1["te_ms"], t1["field_strength_t"]) == (2400.0, 4.0, 3.0)
+    assert t1["session_date"] == "2022-02-02"
+    assert frame.loc["sub-01_task-rest_bold.nii.gz"]["tr_ms"] == 2000.0
+    assert "no JSON sidecar" in frame.loc["sub-02_FLAIR.nii.gz"]["problems"]
+    assert "no JSON sidecar" not in frame.loc["sub-01_T1w.nii.gz"]["problems"]
+    assert not [p for p in build.problems if p.kind == "sidecar_without_image"]
+
+
+def test_unused_subject_level_sidecar_is_still_an_orphan(tmp_path: Path) -> None:
+    """A subject-level JSON that applies to no image is reported."""
+    root = tmp_path / "bids"
+    _bids(root)
+    write_nifti(root / "sub-01" / "anat" / "sub-01_FLAIR.nii.gz", sidecar={})
+    (root / "sub-01" / "sub-01_T1w.json").write_text("{}")
+    orphans = [p for p in build_series_index(root).problems if p.kind == "sidecar_without_image"]
+    assert [Path(p.path).name for p in orphans] == ["sub-01_T1w.json"]
