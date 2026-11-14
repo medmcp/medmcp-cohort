@@ -46,6 +46,12 @@ from medmcp_cohort.engine.dataset_query import (
     split_alternatives,
 )
 from medmcp_cohort.engine.series_rules import normalise as normalise_text
+from medmcp_cohort.engine.session_copies import (
+    PROJECTION_SEQUENCE,
+    no_cross_sectional_units,
+    repository_copies,
+    unit_of,
+)
 
 #: Bump when a rule's meaning changes; recorded in every review and confirmation.
 RULE_VERSION: Final = "3"
@@ -1079,6 +1085,36 @@ class ReviewRow:
 
 
 @dataclass
+class SetAside:
+    """A subject-session of the scope that gets no review rows, and why.
+
+    Attributes:
+        unit: ``(collection, subject_id, session_id)``.
+        kind: ``no_cross_sectional`` (radiographs or other non-cross-sectional
+            objects only) or ``repository_copy`` (every image series is also
+            stored in another session).
+        reason: In words.
+        copy_of: For a copy, the sessions holding the originals.
+    """
+
+    unit: Unit
+    kind: Literal["no_cross_sectional", "repository_copy"]
+    reason: str
+    copy_of: list[Unit] = field(default_factory=lambda: [])
+
+    def to_dict(self) -> dict[str, Any]:
+        """JSON-serialisable form, as stored in the review record."""
+        return {
+            "collection": self.unit[0],
+            "subject_id": self.unit[1],
+            "session_id": self.unit[2],
+            "kind": self.kind,
+            "reason": self.reason,
+            "copy_of": [list(unit) for unit in self.copy_of],
+        }
+
+
+@dataclass
 class Review:
     """The review table and how it was made."""
 
@@ -1086,6 +1122,14 @@ class Review:
     rule_order: list[str]
     rows: list[ReviewRow]
     criteria_planes: list[str]
+    set_aside: list[SetAside] = field(default_factory=lambda: [])
+
+    def counts_set_aside(self) -> dict[str, int]:
+        """Set-aside subject-sessions per kind."""
+        return {
+            kind: sum(item.kind == kind for item in self.set_aside)
+            for kind in ("no_cross_sectional", "repository_copy")
+        }
 
     def counts(self) -> dict[str, int]:
         """Rows per status."""
@@ -1112,11 +1156,77 @@ def _candidate_mask(frame: pd.DataFrame, role: ReviewRole) -> pd.Series:
 
 
 def _unit_of(row: Mapping[str, object]) -> Unit:
-    return (
-        str(row.get("collection", "")),
-        str(row.get("subject_id", "")),
-        str(row.get("session_id", "")),
+    return unit_of(row)
+
+
+def _unit_key(unit: Unit) -> list[list[int | str]]:
+    return [natural_key(part) for part in unit]
+
+
+def _unit_text(unit: Unit) -> str:
+    return " ".join(part for part in (unit[1], unit[2]) if part) + (
+        f" ({unit[0]})" if unit[0] not in ("", ".") else ""
     )
+
+
+def _set_aside(
+    units: Mapping[Unit, list[int]],
+    records: Sequence[Mapping[str, object]],
+    roles: Sequence[ReviewRole],
+    index_frame: pd.DataFrame | None,
+    frame: pd.DataFrame,
+) -> list[SetAside]:
+    """Sessions that are not sessions of their own for these roles (no rows for them).
+
+    A session without any cross-sectional series is not "missing" an MR or CT role
+    (unless a role asks for radiographs); a session whose every image series is a
+    copy of series in other sessions (``Ref/`` conversions next to ``In/`` DICOM,
+    one study exported twice) counts once, under the original. Sessions where the
+    selection found a series for a role are never set aside as radiograph-only.
+    """
+    source = index_frame if index_frame is not None else frame
+    in_scope = [
+        record
+        for record in cast("list[dict[str, object]]", source.to_dict("records"))
+        if _unit_of(record) in units
+    ]
+    scoped = pd.DataFrame(in_scope, columns=source.columns)
+    out: list[SetAside] = []
+    if not any(PROJECTION_SEQUENCE in role.sequences for role in roles):
+        modalities: dict[Unit, set[str]] = {}
+        for record in [*in_scope, *records]:
+            modalities.setdefault(_unit_of(record), set()).add(str(record.get("modality", "")))
+        for unit in sorted(no_cross_sectional_units(scoped), key=_unit_key):
+            found = ", ".join(sorted(modalities.get(unit, set()) - {""})) or "non-image objects"
+            out.append(
+                SetAside(
+                    unit,
+                    "no_cross_sectional",
+                    f"no cross-sectional imaging in this session (only {found}): not a "
+                    f"missing {', '.join(role.label for role in roles)}",
+                )
+            )
+    taken = {item.unit for item in out}
+    for unit, originals in sorted(repository_copies(scoped).items(), key=lambda i: _unit_key(i[0])):
+        if unit in taken or unit not in units:
+            continue
+        out.append(
+            SetAside(
+                unit,
+                "repository_copy",
+                "every image series of this session is also stored under "
+                + "; ".join(_unit_text(u) for u in originals[:_MAX_LABELLED])
+                + (
+                    f" and {len(originals) - _MAX_LABELLED} more"
+                    if len(originals) > _MAX_LABELLED
+                    else ""
+                )
+                + " (same series number, description, geometry and acquisition time, or the "
+                "same SeriesInstanceUID): a repository copy, counted once there",
+                originals,
+            )
+        )
+    return out
 
 
 def _tie_reason(tied: list[_Candidate]) -> str:
@@ -1271,6 +1381,9 @@ def build_review(
         units.setdefault(_unit_of(record), []).append(position)
     for unit in scope or {}:
         units.setdefault(unit, [])
+    set_aside = _set_aside(units, records, parsed, index_frame, frame)
+    for item in set_aside:
+        units.pop(item.unit, None)
     masks = {role.label: _candidate_mask(frame, role) for role in parsed}
     # For a role with a plane: the same sequence in another plane (3D ones can be resliced).
     other_planes = {
@@ -1465,7 +1578,7 @@ def build_review(
         return (natural_key(unit[0]), natural_key(unit[1]), index or 0, natural_key(unit[2]))
 
     rows = [out[(unit, role.label)] for unit in sorted(units, key=order_key) for role in parsed]
-    return Review(parsed, order, rows, planes)
+    return Review(parsed, order, rows, planes, set_aside)
 
 
 #: Display order: rows needing action first, then the flagged, then the rest.
@@ -1677,6 +1790,8 @@ def run_review(
         "review_csv": _hashed(csv_path),
         "counts": review.counts(),
         "counts_by_role": review.counts_by_role(),
+        "counts_set_aside": review.counts_set_aside(),
+        "set_aside": [item.to_dict() for item in review.set_aside],
         "rows": [row.to_dict() for row in review.rows],
     }
     record_path = out_dir / f"{stem}_review.json"
@@ -1806,7 +1921,17 @@ def render_html(review: Review, record: Mapping[str, Any]) -> str:
         "<div class='wrap'><table><thead><tr><th>Subject</th><th>Session</th><th>Role</th>"
         "<th>Status</th><th>Chosen</th><th>Why</th><th>Alternatives</th></tr></thead>"
         f"<tbody>{''.join(body)}</tbody></table></div>"
-        "<p class='meta'>Nothing is rolled out from this page. Confirm with "
+        + (
+            f"<h2>Set aside ({len(review.set_aside)} subject-sessions, no rows)</h2><ul>"
+            + "".join(
+                f"<li>{esc(_unit_text(item.unit))}: {esc(item.reason)}</li>"
+                for item in review.set_aside
+            )
+            + "</ul>"
+            if review.set_aside
+            else ""
+        )
+        + "<p class='meta'>Nothing is rolled out from this page. Confirm with "
         "confirm_selection, giving an override for every needs_decision and "
         "multiple_stations row. only_derived rows pass as they are, flagged.</p>"
         f"<script>{_SCRIPT}</script></body></html>\n"
