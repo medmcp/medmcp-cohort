@@ -130,3 +130,6 @@ reportUnknownParameterType = false
 [tool.pytest.ini_options]
 testpaths = ["tests"]
 asyncio_mode = "auto"
+markers = [
+    "slow: takes more than about ten seconds (deselect with -m 'not slow')",
+]
