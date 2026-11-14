@@ -46,12 +46,48 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   holds studies with different descriptions whose scan times do not
   interleave, e.g. routine and spectroscopy, or C- and L-spine exams),
   `same_date_studies_kept_apart` (info) and `invalid_session_date` (warning).
+- `review_selection` roles accept alternatives like `require_in_session`:
+  `"T2|STIR"`, `"T2 or STIR"` or `["T2", "STIR"]` is one role, filled by one
+  series per session chosen among both sequences by the same rule order. The
+  role is labelled `T2|STIR`, and the confirmed manifest carries that label in
+  `sequence` and `role` (the index's own label in `index_sequence`), so the
+  core's role binding finds exactly one row. A contrast mark or plane holds for
+  every alternative (`T1|PD+contrast`, `T2|STIR@sagittal`).
+- Sessions without dates are timed by their labels: `week-012` (LUMIERE),
+  `week-000-2`, `day-30`, `month-06` / `M06`, `year-1` order the sessions and
+  give `days_since_first_session` (week = 7, month = 30.44, year = 365.25 days);
+  `baseline` / `followup1` give the order only. New index column `days_basis`
+  (`date`, `label_weeks` ...); schema version 6. `summarize_dataset` reports
+  such intervals marked as derived from labels (`interval_basis`, a sentence in
+  `interval_note` and `dates.note`) and in the label unit
+  (`interval_in_label_unit_all_consecutive`, `..._excluding_zero`,
+  `followup_in_label_unit`). LUMIERE: median 11 weeks between visits, 12
+  without same-week repeats, follow-up median 51 weeks (all as the ground
+  truth). New for every dataset: `followup_days_first_to_last`,
+  `interval_days_excluding_zero`, `n_zero_intervals`.
+- Sequences from header facts when no name matches (low confidence): an EPI
+  time series (ScanningSequence `EP` or ImageType `EPI`, 2+ volumes, TE < 50 ms,
+  TR >= 500 ms, no diffusion) is `bold`, a DiffusionBValue above 0 is `DWI`,
+  ImageType `FIELDMAP` / `FIELDMAPHZ` is `fieldmap`. dcm_qa: unknown sequences
+  135 -> 69 of 235 series; the rest (single-volume or long-TE EPI references,
+  Philips B0 maps, Philips EPI marked only `GR`) have no clear rule.
 - `select_series` records the index's SHA-256 and the time in
   `<name>_criteria.json`; `review_selection` refuses a manifest whose index
   changed since. Its result now points multi-input roll-outs to the review.
 
 ### Fixed
 
+- ReMIND: all 670 MR series (ImageType `ORIGINAL\PRIMARY\MPR`, Siemens 3D
+  sequences reconstructed in their acquisition plane) were marked derived, so
+  `exclude_derived` dropped every scan. `ORIGINAL\PRIMARY\MPR` with no other
+  derived ImageType value, no reformat word in the description and regular
+  slices is now an acquisition; vs-bids' `MPR cor` and `Reformatted` and every
+  `DERIVED\SECONDARY\MPR` series stay derived.
+- DICOM without PatientID and PatientName grouped all such studies under one
+  empty subject; each study is now its own subject `study-<StudyInstanceUID>`.
+  Same-date studies whose MR series come from scanners of different
+  manufacturers are separate visits (dcm_qa `DEV`: a GE and a Siemens study on
+  2018-09-18). dcm_qa now has 26 DICOM subject-visits, as the ground truth.
 - BIDS session labels holding a date (`ses-20181104`, openneuro-ds005096) were
   ignored, so a dataset dated only by its folder names had no intervals. The
   label is now the session date when no sidecar or table gives one; an
