@@ -30,7 +30,7 @@ import html
 import json
 import re
 from collections.abc import Callable, Mapping, Sequence
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any, Final, Literal, cast
@@ -48,7 +48,7 @@ from medmcp_cohort.engine.dataset_query import (
 from medmcp_cohort.engine.series_rules import normalise as normalise_text
 
 #: Bump when a rule's meaning changes; recorded in every review and confirmation.
-RULE_VERSION: Final = "2"
+RULE_VERSION: Final = "3"
 
 #: The rules, in their default order, with what each one does. The first two
 #: narrow; identical_copies collapses; complementary_series and same_station stop
@@ -62,13 +62,19 @@ RULES: Final[dict[str, str]] = {
         "keep the plane the selection criteria asked for (the first listed plane that "
         "a candidate has)"
     ),
+    "requested_kernel": (
+        "CT: keep the reconstruction kernel the role names ('CT@axial soft-tissue' keeps "
+        "ST / soft / standard / B30-B4x over LG / lung / bone / sharp); without a kernel in "
+        "the role, candidates of different kernels stop as needs_decision"
+    ),
     "identical_copies": (
         "the same acquisition stored more than once (same series number, acquisition "
         "time and geometry, other series UID or description) counts once"
     ),
     "complementary_series": (
         "stop when candidates differ only in a phase-encoding direction (AP/PA/RL/LR) or "
-        "b-value: they belong together, they are not alternatives"
+        "b-value (a b0 series next to its b1500 series): they belong together, they are not "
+        "alternatives"
     ),
     "same_station": (
         "stop when the candidates cover different stations along the body (z-extents "
@@ -77,7 +83,7 @@ RULES: Final[dict[str, str]] = {
     ),
     "full_coverage": (
         "drop candidates covering less than 50 % of the largest through-plane extent "
-        "(add-on, partial or needle-check series); a pick under 60 % is flagged"
+        "(add-on, partial or needle-check series); a pick under 80 % of it needs a decision"
     ),
     "prefer_3d": "prefer 3D acquisitions (MRAcquisitionType, else isotropic spacing) over 2D",
     "thinnest_slices": "prefer the thinnest slices",
@@ -106,7 +112,10 @@ REGION_DISTANCE_MM: Final = 50.0
 STATION_OVERLAP: Final = 0.8
 #: A candidate below this share of the largest through-plane extent is partial.
 COVERAGE_SHARE: Final = 0.5
-#: A pick below this share of the largest candidate's extent is flagged as partial.
+#: A pick below this share of the largest candidate's extent is not taken by the
+#: rules: a 52 mm needle-guidance series once beat the 100 mm diagnostic scan.
+FULL_COVERAGE_SHARE: Final = 0.8
+#: A pick below this share of every candidate's extent (derived ones included) is flagged.
 PARTIAL_WARNING_SHARE: Final = 0.6
 _COPY_CENTRE_MM = 2.0
 _THICKNESS_DIGITS = 2
@@ -119,6 +128,39 @@ _OPPOSITE = {"yes": "no", "no": "yes"}
 _COMPLEMENT_TOKENS = re.compile(
     r"(?<![a-z0-9])(?:ap|pa|rl|lr|si|is|rot|pe ?= ?[a-z]+|b ?\d{1,4}|b\d{1,4}s?)(?![a-z0-9])"
 )
+_B_VALUE = re.compile(r"^b ?(\d{1,4})s?$")
+#: Acquisition details that differ between the b0 and the b-value series of one
+#: protocol and say nothing about which is which (``..._B1500_BW1672``).
+_COMPLEMENT_NOISE = re.compile(r"(?<![a-z0-9])bw ?\d+(?![a-z0-9])")
+#: Kernel words in a role, and the kernel class they ask for.
+_ROLE_KERNELS: Final = (
+    (
+        "soft-tissue",
+        re.compile(
+            r"(?<![a-z])(?:soft[- ]?tissue|soft|weichteil\w*|mediastin\w*|standard)"
+            r"(?: kernel)?(?![a-z])",
+            re.IGNORECASE,
+        ),
+    ),
+    ("lung", re.compile(r"(?<![a-z])(?:lung|pulmonary)(?: kernel)?(?![a-z])", re.IGNORECASE)),
+    ("bone", re.compile(r"(?<![a-z])(?:bone|osseous)(?: kernel)?(?![a-z])", re.IGNORECASE)),
+)
+#: Kernel words in a CT series description.
+_SERIES_KERNELS: Final = (
+    ("lung", re.compile(r"(?<![a-z0-9])(?:lg|lung|lungs|pulmo\w*)(?![a-z])")),
+    ("bone", re.compile(r"(?<![a-z0-9])(?:bone\w*|osseous|knochen)(?![a-z])")),
+    (
+        "soft-tissue",
+        re.compile(
+            r"(?<![a-z0-9])(?:st|soft|soft tissue|standard|stnd|std|weichteil\w*|mediastin\w*"
+            r"|abd|abdomen)(?![a-z])"
+        ),
+    ),
+)
+#: Siemens / Canon style kernel codes: B30f, Br40, Bf39f, I31f, Qr40 (soft below 50).
+_KERNEL_CODE = re.compile(r"^(?:b|br|bf|bl|bv|i|q|qr|hr)(\d{2})[a-z]?\d?$")
+_SOFT_KERNEL_NAMES: Final = frozenset({"standard", "soft", "stnd", "std", "detail", "smooth"})
+_SHARP_KERNEL_NAMES: Final = frozenset({"lung", "bone", "boneplus", "bone plus", "edge", "sharp"})
 _VENOUS = re.compile(r"(?<![a-z])(?:mrv|venogra\w*|venous|tof ?v|pc ?v)(?![a-z])")
 _ARTERIAL = re.compile(r"(?<![a-z0-9])(?:\d?d?tof|mra|cow|arterial)(?![a-z])")
 
@@ -159,6 +201,9 @@ class ReviewRole:
         contrast: ``"yes"``, ``"no"`` or None (any contrast state).
         plane: A plane, or empty for any plane.
         note: Why the label differs from what was written, or empty.
+        kernel: CT reconstruction kernel the role asks for (``soft-tissue``,
+            ``lung``, ``bone``), or empty. Not part of the label: the core
+            binds by sequence, contrast and plane.
     """
 
     label: str
@@ -167,6 +212,7 @@ class ReviewRole:
     contrast: str | None
     plane: str
     note: str = ""
+    kernel: str = ""
 
     @property
     def sequences(self) -> tuple[str, ...]:
@@ -217,6 +263,59 @@ def _parse_role_text(item: str | Sequence[str]) -> tuple[str, str | None, str]:
     return "|".join(sequences), contrast, next(iter(planes)) if planes else ""
 
 
+def _role_kernel(item: str | Sequence[str]) -> tuple[str | list[str], str]:
+    """Take kernel words (``soft-tissue``, ``lung``, ``bone``) out of a role's text."""
+    parts = [item] if isinstance(item, str) else [str(part) for part in item]
+    found: set[str] = set()
+    cleaned: list[str] = []
+    for part in parts:
+        text = part
+        for kernel, pattern in _ROLE_KERNELS:
+            if pattern.search(text):
+                found.add(kernel)
+                text = pattern.sub(" ", text)
+        cleaned.append(re.sub(r"\s+", " ", re.sub(r"\s*@\s*", "@", text)).strip(" @"))
+    if len(found) > 1:
+        raise ValueError(
+            f"role {item!r} names several kernels ({', '.join(sorted(found))}); one role takes "
+            "one series, so name one kernel"
+        )
+    kernel = next(iter(found)) if found else ""
+    return (cleaned[0] if isinstance(item, str) else cleaned), kernel
+
+
+def kernel_class(row: Mapping[str, object]) -> str:
+    """``soft-tissue``, ``lung``, ``bone`` or ``sharp`` for a CT series, else empty.
+
+    The description's words decide first (``AXIAL ST 3.0``, ``AXIAL LG 2.0``),
+    then the ConvolutionKernel the index recorded in the sequence evidence.
+    """
+    if str(row.get("sequence", "")) != "CT":
+        return ""
+    text = normalise_text(str(row.get("series_description", "")))
+    for kernel, pattern in _SERIES_KERNELS:
+        if pattern.search(text):
+            return kernel
+    match = re.search(r"kernel ([^,;]+)", str(row.get("sequence_evidence", "")))
+    if match is None:
+        return ""
+    name = match.group(1).strip().lower()
+    if name in _SOFT_KERNEL_NAMES:
+        return "soft-tissue"
+    if name in _SHARP_KERNEL_NAMES:
+        return {"lung": "lung", "bone": "bone", "boneplus": "bone", "bone plus": "bone"}.get(
+            name, "sharp"
+        )
+    code = _KERNEL_CODE.match(name.replace(" ", ""))
+    if code is not None:
+        return "soft-tissue" if int(code.group(1)) < 50 else "sharp"
+    return ""
+
+
+def _kernel_fits(wanted: str, found: str) -> bool:
+    return found == wanted or (found == "sharp" and wanted in {"lung", "bone"})
+
+
 def parse_roles(roles: Sequence[str | Sequence[str]]) -> list[ReviewRole]:
     """Read the roles and make each one unambiguous.
 
@@ -241,13 +340,26 @@ def parse_roles(roles: Sequence[str | Sequence[str]]) -> list[ReviewRole]:
     if not roles:
         raise ValueError("give at least one role, e.g. roles=['T1', 'T1+contrast', 'FLAIR']")
     parsed: list[tuple[str, str, str | None, str]] = []
+    kernels: list[str] = []
     for item in roles:
         raw = " | ".join(split_alternatives(item)) if isinstance(item, (list, tuple)) else item
-        sequence, contrast, plane = _parse_role_text(item)
+        text, kernel = _role_kernel(item)
+        sequence, contrast, plane = _parse_role_text(text)
+        if kernel and sequence != "CT":
+            raise ValueError(
+                f"role {raw!r} names a {kernel} kernel, but kernels exist for CT only "
+                "(e.g. 'CT@axial soft-tissue')"
+            )
         parsed.append((str(raw).strip(), sequence, contrast, plane))
+        kernels.append(kernel)
     out: list[ReviewRole] = []
-    for raw, sequence, contrast, plane in parsed:
-        note = ""
+    for (raw, sequence, contrast, plane), kernel in zip(parsed, kernels, strict=True):
+        note = (
+            f"'{raw}' read as {_role_label(sequence, contrast, plane)} with the {kernel} kernel "
+            "preferred"
+            if kernel
+            else ""
+        )
         if contrast is None:
             siblings = {
                 c for _, s, c, p in parsed if s == sequence and p == plane and c is not None
@@ -259,12 +371,20 @@ def parse_roles(roles: Sequence[str | Sequence[str]]) -> list[ReviewRole]:
                 )
             if siblings:
                 contrast = _OPPOSITE[next(iter(siblings))]
-                note = (
+                note = note or (
                     f"'{raw}' read as {_role_label(sequence, contrast, plane)} because "
                     f"{_role_label(sequence, _OPPOSITE[contrast], plane)} is also a role"
                 )
         out.append(
-            ReviewRole(_role_label(sequence, contrast, plane), raw, sequence, contrast, plane, note)
+            ReviewRole(
+                _role_label(sequence, contrast, plane),
+                raw,
+                sequence,
+                contrast,
+                plane,
+                note,
+                kernel,
+            )
         )
     labels = [role.label for role in out]
     duplicates = sorted({label for label in labels if labels.count(label) > 1})
@@ -627,7 +747,7 @@ def _stations(candidates: list[_Candidate]) -> list[list[_Candidate]]:
 
 
 def _complement_stem(description: str) -> tuple[str, frozenset[str]]:
-    text = normalise_text(description)
+    text = _COMPLEMENT_NOISE.sub(" ", normalise_text(description))
     tokens = frozenset(m.group(0).replace(" ", "") for m in _COMPLEMENT_TOKENS.finditer(text))
     stem = _COMPLEMENT_TOKENS.sub(" ", text).split()
     return " ".join(stem), tokens
@@ -636,6 +756,7 @@ def _complement_stem(description: str) -> tuple[str, frozenset[str]]:
 @dataclass
 class _RuleContext:
     planes: list[str]
+    kernel: str = ""
 
 
 @dataclass
@@ -644,6 +765,39 @@ class _RuleOutcome:
     sentence: str = ""
     stop: Status | None = None
     only_derived: bool = False
+
+
+def _kernel_rule(rule: str, candidates: list[_Candidate], context: _RuleContext) -> _RuleOutcome:
+    """Keep the CT kernel the role names, or stop when kernels differ and none is named."""
+    classes = {id(c): kernel_class(c.row) for c in candidates}
+    if context.kernel:
+        kept = [c for c in candidates if _kernel_fits(context.kernel, classes[id(c)])]
+        if not kept:
+            kept = [c for c in candidates if not classes[id(c)]]
+        return _RuleOutcome(
+            *_narrow(
+                rule,
+                candidates,
+                kept,
+                f"{context.kernel} kernel, as the role asks",
+                "another reconstruction kernel",
+            )
+        )
+    groups: dict[str, list[_Candidate]] = {}
+    for candidate in candidates:
+        if classes[id(candidate)]:
+            groups.setdefault(classes[id(candidate)], []).append(candidate)
+    soft = "soft-tissue" in groups
+    if not soft or len(groups) < 2:
+        return _RuleOutcome(candidates)
+    listed = "; ".join(f"{kernel}: {_names(members)}" for kernel, members in groups.items())
+    return _RuleOutcome(
+        candidates,
+        f"{rule}: the candidates are reconstructions with different kernels ({listed}); no "
+        "rule ranks a kernel without being told which one the pipeline needs. Name it in the "
+        "role (e.g. 'CT@axial soft-tissue' or 'CT@axial lung') or pick one",
+        stop="needs_decision",
+    )
 
 
 def _apply_rule(rule: str, candidates: list[_Candidate], context: _RuleContext) -> _RuleOutcome:
@@ -682,6 +836,8 @@ def _apply_rule(rule: str, candidates: list[_Candidate], context: _RuleContext) 
                     *_narrow(rule, candidates, kept, f"{plane}, as the criteria ask", "other plane")
                 )
         return _RuleOutcome(candidates)
+    if rule == "requested_kernel":
+        return _kernel_rule(rule, candidates, context)
     if rule == "identical_copies":
         kept: list[_Candidate] = []
         notes: list[str] = []
@@ -719,13 +875,28 @@ def _apply_rule(rule: str, candidates: list[_Candidate], context: _RuleContext) 
         for members in groups.values():
             token_sets = {_complement_stem(m.facts["description"])[1] for m in members}
             if len(members) > 1 and len(token_sets) > 1:
-                return _RuleOutcome(
-                    candidates,
-                    f"{rule}: complementary_pair? {_names(members)} differ only in "
-                    "phase-encoding direction or b-value, so they may belong together "
-                    "(distortion correction, b0 + b-value) rather than be alternatives",
-                    stop="needs_decision",
+                b_values = sorted(
+                    {
+                        int(found.group(1))
+                        for tokens in token_sets
+                        for token in tokens
+                        if (found := _B_VALUE.match(token)) is not None
+                    }
                 )
+                if len(b_values) > 1 and b_values[0] <= 50:
+                    what = (
+                        f"{_names(members)} are one diffusion protocol split by b-value "
+                        f"(b{' + b'.join(map(str, b_values))}): the b0 reference and the "
+                        "diffusion-weighted series are used together, they are not "
+                        "alternatives; a pipeline taking one DWI input needs them merged"
+                    )
+                else:
+                    what = (
+                        f"complementary_pair? {_names(members)} differ only in phase-encoding "
+                        "direction or b-value, so they may belong together (distortion "
+                        "correction, b0 + b-value) rather than be alternatives"
+                    )
+                return _RuleOutcome(candidates, f"{rule}: {what}", stop="needs_decision")
         return _RuleOutcome(candidates)
     if rule == "same_station":
         stations = _stations(candidates)
@@ -975,6 +1146,94 @@ def _tie_reason(tied: list[_Candidate]) -> str:
     )
 
 
+def _index_other_planes(
+    index_frame: pd.DataFrame | None, roles: Sequence[ReviewRole], manifest: pd.DataFrame
+) -> dict[tuple[Unit, str], list[str]]:
+    """Series of the index in another plane than a role asks for, left out of the manifest."""
+    if index_frame is None or index_frame.empty:
+        return {}
+    in_manifest = set(manifest["path"].astype(str)) if "path" in manifest else set()
+    found: dict[tuple[Unit, str], list[str]] = {}
+    for role in roles:
+        if not role.plane:
+            continue
+        mask = _candidate_mask(index_frame, replace(role, plane="")) & (
+            index_frame["plane"].astype(str) != role.plane
+        )
+        hits = cast("pd.DataFrame", index_frame[mask])
+        for record in cast("list[dict[str, object]]", hits.to_dict("records")):
+            if str(record.get("path", "")) in in_manifest or _flag(record.get("is_localizer")):
+                continue
+            facts = series_facts(record, -1)
+            found.setdefault((_unit_of(record), role.label), []).append(
+                f"{series_name(facts)} ({facts['dimension']} {facts['plane'] or 'plane ?'}, "
+                f"{_fmt(facts['slice_thickness_mm'], ' mm')})"
+            )
+    return found
+
+
+def _reslice_row(
+    unit: Unit,
+    session_index: int | None,
+    role: ReviewRole,
+    others: list[_Candidate],
+    index_only: list[str],
+) -> ReviewRow | None:
+    """A role with a plane that only another plane fills: offer a 3D series for reslicing.
+
+    A ``T2@axial`` session whose only T2 is a 3D sagittal SPACE is not missing a
+    T2: the volume can be resliced to axial. The row needs the person's
+    decision (pick it, reslice before the roll-out, or exclude). 2D series in
+    another plane and series the selection left out are named in the reason of
+    the missing row instead.
+    """
+    usable = [
+        c for c in others if not c.facts["localizer"] and c.facts["object_kind"] in {"", "image"}
+    ]
+    resliceable = [c for c in usable if c.facts["dimension"] == "3D"]
+    if resliceable:
+        facts = [c.facts for c in usable]
+        derived = all(c.facts["derived"] for c in resliceable)
+        planes = ", ".join(sorted({str(c.facts["plane"]) or "?" for c in resliceable}))
+        return ReviewRow(
+            unit,
+            session_index,
+            role.label,
+            "needs_decision",
+            None,
+            f"needs reslice: no {role.plane} {role.sequence} series in this session, but a 3D "
+            f"{planes} one that can be resliced to {role.plane}: {_names(resliceable)}"
+            + (" (derived/processed)" if derived else "")
+            + "; pick it (and reslice before the roll-out) or exclude this session",
+            [{"rule": "requested_plane", "effect": f"needs reslice to {role.plane}"}],
+            facts,
+            [c.facts["manifest_row"] for c in resliceable],
+            derived,
+        )
+    if not usable and not index_only:
+        return None
+    named = [f"{describe_series(c.facts)}" for c in usable[:_MAX_LABELLED]]
+    hint = (
+        f"only 2D series in another plane, too coarse to reslice: {'; '.join(named)}"
+        if named
+        else ""
+    )
+    if index_only:
+        left_out = ", ".join(index_only[:_MAX_LABELLED])
+        hint = (hint + "; " if hint else "") + (
+            f"the index has {left_out} in this session, left out by the selection criteria "
+            "(e.g. a plane filter); select without the plane to offer a 3D one for reslicing"
+        )
+    return ReviewRow(
+        unit,
+        session_index,
+        role.label,
+        "missing",
+        None,
+        f"no {role.label} series in this session: {hint}",
+    )
+
+
 def build_review(
     frame: pd.DataFrame,
     roles: Sequence[str | Sequence[str]],
@@ -982,6 +1241,7 @@ def build_review(
     prefer: Sequence[str] | None = None,
     criteria: Mapping[str, Any] | None = None,
     scope: Mapping[Unit, int | None] | None = None,
+    index_frame: pd.DataFrame | None = None,
 ) -> Review:
     """Pick one series per subject x session x role, or say why not.
 
@@ -995,6 +1255,8 @@ def build_review(
         scope: Every subject-session the selection looked at, with its session
             index; those without a selected series get ``missing`` rows. None
             reviews the subject-sessions of the manifest only.
+        index_frame: The whole series index, to name series in another plane
+            that the selection's criteria left out (for a missing ``@plane`` role).
 
     Returns:
         The :class:`Review`, one row per subject-session and role.
@@ -1002,7 +1264,6 @@ def build_review(
     parsed = parse_roles(roles)
     order = validate_rule_order(prefer)
     planes = [str(p) for p in cast("list[object]", (criteria or {}).get("plane") or [])]
-    context = _RuleContext(planes)
     frame = frame.reset_index(drop=True)
     records = cast("list[dict[str, object]]", frame.to_dict("records"))
     units: dict[Unit, list[int]] = {}
@@ -1011,6 +1272,13 @@ def build_review(
     for unit in scope or {}:
         units.setdefault(unit, [])
     masks = {role.label: _candidate_mask(frame, role) for role in parsed}
+    # For a role with a plane: the same sequence in another plane (3D ones can be resliced).
+    other_planes = {
+        role.label: _candidate_mask(frame, replace(role, plane="")) & ~masks[role.label]
+        for role in parsed
+        if role.plane
+    }
+    index_others = _index_other_planes(index_frame, parsed, frame)
     # Roles that name their contrast are decided first, so a series already taken
     # by "T1+contrast" is no longer offered to the complementary "T1-contrast".
     evaluation = sorted(parsed, key=lambda role: bool(role.note))
@@ -1033,6 +1301,21 @@ def build_review(
             for item in facts:
                 if item["manifest_row"] in taken:
                     item["chosen_for"] = taken[item["manifest_row"]]
+            if not candidates and role.label in other_planes:
+                row = _reslice_row(
+                    unit,
+                    session_index(unit),
+                    role,
+                    [
+                        _Candidate(series_facts(records[p], p), records[p])
+                        for p in positions
+                        if bool(other_planes[role.label].iloc[p])
+                    ],
+                    index_others.get((unit, role.label), []),
+                )
+                if row is not None:
+                    out[(unit, role.label)] = decided[role.label] = row
+                    continue
             if not candidates:
                 present = sorted(
                     {
@@ -1065,11 +1348,15 @@ def build_review(
                 )
             stopped: Status | None = None
             only_derived = False
+            context = _RuleContext(planes, kernel=role.kernel)
+            coverage_pool: list[_Candidate] = []
             for rule in order:
                 # The exclusion rule runs even on a single candidate: a lone
                 # localizer is no candidate, a lone reformat is flagged.
                 if not remaining or (len(remaining) == 1 and rule != "drop_localizers_derived"):
                     continue
+                if rule == "full_coverage":
+                    coverage_pool = list(remaining)
                 outcome = _apply_rule(rule, remaining, context)
                 remaining = outcome.kept
                 only_derived = only_derived or outcome.only_derived
@@ -1110,12 +1397,25 @@ def build_review(
                 status, chosen = ("only_derived" if only_derived else "ok"), pick.facts
                 extents = [c.facts["coverage_mm"] for c in candidates if c.facts["coverage_mm"]]
                 own = pick.facts["coverage_mm"]
-                if own and extents and own < PARTIAL_WARNING_SHARE * max(extents):
+                pooled = [c.facts["coverage_mm"] for c in coverage_pool if c.facts["coverage_mm"]]
+                borderline = bool(own and pooled and own < FULL_COVERAGE_SHARE * max(pooled))
+                if borderline:
+                    widest = [c for c in coverage_pool if c.facts["coverage_mm"] == max(pooled)]
+                    reason_end += (
+                        f"; partial coverage? it covers {own:.0f} mm, only "
+                        f"{own / max(pooled):.0%} of the {max(pooled):.0f} mm of "
+                        f"{_names(widest)} (a needle-check, add-on or targeted series?)"
+                    )
+                elif own and extents and own < PARTIAL_WARNING_SHARE * max(extents):
                     reason_end += (
                         f"; partial coverage? it covers {own:.0f} mm, "
                         f"{own / max(extents):.0%} of the largest candidate's {max(extents):.0f} mm"
                     )
-                if pick.facts["label_conflict"]:
+                if borderline:
+                    status, chosen = "needs_decision", None
+                    tied = [c.facts["manifest_row"] for c in coverage_pool]
+                    reason_end += "; choose the series that covers what the pipeline needs"
+                elif pick.facts["label_conflict"]:
                     status, chosen = "needs_decision", None
                     tied = [pick.facts["manifest_row"]]
                     reason_end += f"; but {pick.facts['label_conflict']}"
@@ -1271,10 +1571,14 @@ SESSION_NOTE: Final = (
 
 def _selection_scope(
     index_path: Path | None, criteria: Mapping[str, Any]
-) -> dict[Unit, int | None] | None:
-    """Subject-sessions of the index within the selection's unit-level criteria."""
+) -> tuple[dict[Unit, int | None] | None, pd.DataFrame | None]:
+    """Subject-sessions of the index within the selection's unit-level criteria.
+
+    Returns:
+        The scope, and the index rows within it (None without an index).
+    """
     if index_path is None or not index_path.is_file():
-        return None
+        return None, None
     from medmcp_cohort.engine.dataset_query import select_from_index
 
     scoped: dict[str, Any] = {key: criteria[key] for key in _SCOPE_CRITERIA if key in criteria}
@@ -1285,7 +1589,7 @@ def _selection_scope(
     for record in cast("list[dict[str, object]]", frame.to_dict("records")):
         number = _number(record.get("session_index"))
         scope.setdefault(_unit_of(record), None if number is None else int(number))
-    return scope
+    return scope, frame
 
 
 @dataclass
@@ -1335,8 +1639,10 @@ def run_review(
         if saved.get("index_path"):
             index_path = Path(str(saved["index_path"]))
         index_at_selection = cast("str | None", saved.get("index_sha256"))
-    scope = _selection_scope(index_path, criteria)
-    review = build_review(frame, roles, prefer=prefer, criteria=criteria, scope=scope)
+    scope, index_frame = _selection_scope(index_path, criteria)
+    review = build_review(
+        frame, roles, prefer=prefer, criteria=criteria, scope=scope, index_frame=index_frame
+    )
     index_info = _hashed(index_path)
     if index_at_selection and index_info["sha256"] and index_info["sha256"] != index_at_selection:
         raise ValueError(
@@ -1595,11 +1901,126 @@ def _review_record(review_path: Path) -> tuple[Path, str, dict[str, Any]]:
     return folder, stem, record
 
 
+#: A confirmation sooner than this after the review cannot carry a reply to it.
+MIN_REVIEW_AGE_S: Final = 20.0
+#: Notes a model writes about a confirmation instead of quoting the person.
+_NOT_A_REPLY: Final = (
+    (
+        re.compile(
+            r"\b(?:the )?(?:user|doctor|clinician|physician|radiologist|requester|person)s?\b"
+            r".{0,40}\b(?:approv|confirm|agree|accept|ok(?:ay)?\b|said|wants?|asked)"
+        ),
+        "it describes the user instead of quoting them",
+    ),
+    (
+        re.compile(
+            r"\b(?:approv|confirm|accept)\w*\b.{0,20}\b(?:by|from) (?:the )?"
+            r"(?:user|doctor|clinician|physician|radiologist|requester|person)\b"
+        ),
+        "it describes the user instead of quoting them",
+    ),
+    (
+        re.compile(r"\bauto(?:matic(?:ally)?|[- ]?confirm\w*)\b|\bimplicit(?:ly)?\b|\bassumed\b"),
+        "it says the confirmation was automatic or assumed",
+    ),
+    (
+        re.compile(r"\bno (?:objection|reply|response|answer|correction)s?\b"),
+        "silence is not a confirmation",
+    ),
+    (
+        re.compile(
+            r"\bvia (?:chat|e-?mail|message|phone)\b"
+            r"|\b(?:confirm|approv|agree|accept)\w*\b.{0,40}\bon \d{4}-\d{2}-\d{2}\b"
+        ),
+        "it records a channel or date instead of the reply",
+    ),
+    (
+        re.compile(r"^\s*(?:n/?a|none|-+|\.+|tbd|todo|placeholder|<[^>]*>)\s*$"),
+        "it is a placeholder",
+    ),
+)
+
+
+def check_user_reply(user_reply: str, record: Mapping[str, Any]) -> str:
+    """The person's reply to the review, verbatim, or ValueError.
+
+    ``confirm_selection`` turns a review into the manifest a pipeline runs on,
+    so it needs the person's own words in reply to the table they were shown.
+    Notes a model writes about the confirmation ("User approved selection as
+    is", "Automatic confirmation", "Confirmed by user via chat on 2025-09-29")
+    are refused, as is text copied from the review itself.
+
+    Args:
+        user_reply: What the person wrote, verbatim (quotes are stripped).
+        record: The review record (its summary and reasons are not a reply).
+
+    Returns:
+        The reply as it will be recorded.
+
+    Raises:
+        ValueError: Saying why the text is not a reply and what to do instead.
+    """
+    reply = str(user_reply or "").strip().strip("\"'\u201c\u201d\u201e\u00ab\u00bb").strip()
+    advice = (
+        " Show the review table to the user, wait for their answer in a later turn, then "
+        "call confirm_selection with user_reply set to their words, verbatim (e.g. 'yes, "
+        "take them' or 'ok but exclude P07'). Never write a confirmation yourself."
+    )
+    if not reply or not any(ch.isalnum() for ch in reply):
+        raise ValueError("not confirmed: user_reply is empty." + advice)
+    lowered = reply.lower()
+    for pattern, why in _NOT_A_REPLY:
+        if pattern.search(lowered):
+            raise ValueError(
+                f"not confirmed: user_reply {reply!r} is not the user's reply ({why})." + advice
+            )
+    copied = " ".join(
+        [str(row.get("reason", "")) for row in cast("list[dict[str, Any]]", record.get("rows", []))]
+    ).lower()
+    if len(lowered) >= 24 and lowered in copied:
+        raise ValueError(
+            f"not confirmed: user_reply {reply!r} is copied from the review, not the user's "
+            "reply." + advice
+        )
+    return reply
+
+
+def check_review_age(record: Mapping[str, Any], *, min_age_s: float | None = None) -> None:
+    """Refuse a confirmation issued right after the review, in the same turn.
+
+    Args:
+        record: The review record.
+        min_age_s: Minimum age of the review (default :data:`MIN_REVIEW_AGE_S`).
+
+    Raises:
+        ValueError: When the review was written less than *min_age_s* ago.
+    """
+    created = str(record.get("created") or "")
+    try:
+        written = datetime.fromisoformat(created)
+    except ValueError:
+        return
+    age = (datetime.now(tz=UTC) - written).total_seconds()
+    if 0 <= age < (MIN_REVIEW_AGE_S if min_age_s is None else min_age_s):
+        raise ValueError(
+            f"not confirmed: review_selection wrote this table {age:.0f} s ago, so the user "
+            "cannot have seen and answered it. Never call confirm_selection in the same turn "
+            "as review_selection: show the picks (review_table_markdown, the rows to decide) "
+            "and stop; confirm after the user replies, with user_reply set to their words."
+        )
+
+
+def review_record(review_path: Path) -> dict[str, Any]:
+    """The JSON record of a review, given any of its files."""
+    return _review_record(Path(review_path))[2]
+
+
 def confirm_review(
     review_path: Path,
     overrides: Sequence[Mapping[str, object]] = (),
     *,
     note: str = "",
+    user_reply: str = "",
 ) -> Confirmation:
     """Apply overrides, refuse while a decision is open, write the confirmed manifest.
 
@@ -1612,6 +2033,8 @@ def confirm_review(
             Without ``session_id`` the override must match one session, except
             ``exclude``, which then covers every session of the subject.
         note: Free text recorded with the confirmation (who, why).
+        user_reply: The person's reply to the review, verbatim (recorded; the
+            tool checks it with :func:`check_user_reply` first).
 
     Returns:
         The :class:`Confirmation`.
@@ -1822,6 +2245,7 @@ def confirm_review(
     provenance: dict[str, Any] = {
         "kind": "medmcp-cohort confirm_selection",
         "confirmed_at": now,
+        "user_reply": user_reply,
         "note": note,
         "confirmed_csv": _hashed(confirmed_path),
         "manifest": _hashed(manifest),

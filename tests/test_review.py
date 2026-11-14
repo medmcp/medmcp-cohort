@@ -18,7 +18,10 @@ from medmcp_cohort.engine.flow import build_flow
 from medmcp_cohort.engine.review import (
     UnresolvedRowsError,
     build_review,
+    check_review_age,
+    check_user_reply,
     confirm_review,
+    kernel_class,
     parse_roles,
     run_review,
 )
@@ -198,7 +201,7 @@ def test_thinnest_slices_then_inplane_resolution_then_latest_series() -> None:
     """Thinnest slices then inplane resolution then latest series."""
     thin = [
         series(number=9, description="T1 5mm", slice_thickness_mm=5.0, voxel_z_mm=5.0),
-        series(number=4, description="T1 3mm"),
+        series(number=4, description="T1 3mm", n_slices=50),  # same 150 mm coverage
     ]
     assert only_row(review_of(thin, ["T1"])).chosen["description"] == "T1 3mm"
     fine = [
@@ -255,8 +258,8 @@ def test_needle_check_passes_lose_on_their_short_extent() -> None:
     assert "full_coverage" in row.reason
 
 
-def test_a_pick_between_half_and_most_coverage_is_flagged() -> None:
-    """A pick between half and most coverage is flagged."""
+def test_a_pick_between_half_and_most_coverage_needs_a_decision() -> None:
+    """A pick covering 50-80 % of the largest candidate is not taken by the rules (U4)."""
     rows = [
         series(number=3, description="multi-slab", n_slices=100, voxel_z_mm=0.7),
         series(
@@ -268,8 +271,11 @@ def test_a_pick_between_half_and_most_coverage_is_flagged() -> None:
         ),
     ]
     row = only_row(review_of(rows, ["T1"]))
-    assert row.chosen["description"] == "high-res"
+    assert row.status == "needs_decision"
+    assert row.chosen is None
+    assert len(row.tied) == 2
     assert "partial coverage?" in row.reason
+    assert "57%" in row.reason
 
 
 def test_different_stations_are_multiple_stations_not_a_pick() -> None:
@@ -618,7 +624,7 @@ def test_only_derived_picks_pass_confirmation(tmp_path: Path) -> None:
 # --------------------------------------------------------------------------- #
 
 
-def test_tools_and_flow_end_to_end(tmp_path: Path) -> None:
+def test_tools_and_flow_end_to_end(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     """Tools and flow end to end."""
     index_dir = tmp_path / "index"
     index_dir.mkdir()
@@ -639,7 +645,10 @@ def test_tools_and_flow_end_to_end(tmp_path: Path) -> None:
     assert reviewed["counts"]["ok"] == 5
     assert reviewed["counts"]["missing"] == 1
     assert "NEVER start a roll-out" in reviewed["_render"]
-    confirmed = confirm_selection(Path(reviewed["review_csv_path"]), note="ok")
+    with pytest.raises(ValueError, match="same turn"):
+        confirm_selection(Path(reviewed["review_csv_path"]), user_reply="yes")
+    monkeypatch.setattr("medmcp_cohort.engine.review.MIN_REVIEW_AGE_S", 0.0)
+    confirmed = confirm_selection(Path(reviewed["review_csv_path"]), user_reply="yes, go ahead")
     assert confirmed["n_subject_sessions_confirmed"] == 2
     assert confirmed["roles"] == ["T1", "FLAIR"]
     assert confirmed["excluded"][0]["subject_id"] == "P02"
@@ -774,3 +783,251 @@ def test_confirmed_alternative_role_binds_one_row_in_the_core(tmp_path: Path) ->
     runs, skipped = core_runs(confirmation.csv, {"in_1": "T1", "in_2": "T2|STIR"})
     assert skipped == []
     assert len(runs) == 2
+
+
+# --------------------------------------------------------------------------- #
+# Rehearsal round: coverage, kernels, b-values, copies, reslice, confirmation
+# --------------------------------------------------------------------------- #
+
+
+def test_needle_guidance_series_at_52_percent_does_not_win() -> None:
+    """U4 MSB-03755: a 52 mm needle-guidance series must not beat the 100 mm scan."""
+    rows = [
+        series(
+            number=2,
+            description="Pre Procedure",
+            sequence="CT",
+            modality="CT",
+            n_slices=20,
+            slice_thickness_mm=5.0,
+            voxel_z_mm=5.0,
+            extent_mm=100.0,
+        ),
+        series(
+            number=3,
+            description="",
+            sequence="CT",
+            modality="CT",
+            n_slices=4,
+            slice_thickness_mm=5.0,
+            voxel_z_mm=5.0,
+            extent_mm=52.0,
+        ),
+    ]
+    row = only_row(review_of(rows, ["CT@axial"]))
+    assert row.status == "needs_decision"
+    assert row.chosen is None
+    assert "52%" in row.reason
+    assert "partial coverage?" in row.reason
+
+
+def _ct(number: int, description: str, thickness: float, kernel: str) -> dict[str, object]:
+    return series(
+        number=number,
+        description=description,
+        sequence="CT",
+        modality="CT",
+        slice_thickness_mm=thickness,
+        voxel_z_mm=thickness,
+        n_slices=int(300 / thickness),
+        sequence_evidence=f"modality CT, kernel {kernel}",
+    )
+
+
+def test_soft_tissue_role_prefers_the_soft_kernel_over_a_thinner_lung_one() -> None:
+    """U4 MSB-05167: 'soft-tissue' keeps AXIAL ST 3.0 over the thinner AXIAL LG 2.0."""
+    rows = [
+        _ct(3, "AXIAL ST 3.0 X 3.0", 3.0, "Bf39f"),
+        _ct(4, "AXIAL LG 2.0 X 1.0", 2.0, "Br59f"),
+        _ct(5, "AXIAL LG 3.0 X 3.0", 3.0, "Br59f"),
+    ]
+    roles = parse_roles(["CT@axial soft-tissue"])
+    assert roles[0].label == "CT@axial"
+    assert roles[0].kernel == "soft-tissue"
+    row = only_row(review_of(rows, ["CT@axial soft-tissue"]))
+    assert row.status == "ok"
+    assert row.chosen["description"] == "AXIAL ST 3.0 X 3.0"
+    assert "requested_kernel" in row.reason
+    lung = only_row(review_of(rows, ["CT lung@axial"]))
+    assert lung.chosen["description"] == "AXIAL LG 2.0 X 1.0"
+    unnamed = only_row(review_of(rows, ["CT@axial"]))
+    assert unnamed.status == "needs_decision"
+    assert "different kernels" in unnamed.reason
+
+
+def test_kernel_class_from_description_then_kernel_code() -> None:
+    """Description words decide first, then the ConvolutionKernel code or name."""
+    assert kernel_class({"sequence": "CT", "series_description": "AXIAL ST 3.0"}) == "soft-tissue"
+    assert kernel_class({"sequence": "CT", "series_description": "Lung 1mm"}) == "lung"
+    coded = {"sequence": "CT", "series_description": "Thorax 1.0", "sequence_evidence": ""}
+    assert kernel_class({**coded, "sequence_evidence": "modality CT, kernel B30f"}) == "soft-tissue"
+    assert kernel_class({**coded, "sequence_evidence": "modality CT, kernel B70f"}) == "sharp"
+    assert kernel_class({**coded, "sequence_evidence": "modality CT, kernel STANDARD"}) == (
+        "soft-tissue"
+    )
+    assert kernel_class({**coded, "sequence_evidence": "modality CT, kernel BONE"}) == "bone"
+    assert kernel_class({"sequence": "T1", "series_description": "ST"}) == ""
+    with pytest.raises(ValueError, match="CT only"):
+        parse_roles(["T2 soft-tissue"])
+
+
+def test_b0_and_high_b_series_are_complementary() -> None:
+    """U9 Siemens: a B0 series and its B1500 64-dir series belong together."""
+    rows = [
+        series(
+            number=3,
+            description="diff_mbep2d_1.5mm_AP_MB4_64DIR_B1500_BW1672",
+            sequence="DWI",
+            extent_mm=2.0,
+        ),
+        series(
+            number=8,
+            description="diff_mbep2d_1.5mm_AP_MB4_64DIR_B0",
+            sequence="DWI",
+            extent_mm=138.0,
+        ),
+    ]
+    row = only_row(review_of(rows, ["DWI"]))
+    assert row.status == "needs_decision"
+    assert "complementary_series" in row.reason
+    assert "b0 + b1500" in row.reason
+    assert len(row.tied) == 2
+
+
+def test_identical_copies_across_study_uids_collapse() -> None:
+    """CMB MSB-01723 / MSB-04950: one acquisition in two StudyInstanceUIDs counts once."""
+    copy = {"acquisition_time": "10:11:12", "modality": "CT", "sequence": "CT"}
+    rows = [
+        series(number=2, description="AXIAL", study_uid="1.2.840.1", **copy),
+        series(number=2, description="AXIAL", study_uid="1.2.840.2", **copy),
+    ]
+    row = only_row(review_of(rows, ["CT@axial"]))
+    assert row.status == "ok"
+    assert "identical copies" in row.reason
+
+
+def test_3d_series_in_another_plane_needs_reslice_not_missing() -> None:
+    """U2: a session whose only T2 is a 3D sagittal SPACE is offered for reslicing."""
+    rows = [
+        series(
+            "P01",
+            number=4,
+            description="T2 SAG SPACE",
+            sequence="T2",
+            plane="sagittal",
+            is_3d=True,
+            voxel_x_mm=0.9,
+            voxel_y_mm=0.9,
+            voxel_z_mm=0.9,
+            slice_thickness_mm=0.9,
+        ),
+        series("P02", number=4, description="T2 sag", sequence="T2", plane="sagittal"),
+        series("P03", number=4, description="Axial T2 tse", sequence="T2"),
+    ]
+    review = review_of(rows, ["T2@axial"])
+    by_subject = {row.unit[1]: row for row in review.rows}
+    assert by_subject["P01"].status == "needs_decision"
+    assert "needs reslice" in by_subject["P01"].reason
+    assert len(by_subject["P01"].tied) == 1
+    assert by_subject["P02"].status == "missing"
+    assert "too coarse to reslice" in by_subject["P02"].reason
+    assert by_subject["P03"].status == "ok"
+
+
+def test_reslice_pick_confirms_under_the_plane_role(tmp_path: Path) -> None:
+    """Picking the 3D sagittal for T2@axial binds it to the role (index_plane kept)."""
+    rows = [
+        series(
+            "P01", number=4, description="T2 SAG SPACE", sequence="T2", plane="sagittal", is_3d=True
+        ),
+    ]
+    _, files, _ = run_review(write_manifest(tmp_path, rows), ["T2@axial"])
+    with pytest.raises(UnresolvedRowsError):
+        confirm_review(files.csv)
+    done = confirm_review(files.csv, [{"subject_id": "P01", "role": "T2@axial", "series": "4"}])
+    confirmed = done.confirmed.iloc[0]
+    assert (confirmed["plane"], confirmed["index_plane"]) == ("axial", "sagittal")
+
+
+def test_missing_plane_role_names_series_the_selection_filtered_out(tmp_path: Path) -> None:
+    """U2: select_series filtered plane=axial; the review still names the 3D sagittal."""
+    index_dir = tmp_path / "index"
+    index_dir.mkdir()
+    rows = [
+        series(
+            "P01", number=4, description="T2 SAG SPACE", sequence="T2", plane="sagittal", is_3d=True
+        ),
+        series("P02", number=4, description="Axial T2 tse", sequence="T2"),
+    ]
+    index = index_dir / "series_index.csv"
+    pd.DataFrame(rows, columns=pd.Index(INDEX_COLUMNS)).to_csv(index, index=False)
+    selected = select_series(
+        index, {"sequence": ["T2"], "plane": ["axial"]}, output_dir=tmp_path / "w", name="sel"
+    )
+    reviewed = review_selection(Path(selected["selection_path"]), ["T2@axial"])
+    table = pd.read_csv(reviewed["review_csv_path"], dtype=str, keep_default_na=False)
+    p01 = table[table["subject_id"] == "P01"].iloc[0]
+    assert p01["status"] == "missing"
+    assert "T2 SAG SPACE" in p01["reason"]
+    assert "left out by the selection criteria" in p01["reason"]
+
+
+@pytest.mark.parametrize(
+    "note",
+    [
+        "User approved selection as is",
+        "Automatic confirmation",
+        "Confirmed by user via chat on 2025-09-29",
+        "The doctor agreed to all picks",
+        "approved by the clinician",
+        "no objection",
+        "",
+        "  ",
+        "...",
+        "N/A",
+    ],
+)
+def test_confirm_rejects_notes_that_are_not_the_users_reply(note: str) -> None:
+    """Self-written confirmations (U1, U3, U7) are refused."""
+    with pytest.raises(ValueError, match="not confirmed"):
+        check_user_reply(note, {"rows": []})
+
+
+@pytest.mark.parametrize(
+    "reply",
+    ["yes", "ok", "ja, passt", '"yes, but exclude P07"', "take series 7 for P02 on 2020-03-01"],
+)
+def test_confirm_accepts_short_verbatim_replies(reply: str) -> None:
+    """Short replies, quotes and session dates in an override are a reply."""
+    assert check_user_reply(reply, {"rows": []}) == reply.strip('"')
+
+
+def test_confirm_rejects_text_copied_from_the_review() -> None:
+    """A reason copied out of the review table is not the user's reply."""
+    record = {"rows": [{"reason": "2 candidates; full_coverage: kept #2 'Pre Procedure'"}]}
+    with pytest.raises(ValueError, match="copied from the review"):
+        check_user_reply("full_coverage: kept #2 'Pre Procedure'", record)
+
+
+def test_confirm_in_the_same_turn_as_the_review_is_refused() -> None:
+    """A confirmation seconds after the review cannot answer it."""
+    from datetime import UTC, datetime, timedelta
+
+    now = datetime.now(tz=UTC)
+    with pytest.raises(ValueError, match="same turn"):
+        check_review_age({"created": now.isoformat()})
+    check_review_age({"created": (now - timedelta(minutes=2)).isoformat()})
+
+
+def test_confirm_selection_records_the_reply(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The verbatim reply lands in the provenance record."""
+    rows = [series("P01", number=3, description="T1")]
+    _, files, _ = run_review(write_manifest(tmp_path, rows), ["T1"])
+    with pytest.raises(ValueError, match="not the user's reply"):
+        confirm_selection(files.csv, user_reply="User approved selection as is")
+    monkeypatch.setattr("medmcp_cohort.engine.review.MIN_REVIEW_AGE_S", 0.0)
+    done = confirm_selection(files.csv, user_reply="«ja, so übernehmen»")
+    record = json.loads(Path(done["provenance_path"]).read_text(encoding="utf-8"))
+    assert record["user_reply"] == "ja, so übernehmen"
