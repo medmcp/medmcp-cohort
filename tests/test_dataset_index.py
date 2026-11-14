@@ -226,12 +226,24 @@ def test_parse_date_is_tolerant(raw: str, iso: str) -> None:
     assert note == ""
 
 
-@pytest.mark.parametrize("raw", ["1900-01-01", "1899-10-16T15:21:02", "19250101"])
+@pytest.mark.parametrize(
+    "raw", ["1900-01-01", "1899-12-30T15:21:02", "00010101", "1970-01-01T00:00:00"]
+)
 def test_placeholder_dates_are_rejected(raw: str) -> None:
-    """De-identification placeholders are not dates."""
+    """The values de-identification tools write instead of a date are not dates."""
     parsed, note = parse_date(raw)
     assert parsed is None
     assert "placeholder" in note
+
+
+@pytest.mark.parametrize(
+    ("raw", "iso"), [("1899-10-16T15:21:02", "1899-10-16"), ("19250101", "1925-01-01")]
+)
+def test_other_early_dates_are_parsed(raw: str, iso: str) -> None:
+    """Early dates that are not a placeholder value are read; the dataset decides."""
+    parsed, note = parse_date(raw)
+    assert parsed is not None and parsed.isoformat() == iso
+    assert note == ""
 
 
 def test_unreadable_and_missing_dates() -> None:

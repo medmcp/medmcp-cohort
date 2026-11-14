@@ -45,10 +45,26 @@ def test_session_label_times(label: str, unit: str, amount: float | None, repeat
     assert (found.unit, found.amount, found.repeat) == (unit, amount, repeat)
 
 
-@pytest.mark.parametrize("label", ["ses-01", "2020-01-01", "tp1", "preop", "w2", "T1"])
+@pytest.mark.parametrize("label", ["ses-01", "2020-01-01", "tp1", "prediction", "w2", "T1"])
 def test_labels_without_a_time(label: str) -> None:
     """Plain numbers, dates and words name no label time."""
     assert session_label_time(label) is None
+
+
+@pytest.mark.parametrize(
+    "labels",
+    [
+        ["screening", "ses-pre", "intra", "ses-post", "followup1", "fu-2"],
+        ["preop", "post-op"],
+        ["pre_treatment", "posttreatment", "followup"],
+    ],
+)
+def test_treatment_phases_order_undated_sessions(labels: list[str]) -> None:
+    """Order is screening, pre, intra, post, then numbered follow-ups; no dates needed."""
+    times = [session_label_time(label) for label in labels]
+    assert all(time is not None and time.amount is None for time in times)
+    orders = [time.order for time in times if time is not None]
+    assert orders == sorted(orders) and len(set(orders)) == len(orders)
 
 
 def _lumiere_like(root: Path, weeks: dict[str, list[str]]) -> Path:

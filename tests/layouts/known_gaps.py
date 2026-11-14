@@ -11,18 +11,8 @@ from __future__ import annotations
 
 from typing import Final
 
-_DATE_FOLDER = (
-    "_SESSION_DIR / _LABEL_DATE only know YYYYMMDD and YYYY-MM-DD (optionally after a "
-    "ses-/visit- prefix in BIDS): the visit folder is not a session, so every visit "
-    "collapses into session '1' and has no date"
-)
-
 KNOWN_GAPS: Final[dict[tuple[str, str], str]] = {
     # ---- PACS DICOM ---------------------------------------------------------
-    ("dicom_no_study_date", "dates"): (
-        "_dicom_row reads StudyDate, AcquisitionDate, AcquisitionDateTime, SeriesDate but "
-        "not ContentDate"
-    ),
     ("dicom_vendor_siemens", "labels"): (
         "MOSAIC: n_slices is the number of files (volumes); NumberOfImagesInMosaic "
         "(0019,100A) / ImageType MOSAIC is not read"
@@ -57,40 +47,7 @@ KNOWN_GAPS: Final[dict[tuple[str, str], str]] = {
     ),
     ("bids_sourcedata", "sessions"): "sourcedata DICOMs add dated sessions of their own",
     # ---- Nested NIfTI -------------------------------------------------------
-    ("nifti_flat_v_number", "sessions"): (
-        "_SESSION_IN_NAME knows study/ses/session/tp/timepoint/visit/week, not V1/V2"
-    ),
-    ("nifti_flat_v_number", "order"): "all visits collapse into one session",
     # ---- Longitudinal -------------------------------------------------------
-    **{
-        (variant, aspect): _DATE_FOLDER
-        for variant in (
-            "long_dates_german",
-            "long_dates_underscore",
-            "long_dates_with_text",
-            "long_dates_ses_prefix",
-        )
-        for aspect in ("sessions", "dates", "order")
-    },
-    ("long_dates_german_coded_subjects", "subjects"): (
-        "neither MSB-0231 (_SUBJECT_DIR prefixes) nor 15.01.2021 (_SESSION_DIR) is "
-        "recognised, so the visit folder becomes the subject and _assign_collections "
-        "prefixes it: every visit is a separate person"
-    ),
-    ("long_dates_german_coded_subjects", "dates"): _DATE_FOLDER,
-    ("long_dates_german_coded_subjects", "order"): _DATE_FOLDER,
-    ("long_shifted_early", "dates"): (
-        "parse_date rejects every year <= 1925 as a placeholder (_PLACEHOLDER_YEAR), "
-        "including real dates shifted into the 1910s"
-    ),
-    ("long_shifted_early", "order"): (
-        "with the dates rejected, DICOM sessions fall back to StudyInstanceUID labels and "
-        "are ordered by UID"
-    ),
-    ("long_shifted_early", "findings"): "placeholder_date reported for distinct shifted dates",
-    ("long_pre_post", "order"): (
-        "undated sessions are ordered by natural sort of the label; 'post' < 'pre'"
-    ),
     # ---- Faults -------------------------------------------------------------
     ("fault_zero_byte", "reported"): (
         "_is_dicom_candidate silently skips extension-less files without 'DICM'"
