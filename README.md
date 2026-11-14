@@ -84,7 +84,8 @@ place of the index path. `.medmcp/` and other hidden folders are never indexed.
 
 **Columns of `series_index.csv`** (stable names): `dataset`, `collection`, `subject_id`,
 `session_id`, `session_date`, `session_index`, `days_since_first_session`,
-`study_uid`, `study_description`, `series_uid`, `series_number`, `acquisition_time` (`HH:MM:SS`), `path`, `input_kind`
+`days_basis` (`date`, or `label_weeks` / `label_days` / `label_months` / `label_years` when the days
+come from a session label such as `week-012` rather than from dates; empty without days), `study_uid`, `study_description`, `series_uid`, `series_number`, `acquisition_time` (`HH:MM:SS`), `path`, `input_kind`
 (dicom\|nifti\|bids), `modality`, `body_part`, `series_description`, `sequence`,
 `sequence_evidence`, `sequence_confidence` (high\|medium\|low), `contrast`
 (yes\|no\|unknown), `contrast_evidence`, `plane`
@@ -122,10 +123,11 @@ change):
 | `n_tables`, `tables`, `tables_path` | Tabular files found; up to 8 of them as `{path, n_rows, n_columns, subject_columns, date_columns, time_columns, session_columns}` (those with date or time columns first); path of `tables.csv` or null. |
 | `n_series_with_problems`, `n_problems`, `problems`, `problem_examples` | Series with a note; dataset-level problems in total, per kind, and up to three example paths per kind. |
 
-`schema_version` is 4: version 2 added `collection`, `object_kind` and the plane
+`schema_version` is 6: version 2 added `collection`, `object_kind` and the plane
 value `mixed`; version 3 added the raw header fields for `check_dataset`; version
-4 added `acquisition_time` and `extent_mm` (an index of version 3 still loads,
-with the columns empty). An index of an older version is refused with a request to re-run
+4 added `acquisition_time` and `extent_mm`, version 5 `study_description` and
+`n_frames`, version 6 `days_basis` (an index of version 3 to 5 still loads, with
+the newer columns empty). An index of an older version is refused with a request to re-run
 `index_dataset`.
 
 **Localizers and derived series.** A series is a localizer by its name (scout,
@@ -135,7 +137,33 @@ stack of at most 5 slices spaced at least twice their thickness apart (Hitachi
 never make a localizer (angled multi-block axial spine stacks are diagnostic).
 A series is derived by ImageType (`DERIVED`, `SECONDARY`, `MPR`, `REFORMATTED`,
 `MIP`, `PROJECTION IMAGE`, subtraction) or by a description naming `MPR`, `MIP`,
-a reformat or `Processed_CaPTk`.
+a reformat or `Processed_CaPTk`. Exception: `ORIGINAL\PRIMARY\MPR` with no other
+derived ImageType value, no reformat word in the description and regular slices
+(one orientation, even spacing, no missing instances) is an acquisition — Siemens
+3D sequences reconstructed in their acquisition plane (every ReMIND MR series) —
+not a reformat; `MPR cor` or `Reformatted` (vs-bids) stays derived.
+
+**Sessions without dates.** A subject without any date whose session labels name
+a time is ordered by it: `week-012`, `week-000-2` (second scan of week 0),
+`day-30`, `month-06` / `M06` / `6months`, `year-1`, `baseline`, `followup1` /
+`fu-2`. A unit gives `days_since_first_session` (week = 7, month = 30.44 =
+365.25 / 12, year = 365.25 days) with `days_basis` `label_weeks` etc.;
+`summarize_dataset` then reports intervals marked as derived from labels
+(`interval_basis`, `interval_in_label_unit_*`, `followup_in_label_unit`), never
+as dates. Order-only labels (`baseline`, `followup1`) give an order, no days.
+
+**DICOM subjects and visits.** The subject is the PatientID (else PatientName);
+with neither, nothing links a study to another, so each study is its own
+subject `study-<StudyInstanceUID>`. A visit is a study date (else the
+StudyInstanceUID); same-date studies stay one visit unless their descriptions
+name different timepoints with non-interleaving scan times, or their MR series
+come from scanners of different manufacturers.
+
+**Sequences from the header alone.** When no name rule matches: ImageType
+`ADC` / `DIFFUSION` / `PERFUSION`, a DiffusionBValue above 0 (DWI), ImageType
+`FIELDMAP` (field map), and an EPI time series (ScanningSequence `EP` or
+ImageType `EPI`, 2+ volumes, TE < 50 ms, TR ≥ 500 ms, no diffusion: `bold`);
+then spin-echo TR/TE/TI ranges. These labels have `low` confidence.
 
 **Collections.** When subjects sit under different branches of the indexed
 folder, the branch above the subject folder is the `collection`, and
@@ -158,7 +186,10 @@ through-plane extent; a pick under 60 % is flagged) → `prefer_3d` →
 all rules, a file name contradicting the header, or a pick whose contrast is
 unknown is `needs_decision`, never a silent pick. A bare role next to the same
 sequence with contrast means the other state (`["T1", "T1+contrast"]` reads as
-`T1-contrast`, `T1+contrast`). `confirm_selection` writes the roll-out manifest
+`T1-contrast`, `T1+contrast`). A role may name alternatives — `"T2|STIR"`,
+`"T2 or STIR"` or `["T2", "STIR"]` — one series per session chosen among both by
+the same rules; its label (and the confirmed manifest's `sequence` and `role`)
+is `T2|STIR`, which the core binds as one role. `confirm_selection` writes the roll-out manifest
 with the role in the `sequence` / `contrast` / `plane` columns the core matches
 (the index's own labels kept as `index_sequence`, `index_contrast`,
 `index_plane`) and refuses while a decision is open.
