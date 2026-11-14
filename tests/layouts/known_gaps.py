@@ -16,7 +16,6 @@ _DATE_FOLDER = (
     "ses-/visit- prefix in BIDS): the visit folder is not a session, so every visit "
     "collapses into session '1' and has no date"
 )
-_RELATIVE = "_SESSION_DIR has no 'day' word: day0/day7/... are not sessions and collapse into one"
 
 KNOWN_GAPS: Final[dict[tuple[str, str], str]] = {
     # ---- PACS DICOM ---------------------------------------------------------
@@ -62,17 +61,6 @@ KNOWN_GAPS: Final[dict[tuple[str, str], str]] = {
         "_SESSION_IN_NAME knows study/ses/session/tp/timepoint/visit/week, not V1/V2"
     ),
     ("nifti_flat_v_number", "order"): "all visits collapse into one session",
-    ("nifti_mixed_formats", "series"): (
-        "_walk only collects .nii/.nii.gz and DICOM; .mha and .nrrd images are invisible"
-    ),
-    ("nifti_masks", "labels"): (
-        "a file in masks/ is marked derived (_MASK_DIRS) but object_kind comes only from "
-        "the name rule, which does not split 'brainmask'"
-    ),
-    ("nifti_processed_copies", "labels"): (
-        "_PROCESSED_NAME lacks 'brain' (FSL BET output T1_brain); FLAIR_to_T1_warped is "
-        "named after the target T1 (first matching rule wins)"
-    ),
     # ---- Longitudinal -------------------------------------------------------
     **{
         (variant, aspect): _DATE_FOLDER
@@ -91,8 +79,6 @@ KNOWN_GAPS: Final[dict[tuple[str, str], str]] = {
     ),
     ("long_dates_german_coded_subjects", "dates"): _DATE_FOLDER,
     ("long_dates_german_coded_subjects", "order"): _DATE_FOLDER,
-    ("long_relative_days", "sessions"): _RELATIVE,
-    ("long_relative_days", "order"): _RELATIVE,
     ("long_shifted_early", "dates"): (
         "parse_date rejects every year <= 1925 as a placeholder (_PLACEHOLDER_YEAR), "
         "including real dates shifted into the 1910s"

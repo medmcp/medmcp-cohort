@@ -274,3 +274,30 @@ def test_relative_day_folders_are_ordered_sessions(tmp_path: Path) -> None:
     assert frame["session_id"].tolist() == ["day0", "day7", "day30"]
     assert frame["days_since_first_session"].tolist() == [0, 7, 30]
     assert set(frame["days_basis"]) == {"label_days"}
+
+
+def test_shifts_style_sequence_mask_and_annotator_folders(tmp_path: Path) -> None:
+    """Shifts MS: t1/, fg_mask/ and individual_annotators/annotator1/ hold one case each."""
+    root = tmp_path / "shifts" / "dev_in"
+    for case in ("6", "7"):
+        write_nifti(root / "t1" / f"{case}_T1_isovox.nii.gz")
+        write_nifti(root / "flair" / f"{case}_FLAIR_isovox.nii.gz")
+        write_nifti(root / "fg_mask" / f"{case}_isovox_fg_mask.nii.gz")
+        write_nifti(root / "individual_annotators" / "annotator1" / f"{case}_ann1_isovox.nii.gz")
+    frame = build_series_index(root).frame
+    assert sorted(set(frame["subject_id"])) == ["6", "7"]
+    case = where(frame, "subject_id", "6")
+    assert sorted(case["sequence"]) == ["FLAIR", "T1", "segmentation", "segmentation"]
+
+
+def test_archives_beside_images_are_only_a_note(tmp_path: Path) -> None:
+    """A raw download kept next to the extracted images is an info finding, not a warning."""
+    root = tmp_path / "data"
+    write_nifti(root / "P01" / "T1.nii.gz")
+    (root / "download.zip").write_bytes(b"PK\x05\x06" + b"\x00" * 18)
+    result = index_dataset(root, output_dir=tmp_path / "out")
+    assert result["n_series"] == 1 and result["n_archives"] == 1
+    check = check_dataset(Path(result["index_path"]), output_dir=tmp_path / "out")
+    findings = pd.read_csv(check["discrepancies_path"])
+    archive = findings[findings["kind"] == "archive_not_indexed"]
+    assert archive["severity"].tolist() == ["info"]
