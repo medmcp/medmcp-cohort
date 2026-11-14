@@ -1007,13 +1007,14 @@ def _walk(root: Path) -> _Walk:
                 )
         for entry in entries:
             path = Path(entry.path)
+            if entry.name.startswith("."):
+                # .medmcp (our own output), .git, .datalad ... are never data, and
+                # their mtime must not count: writing the index would make it newer.
+                continue
             try:
                 is_dir = entry.is_dir(follow_symlinks=False)
                 found.newest = max(found.newest, entry.stat(follow_symlinks=False).st_mtime)
             except OSError:
-                continue
-            if entry.name.startswith("."):
-                # .medmcp (our own output), .git, .datalad ... are never data.
                 continue
             if not is_dir and entry.is_symlink():
                 linked = _folder_symlink(path, folder)
