@@ -9,6 +9,37 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- Stale-index detection: `dataset_summary.json` records a hash of the indexing
+  code (`engine`) and the folder's file count and newest modification time
+  (`fingerprint`); every tool that reads the index refuses a stale one (other
+  rules, files added, removed or changed) and names the `index_dataset` call
+  that rebuilds it, instead of answering from it (rehearsal D2: 3,774 subjects
+  for LUMIERE's 91). Schema 7.
+- `confirm_selection(user_reply=...)`: the user's reply to the review, verbatim,
+  is required and recorded; notes written about the user ("User approved
+  selection as is", "Automatic confirmation", "confirmed via chat on <date>"),
+  placeholders, text copied from the review and calls within 20 s of the review
+  (the same turn) are refused. The review's display rules end the turn.
+- `review_selection` rules v3: `requested_kernel` (CT roles such as `"CT@axial
+  soft-tissue"` keep soft-tissue reconstructions over lung / bone / sharp ones;
+  without a kernel, differing kernels need a decision); a pick covering under
+  80 % of the widest candidate needs a decision; b0 and high-b series of one
+  diffusion protocol (`..._B0` / `..._B1500_BW1672`) are complementary; a
+  `T2@axial` session holding only a 3D series in another plane is
+  `needs_decision` ("needs reslice"), and series the selection filtered out are
+  named in missing rows.
+- `check_dataset`: `duplicate_series` now means one acquisition stored more than
+  once (same SeriesNumber and AcquisitionTime under several UIDs, often in
+  parallel studies, sometimes renamed), one finding per acquisition, localizers
+  included; repeats with another series number or time are `repeated_series`
+  (info). The result lists both per session (`stored_twice`,
+  `repeated_acquisitions`). CMB-MML: 5 sessions / 60 acquisitions, as the
+  ground truth.
+- `query_index`: counts of series, sessions and subjects by any index column,
+  filtered and grouped, so "how many X per Y" needs no script.
+- `select_series` flow steps name the subjects they removed
+  (`subjects_removed_ids`); the display rules ask to name drop-outs.
+
 - `select_series` criteria `description` and `study_description`: match the
   series description and the visit (study description, or the session label
   where there is none) by case-insensitive substrings or `re:` regular
@@ -124,6 +155,22 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `mixed_matrix`, `invalid_scaling`, `empty_file`, `symlink_loop` (warnings),
   `text_encoding`, `raw_dicom`, `unrecognised_file`, `symlink_not_followed`
   (info). `unreadable_*` problems now give the error message, not only its type.
+
+### Changed
+
+- `summarize_dataset` lists `participants.tsv` / `*_sessions.tsv` columns such as
+  `months_time1_time2`, `days_*`, `*_interval*` or `age_at_*` (and dates in
+  `participants.tsv`) in `tables_that_may_hold_dates`; a plain `age` column
+  does not count.
+- A bare sequence next to the same sequence with a contrast state is the other
+  state in `summarize_dataset(require=...)` and `require_in_session`, as in
+  `review_selection`: LUMIERE `["T1", "T1+contrast", "T2", "FLAIR"]` gives T1 617
+  and all four 599 (was 637 and 603).
+- `summarize_dataset` on a multi-collection folder lists each collection's counts
+  in its display rules and asks for a per-collection answer.
+- Skills: never confirm in the same turn as the review; quote the user's reply;
+  name every dropped subject or session and why; answer per collection; re-request
+  a truncated result with a narrower call instead of parsing it by shell.
 
 ### Fixed
 
