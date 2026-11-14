@@ -1,4 +1,4 @@
-"""Index follow-ups: sessions timed by their labels, MPR acquisitions."""
+"""Index follow-ups: label-timed sessions, MPR acquisitions, EPI time series, blank IDs."""
 
 from __future__ import annotations
 
@@ -14,6 +14,7 @@ from medmcp_cohort.engine.dataset_index import (
     session_label_time,
 )
 from medmcp_cohort.engine.dataset_query import load_index, summarize_index
+from medmcp_cohort.engine.series_rules import AcquisitionParams, classify_sequence, header_class
 from tests.dataset_fixtures import where, write_nifti, write_series
 
 # --------------------------------------------------------------------------- #
@@ -179,3 +180,99 @@ def test_nifti_sidecar_mpr_follows_the_same_rule(tmp_path: Path) -> None:
     frame = build_series_index(tmp_path / "bids").frame
     derived = dict(zip(frame["bids_suffix"], frame["is_derived"], strict=True))
     assert derived == {"T1w": False, "T2w": True}
+
+
+# --------------------------------------------------------------------------- #
+# Sequences from header facts alone
+# --------------------------------------------------------------------------- #
+
+
+def _epi(**values: object) -> AcquisitionParams:
+    base: dict[str, object] = {
+        "tr_ms": 2000.0,
+        "te_ms": 30.0,
+        "scanning_sequence": "EP",
+        "image_type": ("ORIGINAL", "PRIMARY", "M", "ND", "MOSAIC"),
+        "n_volumes": 4,
+    }
+    base.update(values)
+    return AcquisitionParams(**base)  # type: ignore[arg-type]
+
+
+def test_header_rules() -> None:
+    """EPI time series, b-values and field maps are named; anything unclear is not."""
+    assert header_class(_epi()) == (
+        "bold",
+        "EPI time series: 4 volumes, TE=30 TR=2000, no diffusion",
+    )
+    assert header_class(_epi(scanning_sequence="GR", image_type=("ORIGINAL", "EPI"))) is not None
+    # One volume (a distortion reference), long TE (spin echo) or diffusion: not BOLD.
+    assert header_class(_epi(n_volumes=1)) is None
+    assert header_class(_epi(te_ms=60.0)) is None
+    assert header_class(_epi(image_type=("ORIGINAL", "DIFFUSION"))) is None
+    assert header_class(_epi(scanning_sequence="GR", image_type=())) is None
+    assert header_class(_epi(b_value=1000.0)) == ("DWI", "DiffusionBValue 1000")
+    assert header_class(AcquisitionParams(image_type=("ORIGINAL", "FIELDMAPHZ")))[0] == "fieldmap"  # type: ignore[index]
+
+
+def test_a_name_still_wins_over_the_header() -> None:
+    """Header rules only fill in when no name rule matched."""
+    named = classify_sequence([("description", "t1_mprage")], modality="MR", params=_epi())
+    assert named.label == "T1"
+    unnamed = classify_sequence([("description", "ax_asc_35sl")], modality="MR", params=_epi())
+    assert (unnamed.label, unnamed.confidence) == ("bold", "low")
+
+
+def test_mosaic_epi_series_is_bold(tmp_path: Path) -> None:
+    """A Siemens mosaic EPI series of several files (volumes) is a BOLD time series."""
+    root = tmp_path / "dicom"
+    write_series(
+        root / "epi",
+        patient="P1",
+        study_date="20200101",
+        description="ax_asc_35sl",
+        n=4,
+        ScanningSequence="EP",
+        RepetitionTime=3000.0,
+        EchoTime=30.0,
+        ImageType=["ORIGINAL", "PRIMARY", "M", "ND", "MOSAIC"],
+    )
+    frame = build_series_index(root).frame
+    assert frame["sequence"].tolist() == ["bold"]
+
+
+# --------------------------------------------------------------------------- #
+# Blank patient IDs and same-date studies from different scanners
+# --------------------------------------------------------------------------- #
+
+
+def test_blank_patient_id_makes_each_study_its_own_subject(tmp_path: Path) -> None:
+    """Without PatientID or PatientName nothing links two studies: two subjects, not one ''."""
+    root = tmp_path / "dicom"
+    write_series(root / "a", patient="", study_date="20080101", description="T1", study_uid="1.9.1")
+    write_series(root / "b", patient="", study_date="20180101", description="T1", study_uid="1.9.2")
+    frame = build_series_index(root).frame
+    assert sorted(frame["subject_id"]) == ["study-1.9.1", "study-1.9.2"]
+
+
+def test_same_date_studies_on_different_vendors_are_two_sessions(tmp_path: Path) -> None:
+    """dcm_qa 'DEV': a GE and a Siemens study on one date are two visits."""
+    root = tmp_path / "dicom"
+    common: dict[str, Any] = {"patient": "DEV", "study_date": "20180918"}
+    write_series(
+        root / "ge",
+        description="epi",
+        study_uid="1.8.1",
+        Manufacturer="GE MEDICAL SYSTEMS",
+        **common,
+    )
+    write_series(
+        root / "si", description="epi", study_uid="1.8.2", Manufacturer="SIEMENS", **common
+    )
+    write_series(
+        root / "si2", description="t1", study_uid="1.8.3", Manufacturer="SIEMENS", **common
+    )
+    frame = build_series_index(root).frame
+    per_session = frame.groupby("session_id")["study_uid"].nunique()
+    assert sorted(int(n) for n in per_session) == [1, 2]
+    assert "different manufacturers (ge, siemens)" in str(frame["problems"].iloc[0])

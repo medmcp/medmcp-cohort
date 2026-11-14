@@ -258,6 +258,8 @@ class AcquisitionParams:
         scanning_sequence: DICOM ScanningSequence (``SE``, ``GR``, ``IR``, ``EP``).
         image_type: DICOM ImageType values, upper-case.
         kernel: CT ConvolutionKernel, reported in the evidence only.
+        n_volumes: Repeated volumes of the series (a time series has 2+), if known.
+        b_value: Largest DiffusionBValue in the series, if recorded.
     """
 
     tr_ms: float | None = None
@@ -266,6 +268,8 @@ class AcquisitionParams:
     scanning_sequence: str = ""
     image_type: tuple[str, ...] = ()
     kernel: str = ""
+    n_volumes: int | None = None
+    b_value: float | None = None
 
 
 @dataclass(frozen=True)
@@ -331,6 +335,51 @@ def parameter_class(params: AcquisitionParams) -> tuple[str, str] | None:
         return "T1", f"{values} (short TR, short TE)"
     if te <= 50 and tr >= 1500 and ti is None:
         return "PD", f"{values} (long TR, short TE)"
+    return None
+
+
+#: Gradient-echo EPI time series (fMRI) have an echo time below this (ms) ...
+_BOLD_MAX_TE_MS: Final = 50.0
+#: ... and a repetition time of at least this (ms).
+_BOLD_MIN_TR_MS: Final = 500.0
+
+
+def header_class(params: AcquisitionParams) -> tuple[str, str] | None:
+    """Name a sequence from header facts that decide it without any name.
+
+    * A DiffusionBValue above 0 is diffusion-weighted.
+    * ImageType ``FIELDMAP`` / ``FIELDMAPHZ`` (Philips B0 maps) is a field map.
+    * An EPI series (ScanningSequence ``EP`` or ImageType ``EPI``) without
+      diffusion, repeated over 2+ volumes, with TE < 50 ms and TR >= 500 ms is
+      a BOLD time series: spin-echo and diffusion EPI have longer echo times,
+      and a single-volume EPI (a distortion reference) is left alone.
+
+    Args:
+        params: The acquisition parameters of the series.
+
+    Returns:
+        ``(label, reason)`` or None when the header does not decide it.
+    """
+    image_type = {value.upper() for value in params.image_type}
+    if params.b_value is not None and params.b_value > 0:
+        return "DWI", f"DiffusionBValue {_fmt(params.b_value)}"
+    if image_type & {"FIELDMAP", "FIELDMAPHZ"}:
+        return "fieldmap", "ImageType FIELDMAP"
+    epi = "EP" in params.scanning_sequence.upper().split("\\") or "EPI" in image_type
+    if (
+        epi
+        and "DIFFUSION" not in image_type
+        and params.n_volumes is not None
+        and params.n_volumes >= 2
+        and params.te_ms is not None
+        and params.te_ms < _BOLD_MAX_TE_MS
+        and params.tr_ms is not None
+        and params.tr_ms >= _BOLD_MIN_TR_MS
+    ):
+        return "bold", (
+            f"EPI time series: {params.n_volumes} volumes, TE={_fmt(params.te_ms)} "
+            f"TR={_fmt(params.tr_ms)}, no diffusion"
+        )
     return None
 
 
@@ -497,6 +546,9 @@ def classify_sequence(
             return SequenceLabel("DWI", "ImageType contains DIFFUSION", "medium")
         if "PERFUSION" in image_type:
             return SequenceLabel("perfusion", "ImageType contains PERFUSION", "medium")
+        header = header_class(params)
+        if header is not None:
+            return SequenceLabel(header[0], f"header only: {header[1]}; no name matched", "low")
         guess = parameter_class(params)
         if guess is not None:
             return SequenceLabel(guess[0], f"parameters only: {guess[1]}; no name matched", "low")
