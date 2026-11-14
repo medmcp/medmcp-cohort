@@ -1,0 +1,372 @@
+"""Tools: review a series selection per role, then confirm it for the roll-out."""
+
+from __future__ import annotations
+
+from pathlib import Path
+from typing import TYPE_CHECKING, Literal, NotRequired, TypedDict
+
+if TYPE_CHECKING:
+    import pandas as pd
+
+_MAX_TABLE_ROWS = 20
+_MAX_LISTED = 30
+_MAX_REASON_CHARS = 220
+
+RuleName = Literal[
+    "drop_localizers_derived",
+    "requested_plane",
+    "same_region",
+    "prefer_3d",
+    "thinnest_slices",
+    "highest_inplane_resolution",
+    "latest_series",
+]
+
+
+class ReviewRowBrief(TypedDict):
+    """One row that needs the person's decision.
+
+    Attributes:
+        subject_id: Subject.
+        session_id: Session.
+        collection: Collection, when the folder holds several (else empty).
+        role: The role (canonical label).
+        reason: Why the rules did not pick one series.
+        options: The candidate series: number, UID, path and description.
+    """
+
+    subject_id: str
+    session_id: str
+    collection: str
+    role: str
+    reason: str
+    options: list[str]
+
+
+class ReviewSelectionResult(TypedDict):
+    """Result of reviewing a selection per subject, session and role.
+
+    Attributes:
+        summary: One sentence with the counts, to be repeated to the user.
+        review_csv_path: The review table (one row per subject x session x role).
+        review_html_path: The same table as a page with the alternatives listed.
+        review_record_path: JSON record of the review (rules, hashes, candidates)
+            that ``confirm_selection`` reads.
+        manifest_path: The ``select_series`` manifest that was reviewed.
+        roles: The roles as the roll-out binds them (canonical labels).
+        role_notes: How a written role was read, e.g. ``'T1' read as T1-contrast``.
+        rule_version: Version of the rule set.
+        rule_order: The rules in the order applied.
+        n_subject_sessions: Subject-sessions in the manifest.
+        counts: Review rows per status (ok, only_derived, needs_decision,
+            multiple_stations, missing).
+        counts_by_role: The same, per role.
+        needs_decision: The needs_decision and multiple_stations rows the person
+            must decide (truncated).
+        session_note: How the index groups series into sessions.
+        review_table_markdown: The first rows of the table (rows to decide first).
+        _render: Mandatory display instructions for this result.
+    """
+
+    summary: str
+    review_csv_path: str
+    review_html_path: str
+    review_record_path: str
+    manifest_path: str
+    roles: list[str]
+    role_notes: list[str]
+    rule_version: str
+    rule_order: list[str]
+    n_subject_sessions: int
+    counts: dict[str, int]
+    counts_by_role: dict[str, dict[str, int]]
+    needs_decision: list[ReviewRowBrief]
+    session_note: str
+    review_table_markdown: str
+    _render: str
+
+
+def _short(text: str, limit: int = _MAX_REASON_CHARS) -> str:
+    return text if len(text) <= limit else text[: limit - 1] + "…"
+
+
+def review_selection(
+    manifest_path: Path,
+    roles: list[str],
+    prefer: list[RuleName] | None = None,
+    output_dir: Path | None = None,
+) -> ReviewSelectionResult:
+    """Use this after select_series and before rolling a multi-input pipeline out.
+
+    A pipeline that reads several series per session (a T1, a T1 with contrast,
+    a FLAIR) needs exactly one series per input; a session often has two T1s
+    (a repeat, a reformat, a second plane). This builds the table that picks one
+    series per subject x session x role by a fixed order of named rules
+    (``drop_localizers_derived`` -> ``requested_plane`` -> ``identical_copies``
+    -> ``complementary_series`` -> ``same_station`` -> ``full_coverage`` ->
+    ``prefer_3d`` -> ``thinnest_slices`` -> ``highest_inplane_resolution`` ->
+    ``latest_series``) and writes why in words. Statuses: ``ok``;
+    ``only_derived`` (only a reformat or processed copy exists; pickable,
+    flagged); ``needs_decision`` (a tie, complementary series such as AP/PA
+    pairs, a file name contradicting the header, or a pick whose contrast is
+    unknown); ``multiple_stations`` (series of different body stations, e.g.
+    C/T/L spine: not alternatives); ``missing``. Identical copies of one
+    acquisition count once. Nothing is rolled out: ``confirm_selection`` turns
+    the reviewed table into the roll-out manifest.
+
+    Args:
+        manifest_path: The ``selection_path`` of ``select_series``
+            (``<name>_series.csv``).
+        roles: The pipeline's inputs, e.g. ``["T1", "T1+contrast", "FLAIR"]``
+            (``+contrast`` / ``-contrast`` after the sequence, ``@plane`` for one
+            plane, e.g. ``"T2@sagittal"``). A bare ``T1`` next to
+            ``T1+contrast`` means the unenhanced T1.
+        prefer: Optional; leave it out. The rule names in the order to apply
+            them; rules left out are not applied.
+        output_dir: Optional; leave it out. Folder for the review files, by
+            default next to the manifest.
+
+    Returns:
+        A :class:`ReviewSelectionResult` with the counts per status, the rows
+        that need a decision and the paths of the CSV, HTML and record.
+
+    Raises:
+        FileNotFoundError: If the manifest does not exist.
+        ValueError: On an unknown sequence, plane or rule, or overlapping roles.
+    """
+    # Imported here, not at module scope: this pulls in pandas, and importing it
+    # eagerly would slow every startup handshake.
+    from medmcp_cohort.engine.dataset_query import markdown_table
+    from medmcp_cohort.engine.review import SESSION_NOTE, UNRESOLVED, run_review, series_name
+
+    review, files, record = run_review(
+        Path(manifest_path), roles, prefer=list(prefer) if prefer else None, output_dir=output_dir
+    )
+    counts = review.counts()
+    units = {row.unit for row in review.rows}
+    pending = [row for row in review.rows if row.status in UNRESOLVED]
+    briefs = [
+        ReviewRowBrief(
+            subject_id=row.unit[1],
+            session_id=row.unit[2],
+            collection=row.unit[0],
+            role=row.role,
+            reason=_short(row.reason, 400),
+            options=[
+                " ".join(
+                    part
+                    for part in (
+                        f"#{c['series_number']}" if c["series_number"] else "",
+                        f"uid {c['series_uid']}" if c["series_uid"] else "",
+                        series_name(c),
+                        f"({c['plane']}, {c['dimension']}, {c['slice_thickness_mm'] or '?'} mm, "
+                        f"contrast {c['contrast']})",
+                    )
+                    if part
+                )
+                for c in row.candidates
+            ],
+        )
+        for row in pending[:_MAX_LISTED]
+    ]
+    table = files.frame.copy()
+    rank = {"needs_decision": 0, "multiple_stations": 0, "only_derived": 1, "missing": 2, "ok": 3}
+    table["_rank"] = [rank[str(status)] for status in table["status"]]
+    table = table.sort_values("_rank", kind="stable")
+    table["chosen"] = [
+        "" if not description and not number else f"#{number} {description}".strip()
+        for number, description in zip(
+            table["chosen_series_number"], table["chosen_description"], strict=True
+        )
+    ]
+    table["reason"] = table["reason"].map(_short)
+    shown: pd.DataFrame = table[  # pyright: ignore[reportAssignmentType]
+        ["subject_id", "session_id", "role", "status", "chosen", "n_candidates", "reason"]
+    ]
+    sentence = (
+        f"Reviewed {len(units)} subject-sessions x {len(review.roles)} roles "
+        f"({', '.join(r.label for r in review.roles)}): {counts['ok']} ok, "
+        f"{counts['only_derived']} only derived (pickable, flagged), "
+        f"{counts['needs_decision']} need a decision, "
+        f"{counts['multiple_stations']} with several stations, {counts['missing']} missing."
+    )
+    notes = [role.note for role in review.roles if role.note]
+    return ReviewSelectionResult(
+        summary=sentence,
+        review_csv_path=str(files.csv.resolve()),
+        review_html_path=str(files.html.resolve()),
+        review_record_path=str(files.record.resolve()),
+        manifest_path=str(Path(manifest_path).resolve()),
+        roles=[role.label for role in review.roles],
+        role_notes=notes,
+        rule_version=str(record["rule_version"]),
+        rule_order=review.rule_order,
+        n_subject_sessions=len(units),
+        counts=counts,
+        counts_by_role=review.counts_by_role(),
+        needs_decision=briefs,
+        session_note=SESSION_NOTE,
+        review_table_markdown=markdown_table(shown, _MAX_TABLE_ROWS),
+        _render=(
+            "DISPLAY RULES — follow exactly. Do not open the CSV, use the shell or write a "
+            "script.\n"
+            f"SAY THIS SENTENCE: {sentence}\n"
+            + (f"Say how the roles were read: {' '.join(notes)}\n" if notes else "")
+            + "Show review_table_markdown as it is (rows to decide first) and give "
+            "review_html_path for the full table with every alternative. Say session_note "
+            "in one sentence.\n"
+            "For each row in needs_decision (needs_decision and multiple_stations), say why "
+            "in one line and list its options; ask the user to pick one series (number, UID "
+            "or path) or 'exclude' for that subject-session. For multiple_stations add that "
+            "a pipeline reading one series per run can take every station from the "
+            "select_series manifest instead.\n"
+            "If only_derived is not 0, say that those picks are reformats or processed "
+            "copies (nothing original exists) and ask whether that is acceptable; exclude "
+            "them by override if not.\n"
+            "Say that missing rows (no series for a role) leave that subject-session out of "
+            "the roll-out unless the user picks a series for them.\n"
+            "NEXT ACTION: ask the user to confirm the table or override rows, then call "
+            "confirm_selection(review_path=<review_csv_path>, overrides=[...], note=...). "
+            "NEVER start a roll-out from the select_series manifest or from this review, and "
+            "never while a needs_decision or multiple_stations row is unresolved."
+        ),
+    )
+
+
+class SelectionOverride(TypedDict):
+    """The person's decision for one review row.
+
+    Attributes:
+        subject_id: Subject of the row.
+        session_id: Session of the row; may be left out when the subject has one
+            session (for ``exclude``: every session of the subject).
+        role: The role, as in the review (``"T1+contrast"``).
+        series: The series to use (series number, series UID or path of that
+            session), or ``"exclude"`` to leave the subject-session out.
+        collection: Collection of the row, when the folder holds several.
+    """
+
+    subject_id: str
+    session_id: NotRequired[str]
+    role: str
+    series: str
+    collection: NotRequired[str]
+
+
+class ConfirmSelectionResult(TypedDict):
+    """The confirmed roll-out manifest and its provenance record.
+
+    Attributes:
+        summary: One sentence with the counts, to be repeated to the user.
+        confirmed_path: Manifest for the roll-out: exactly one row per role per
+            subject-session, in the ``select_series`` manifest layout plus the
+            columns ``role``, ``decided_by`` and the index's own labels.
+        provenance_path: JSON record: SHA-256 of this manifest, the source
+            manifest and the index, the rule version and order, every automatic
+            decision with its reason, every override with its time, the note and
+            the counts. ``flow_diagram`` reads its exclusions.
+        confirmed_sha256: SHA-256 of ``confirmed_path``.
+        roles: The role labels to assign to the pipeline's inputs.
+        n_subject_sessions_confirmed: Subject-sessions in the manifest.
+        n_subject_sessions_excluded: Subject-sessions left out (missing role or
+            excluded by override).
+        n_series: Rows of the manifest.
+        n_overrides: Overrides applied.
+        excluded: The left-out subject-sessions with the reason (truncated).
+        warnings: Confirmed series whose path also holds other series.
+        _render: Mandatory display instructions for this result.
+    """
+
+    summary: str
+    confirmed_path: str
+    provenance_path: str
+    confirmed_sha256: str
+    roles: list[str]
+    n_subject_sessions_confirmed: int
+    n_subject_sessions_excluded: int
+    n_series: int
+    n_overrides: int
+    excluded: list[dict[str, str]]
+    warnings: list[str]
+    _render: str
+
+
+def confirm_selection(
+    review_path: Path,
+    overrides: list[SelectionOverride] | None = None,
+    note: str = "",
+) -> ConfirmSelectionResult:
+    """Use this when the user has confirmed (or corrected) the review_selection table.
+
+    Applies the user's overrides (pick another series, or ``"exclude"`` a
+    subject-session) to the review and writes the roll-out manifest: exactly one
+    series per role per subject-session, which the roll-out binds by role
+    without guessing. Refuses while any ``needs_decision`` or
+    ``multiple_stations`` row has no override, and lists those rows;
+    ``only_derived`` picks pass, flagged in the record. Subject-sessions with a
+    missing role are left out and recorded with the reason. Every call starts
+    from the review as written, so pass all overrides each time.
+
+    Args:
+        review_path: The ``review_csv_path`` of ``review_selection``.
+        overrides: The user's decisions, e.g. ``[{"subject_id": "P01",
+            "session_id": "2020-01-03", "role": "T1", "series": "7"},
+            {"subject_id": "P02", "role": "FLAIR", "series": "exclude"}]``.
+        note: Who confirmed and anything worth recording (kept in the record).
+
+    Returns:
+        A :class:`ConfirmSelectionResult` with the manifest, its SHA-256 and the
+        provenance record.
+
+    Raises:
+        ValueError: If a row to decide is unresolved (the rows are listed),
+            an override matches no row or series, or the review or manifest
+            changed since the review.
+    """
+    from medmcp_cohort.engine.review import confirm_review
+
+    confirmation = confirm_review(
+        Path(review_path), [dict(item) for item in overrides or []], note=note
+    )
+    record = confirmation.record
+    counts = record["counts"]
+    roles = list(record["core_role_labels"])
+    excluded = [
+        {
+            "subject_id": str(item["subject_id"]),
+            "session_id": str(item["session_id"]),
+            "reason": str(item["reason"]),
+        }
+        for item in record["excluded"][:_MAX_LISTED]
+    ]
+    sentence = (
+        f"Confirmed {counts['subject_sessions_confirmed']} of "
+        f"{counts['subject_sessions_reviewed']} subject-sessions "
+        f"({counts['series_confirmed']} series, one per role: {', '.join(roles)}); "
+        f"{counts['subject_sessions_excluded']} left out; "
+        f"{counts['overrides_applied']} override(s) applied."
+    )
+    return ConfirmSelectionResult(
+        summary=sentence,
+        confirmed_path=str(confirmation.csv.resolve()),
+        provenance_path=str(confirmation.record_path.resolve()),
+        confirmed_sha256=str(record["confirmed_csv"]["sha256"]),
+        roles=roles,
+        n_subject_sessions_confirmed=int(counts["subject_sessions_confirmed"]),
+        n_subject_sessions_excluded=int(counts["subject_sessions_excluded"]),
+        n_series=int(counts["series_confirmed"]),
+        n_overrides=int(counts["overrides_applied"]),
+        excluded=excluded,
+        warnings=list(record["warnings"])[:_MAX_LISTED],
+        _render=(
+            "DISPLAY RULES — follow exactly.\n"
+            f"SAY THIS SENTENCE: {sentence}\n"
+            "If warnings is not empty, repeat each warning before any roll-out.\n"
+            "List the left-out subject-sessions (excluded) with their reason when there "
+            "are any, and give provenance_path as the record of what was decided.\n"
+            "NEXT ACTION: roll the pipeline out over confirmed_path (not the select_series "
+            f"manifest), assigning each input one of these roles: {', '.join(roles)}. "
+            'For the flow diagram, add {"kind": "confirmed", "path": <provenance_path>} '
+            "after the selection."
+        ),
+    )

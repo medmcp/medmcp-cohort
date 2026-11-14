@@ -595,6 +595,8 @@ class SelectSeriesResult(TypedDict):
         n_low_confidence_selected: Selected series whose sequence label is
             low-confidence.
         selected_subjects: Subject ids with a selected series (truncated).
+        subjects_not_found: Ids of the ``subjects`` criterion that match no
+            subject of the index (case and a ``sub-`` prefix are ignored).
         selected_table_markdown: The selected series as a table, ready to show.
         _render: Mandatory display instructions for this result.
     """
@@ -614,6 +616,7 @@ class SelectSeriesResult(TypedDict):
     n_sessions_if_unknown_contrast_counted: int | None
     n_low_confidence_selected: int
     selected_subjects: list[str]
+    subjects_not_found: list[str]
     selected_table_markdown: str
     _render: str
 
@@ -664,6 +667,7 @@ def select_series(
     # eagerly would slow every startup handshake.
     import json
     import re
+    from datetime import UTC, datetime
 
     from medmcp_cohort.engine.dataset_query import (
         load_index,
@@ -671,6 +675,7 @@ def select_series(
         resolve_index_path,
         select_from_index,
     )
+    from medmcp_cohort.engine.review import sha256_file
 
     source = resolve_index_path(index_path)
     selection = select_from_index(load_index(source), dict(criteria))
@@ -686,6 +691,9 @@ def select_series(
         json.dumps(
             {
                 "index_path": str(source.resolve()),
+                # Lets review_selection tell whether the index changed since.
+                "index_sha256": sha256_file(source),
+                "created": datetime.now(tz=UTC).isoformat(timespec="seconds"),
                 "criteria": selection.criteria,
                 # The per-criterion counts, read back by flow_diagram.
                 "flow": selection.flow,
@@ -736,6 +744,7 @@ def select_series(
         n_sessions_if_unknown_contrast_counted=selection.n_sessions_if_unknown_contrast_counted,
         n_low_confidence_selected=int((selected["sequence_confidence"] == "low").sum()),
         selected_subjects=subjects[:_MAX_SUBJECTS],
+        subjects_not_found=selection.subjects_not_found,
         selected_table_markdown=markdown_table(
             cast("pd.DataFrame", selected[table_columns]), _MAX_TABLE_ROWS
         ),
@@ -755,8 +764,17 @@ def select_series(
             "value is unknown, not because it is known to differ. Offer to re-run with "
             "unknown_policy {'<field>': 'include'} if the user wants them.\n"
             "Mention n_low_confidence_selected when it is not 0.\n"
-            "NEXT ACTION: hand selection_path to the pipeline or batch step the user "
-            "asked for, or ask the user to confirm the selection."
+            + (
+                f"Say that these requested subjects are not in the index: "
+                f"{', '.join(selection.subjects_not_found)}.\n"
+                if selection.subjects_not_found
+                else ""
+            )
+            + "NEXT ACTION: for a pipeline that reads ONE series per run, hand "
+            "selection_path to the batch step. For a pipeline that reads SEVERAL series "
+            "per session (e.g. T1 + T1+contrast + FLAIR), call review_selection("
+            "manifest_path=<selection_path>, roles=[...]) first, then confirm_selection; "
+            "never roll out a multi-input pipeline from this manifest directly."
         ),
     )
 

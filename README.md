@@ -48,10 +48,12 @@ survival, imputation, plots — is a tool of
 | `index_dataset` | Walk a DICOM / NIfTI / BIDS folder (headers only) and write `series_index.csv`, one row per series, plus `dataset_summary.json`. |
 | `summarize_dataset` | From the index: sessions and dates per subject, availability table, intervals between sessions (first → second and all consecutive pairs, pandas statistics) with the tables as markdown, plane/scanner/modality tallies, missing required sequences. Names the clinical tables that may hold dates when the images have none. |
 | `select_series` | Filter the index by sequence, contrast, plane, modality, 3D, slice thickness, session, subjects, collection and same-session co-occurrence → manifest CSV + per-criterion counts. Reformats are selected by default; localizers, masks and non-image objects are held back and counted. |
+| `review_selection` | Before a roll-out of a pipeline that reads several series per session: one row per subject × session × role (e.g. `T1`, `T1+contrast`, `FLAIR`) with the series a fixed order of named rules picks and why, the alternatives, and a status — `ok`, `only_derived` (only a reformat / processed copy exists), `needs_decision` (tie, complementary AP/PA or b-value series, file name vs header conflict, unconfirmable contrast), `multiple_stations` (C/T/L-spine or body stations: not alternatives) or `missing` → `<name>_review.csv` + `.html` + `.json`. |
+| `confirm_selection` | Apply the user's overrides (a series, or `exclude`), refuse while a `needs_decision` / `multiple_stations` row is open, write `<name>_confirmed.csv` (exactly one series per role per subject-session, the layout the core's roll-out binds by role) and `<name>_confirmed.json` (provenance: SHA-256 of the manifest, source selection and index, rule version and order, every decision and override with time, note, counts). |
 | `check_dataset` | Find discrepancies from the index: names vs image headers, folder subject vs PatientID, session order and dates, sex/age across sessions, protocol outliers and drift, missing scans and sidecars, broken or duplicate series, NIfTI header vs sidecar → `discrepancies.csv` with severities. |
 | `ingest_table` | Read a CSV/TSV/XLSX (clinical scores, demographics) into an AnnData cohort; optional `session_col` for longitudinal data. |
 | `define_cohort` | Select a sub-cohort by inclusion/exclusion criteria (e.g. females 40–50) → filtered cohort + a CONSORT-style flow. |
-| `flow_diagram` | Participant flow diagram (CONSORT-style: main boxes down, exclusion boxes to the side) for CONSORT / STARD / STROBE / CLAIM, chained from the files the selection tools wrote: the `select_series` flow, exclusion lists (subject / session / series + reason, e.g. failed QC or failed segmentation), chosen `check_dataset` findings and a `define_cohort` flow. Counts per box in subjects, sessions and series, all computed from those files → PNG + SVG + PDF + `<name>_counts.csv` (per step and reason). |
+| `flow_diagram` | Participant flow diagram (CONSORT-style: main boxes down, exclusion boxes to the side) for CONSORT / STARD / STROBE / CLAIM, chained from the files the selection tools wrote: the `select_series` flow, the `confirm_selection` record (sessions left out at review, series not chosen for a role), exclusion lists (subject / session / series + reason, e.g. failed QC or failed segmentation), chosen `check_dataset` findings and a `define_cohort` flow. Counts per box in subjects, sessions and series, all computed from those files → PNG + SVG + PDF + `<name>_counts.csv` (per step and reason). |
 | `export_cohort` | Materialize a cohort as a directory: filtered clinical CSV + the matching imaging folders (id-resolved). The CSV alone is the hand-off to medmcp-stats. |
 | `extract_lesion_volume` | Voxel-spacing-aware lesion volume (mL) + lesion count from NIfTI masks; longitudinal via `session_pattern`. |
 | `merge_biomarkers` | Join a biomarker table onto the cohort by auto-resolved subject (and session) id; reports coverage + unmatched ids. |
@@ -74,13 +76,15 @@ medmcp-stats as `describe_table`, `table_one`, `regress`, `survival_analysis`
 
 `check_dataset` adds `discrepancies.csv` (see below). `summarize_dataset` adds `sessions.csv`, `availability.csv`,
 `session_intervals.csv`, `sessions_without_date.csv` and `missing_required.csv`; `select_series` adds
-`<name>_series.csv` and `<name>_criteria.json` (the criteria as applied and the
-per-criterion flow, which `flow_diagram` reads). Both accept the dataset folder in
+`<name>_series.csv` and `<name>_criteria.json` (the criteria as applied, the
+per-criterion flow, which `flow_diagram` reads, and the index's SHA-256);
+`review_selection` adds `<name>_review.csv/.html/.json` and `confirm_selection`
+`<name>_confirmed.csv/.json` next to them. Both accept the dataset folder in
 place of the index path. `.medmcp/` and other hidden folders are never indexed.
 
 **Columns of `series_index.csv`** (stable names): `dataset`, `collection`, `subject_id`,
 `session_id`, `session_date`, `session_index`, `days_since_first_session`,
-`study_uid`, `series_uid`, `series_number`, `path`, `input_kind`
+`study_uid`, `series_uid`, `series_number`, `acquisition_time` (`HH:MM:SS`), `path`, `input_kind`
 (dicom\|nifti\|bids), `modality`, `body_part`, `series_description`, `sequence`,
 `sequence_evidence`, `sequence_confidence` (high\|medium\|low), `contrast`
 (yes\|no\|unknown), `contrast_evidence`, `plane`
@@ -91,7 +95,8 @@ place of the index path. `.medmcp/` and other hidden folders are never indexed.
 then the raw header fields `check_dataset` compares — `bids_suffix`, `name_text` (file-name tokens of a
 non-BIDS NIfTI), `protocol_name`, `scanning_sequence`, `contrast_agent` (empty when the tag is absent,
 `(empty)` when present but blank), `header_patient_id`, `matrix`, `plane_nearest`, `n_orientations`,
-`instance_gaps`, `slice_spacing_spread_mm`, `center_mm` (stack centre `x;y;z` in mm), `header_issues`
+`instance_gaps`, `slice_spacing_spread_mm`, `center_mm` (stack centre `x;y;z` in mm), `extent_mm`
+(through-plane coverage: span of the slice positions plus one slice), `header_issues`
 (NIfTI vs sidecar, qform vs sform) — and `problems`.
 
 **Keys of `dataset_summary.json`** (stable; `schema_version` is bumped when they
@@ -116,9 +121,20 @@ change):
 | `n_tables`, `tables`, `tables_path` | Tabular files found; up to 8 of them as `{path, n_rows, n_columns, subject_columns, date_columns, time_columns, session_columns}` (those with date or time columns first); path of `tables.csv` or null. |
 | `n_series_with_problems`, `n_problems`, `problems`, `problem_examples` | Series with a note; dataset-level problems in total, per kind, and up to three example paths per kind. |
 
-`schema_version` is 3: version 2 added `collection`, `object_kind` and the plane
-value `mixed`; version 3 added the raw header fields for `check_dataset`. An
-index of an older version is refused with a request to re-run `index_dataset`.
+`schema_version` is 4: version 2 added `collection`, `object_kind` and the plane
+value `mixed`; version 3 added the raw header fields for `check_dataset`; version
+4 added `acquisition_time` and `extent_mm` (an index of version 3 still loads,
+with the columns empty). An index of an older version is refused with a request to re-run
+`index_dataset`.
+
+**Localizers and derived series.** A series is a localizer by its name (scout,
+survey, topogram, counting ...), by ImageType `LOCALIZER`, or when it is a 2D MR
+stack of at most 5 slices spaced at least twice their thickness apart (Hitachi
+`L-Spine_SAG` scanograms carry no localizer word). Several orientations alone
+never make a localizer (angled multi-block axial spine stacks are diagnostic).
+A series is derived by ImageType (`DERIVED`, `SECONDARY`, `MPR`, `REFORMATTED`,
+`MIP`, `PROJECTION IMAGE`, subtraction) or by a description naming `MPR`, `MIP`,
+a reformat or `Processed_CaPTk`.
 
 **Collections.** When subjects sit under different branches of the indexed
 folder, the branch above the subject folder is the `collection`, and
@@ -126,6 +142,25 @@ folder-named subjects carry it as a prefix (`longitudinal/raw/patient01`), so
 equally named subjects of two collections stay two people. DICOM subjects keep
 their PatientID. `summarize_dataset(collection=...)` and the `collection`
 criterion of `select_series` restrict to one of them.
+
+**Review and confirm before a multi-input roll-out.** A pipeline that reads
+several series per session needs exactly one per input; the core skips a
+session where a role is absent or present twice. `review_selection` applies,
+per subject × session × role, these named rules in order (configurable with
+`prefer`): `drop_localizers_derived` (derived kept, flagged `only_derived`,
+when nothing else exists) → `requested_plane` → `identical_copies` (one
+acquisition stored twice counts once) → `complementary_series` (AP/PA or
+b-value partners: `needs_decision`) → `same_station` (z-extents overlapping
+< 80 %: `multiple_stations`) → `full_coverage` (drop < 50 % of the largest
+through-plane extent; a pick under 60 % is flagged) → `prefer_3d` →
+`thinnest_slices` → `highest_inplane_resolution` → `latest_series`. A tie after
+all rules, a file name contradicting the header, or a pick whose contrast is
+unknown is `needs_decision`, never a silent pick. A bare role next to the same
+sequence with contrast means the other state (`["T1", "T1+contrast"]` reads as
+`T1-contrast`, `T1+contrast`). `confirm_selection` writes the roll-out manifest
+with the role in the `sequence` / `contrast` / `plane` columns the core matches
+(the index's own labels kept as `index_sequence`, `index_contrast`,
+`index_plane`) and refuses while a decision is open.
 
 **What `select_series` leaves out by default.** Localizers / scouts / topograms
 (`include_localizers`) and masks or non-image objects (`include_masks`).
@@ -205,7 +240,9 @@ How the labels are derived:
 index_dataset       folder/ ──────────────────▶ .medmcp/series_index.csv + dataset_summary.json
 summarize_dataset   index  ───────────────────▶ sessions, availability, intervals
 select_series       index + criteria ─────────▶ selection_series.csv (manifest)
-flow_diagram        selection + exclusions ───▶ flow_diagram.png/.svg/.pdf + counts CSV
+review_selection    manifest + roles ─────────▶ selection_review.csv/.html (one row per session x role)
+confirm_selection   review + overrides ───────▶ selection_confirmed.csv (roll-out) + .json (provenance)
+flow_diagram        selection + confirmed ────▶ flow_diagram.png/.svg/.pdf + counts CSV
 ```
 
 ```text

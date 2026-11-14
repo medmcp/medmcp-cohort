@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 from pathlib import Path
 from typing import cast, get_args
@@ -10,6 +11,7 @@ import numpy as np
 import pandas as pd
 import pydicom
 import pytest
+from pydicom.uid import generate_uid
 
 from medmcp_cohort.engine.dataset_index import INDEX_COLUMNS, build_series_index, parse_date
 from medmcp_cohort.engine.dataset_query import load_index
@@ -29,7 +31,9 @@ from medmcp_cohort.tools.dataset import (
 from tests.dataset_fixtures import (
     AXIAL,
     CORONAL,
+    MR_STORAGE,
     SAGITTAL,
+    base_dataset,
     bids_tree,
     by_file_name,
     dicom_tree,
@@ -119,7 +123,7 @@ def test_bids_suffix_wins_but_flags_contradicting_description() -> None:
 def test_parameters_only_is_low_confidence() -> None:
     """Without any name, TR/TE give a label that is never better than low."""
     label = classify_sequence(
-        [("description", "COUNTING")], params=AcquisitionParams(tr_ms=350, te_ms=14)
+        [("description", "SERIES SEVEN")], params=AcquisitionParams(tr_ms=350, te_ms=14)
     )
     assert (label.label, label.confidence) == ("T1", "low")
 
@@ -595,7 +599,7 @@ def test_index_dataset_writes_into_dot_medmcp_by_default(tmp_path: Path) -> None
         "tables_path",
     ):
         assert key in summary
-    assert summary["schema_version"] == 3
+    assert summary["schema_version"] == 4
     assert summary["object_kinds"] == {"image": 8, "mask": 1}
     assert (summary["collections"], summary["n_tables"]) == ({}, 0)
     assert summary["n_subjects"] == first["n_subjects"] == 3
@@ -1003,3 +1007,173 @@ async def test_tools_validate_over_mcp_without_optional_arguments(tmp_path: Path
     selected = await call("select_series", index_path=str(root), criteria={})
     assert selected["n_selected_series"] == 8
     assert selected["n_masks_held_back"] == 1
+
+
+# --------------------------------------------------------------------------- #
+# Hardening found while building review_selection
+# --------------------------------------------------------------------------- #
+
+
+def _index_rows(tmp_path: Path, rows: list[dict[str, object]]) -> Path:
+    path = tmp_path / "series_index.csv"
+    frame = pd.DataFrame(rows, columns=pd.Index(INDEX_COLUMNS)).fillna("")
+    frame.to_csv(path, index=False)
+    return path
+
+
+def _row(subject: str, sequence: str, **values: object) -> dict[str, object]:
+    row: dict[str, object] = dict.fromkeys(INDEX_COLUMNS, "")
+    row.update(
+        subject_id=subject,
+        session_id="ses-01",
+        session_index=1,
+        path=f"/d/{subject}/{sequence}/{len(values)}",
+        sequence=sequence,
+        contrast="unknown",
+        plane="axial",
+        modality="MR",
+        is_localizer=False,
+        is_derived=False,
+        object_kind="image",
+    )
+    row.update(values)
+    return row
+
+
+def test_select_series_sequence_unknown_by_name_is_a_match(tmp_path: Path) -> None:
+    """Bug: asking for sequence 'unknown' dropped those very series as unknown (0 left)."""
+    index = _index_rows(tmp_path, [_row("P01", "unknown"), _row("P01", "T1")])
+    picked = select_series(index, {"sequence": ["unknown"]}, output_dir=tmp_path)
+    assert picked["n_selected_series"] == 1
+    assert picked["dropped_as_unknown"] == {}
+    both = select_series(index, {"sequence": ["T1"]}, output_dir=tmp_path, name="t1")
+    assert both["dropped_as_unknown"] == {"sequence": 1}
+
+
+def test_select_series_subjects_ignore_case_and_bids_prefix(tmp_path: Path) -> None:
+    """Bug: subjects=['001'] silently matched nothing when the index says 'sub-001'."""
+    index = _index_rows(tmp_path, [_row("sub-001", "T1"), _row("sub-002", "T1")])
+    picked = select_series(index, {"subjects": ["001", "SUB-002", "003"]}, output_dir=tmp_path)
+    assert picked["n_selected_series"] == 2
+    assert picked["subjects_not_found"] == ["003"]
+    assert "003" in picked["_render"]
+
+
+def test_select_series_records_the_index_hash(tmp_path: Path) -> None:
+    """Select series records the index hash."""
+    index = _index_rows(tmp_path, [_row("P01", "T1")])
+    picked = select_series(index, {}, output_dir=tmp_path)
+    saved = json.loads(Path(picked["criteria_path"]).read_text())
+    assert saved["index_sha256"] == hashlib.sha256(index.read_bytes()).hexdigest()
+    assert "review_selection" in picked["_render"]
+
+
+def test_index_reads_acquisition_time(tmp_path: Path) -> None:
+    """Index reads acquisition time."""
+    root = tmp_path / "dicom"
+    write_series(
+        root / "P1" / "s1",
+        patient="P1",
+        study_date="20200101",
+        description="T1",
+        SeriesTime="101500",
+    )
+    write_nifti(
+        tmp_path / "bids" / "sub-01" / "anat" / "sub-01_T1w.nii.gz",
+        sidecar={"AcquisitionTime": "09:05:07.5", "SeriesNumber": 4},
+    )
+    dicom = build_series_index(root).frame
+    assert dicom["acquisition_time"].tolist() == ["10:15:00"]
+    # Three slices 4 mm apart, 3 mm thick: 8 mm span plus one slice.
+    assert dicom["extent_mm"].tolist() == [11.0]
+    bids = build_series_index(tmp_path / "bids").frame
+    assert bids["acquisition_time"].tolist() == ["09:05:07"]
+
+
+def test_scanogram_without_localizer_word_is_a_localizer(tmp_path: Path) -> None:
+    """Hitachi 'L-Spine_SAG': 5 slices of 1 mm, 4 mm apart; no localizer word."""
+    root = tmp_path / "dicom"
+    write_series(
+        root / "P1" / "scano",
+        patient="P1",
+        study_date="20200101",
+        description="L-Spine_SAG",
+        iop=SAGITTAL,
+        n=5,
+        SliceThickness=1.0,
+        RepetitionTime=2300,
+        EchoTime=150,
+    )
+    write_series(
+        root / "P1" / "t2",
+        patient="P1",
+        study_date="20200101",
+        description="Sag T2 thin slab",
+        iop=SAGITTAL,
+        n=5,
+        SliceThickness=4.0,
+    )
+    frame = build_series_index(root).frame
+    flags = dict(zip(frame["series_description"], frame["is_localizer"], strict=True))
+    assert flags == {"L-Spine_SAG": True, "Sag T2 thin slab": False}
+
+
+def test_counting_scout_is_a_localizer() -> None:
+    """Counting scout is a localizer."""
+    label = classify_sequence([("description", "T1 SAG COUNTING")])
+    assert label.label == "localizer"
+
+
+def test_angled_multi_block_axial_stack_is_not_a_localizer(tmp_path: Path) -> None:
+    """'T1 AX LSP': axial blocks angled per disc are one diagnostic series."""
+    folder = tmp_path / "dicom" / "P1" / "ax"
+    folder.mkdir(parents=True)
+    uid = generate_uid()
+
+    for i in range(12):
+        orientation = tilted(0.0 if i < 6 else 12.0)
+        ds = base_dataset(
+            MR_STORAGE,
+            PatientID="P1",
+            StudyDate="20200101",
+            StudyInstanceUID="1.2.3.1",
+            SeriesInstanceUID=uid,
+            SeriesDescription="T1 AX LSP",
+            InstanceNumber=i + 1,
+            ImageOrientationPatient=orientation,
+            ImagePositionPatient=[0.0, 0.0, 4.0 * i],
+            PixelSpacing=[0.5, 0.5],
+            SliceThickness=4.0,
+        )
+        ds.PixelData = np.zeros((2, 2), dtype=np.uint16).tobytes()
+        ds.save_as(folder / f"{i:03d}.dcm", enforce_file_format=True)
+    row = build_series_index(tmp_path / "dicom").frame.iloc[0]
+    assert not bool(row["is_localizer"])
+    assert row["plane"] == "axial"
+
+
+def test_reformat_named_in_the_description_is_derived(tmp_path: Path) -> None:
+    """Philips 'COR T1 MPR' is ORIGINAL/PRIMARY; CaPTk copies are derived by name."""
+    root = tmp_path / "dicom"
+    for name, image_type in (
+        ("COR T1 MPR", ["ORIGINAL", "PRIMARY", "M"]),
+        ("t1 axial: Processed_CaPTk", ["ORIGINAL", "PRIMARY", "M"]),
+        ("SWIP", ["ORIGINAL", "PRIMARY", "PROJECTION IMAGE"]),
+        ("T1 SE", ["ORIGINAL", "PRIMARY", "M"]),
+    ):
+        write_series(
+            root / "P1" / name.replace(" ", "_").replace(":", ""),
+            patient="P1",
+            study_date="20200101",
+            description=name,
+            ImageType=image_type,
+            n=8,
+        )
+    frame = build_series_index(root).frame
+    derived = dict(zip(frame["series_description"], frame["is_derived"], strict=True))
+    assert derived == {
+        "COR T1 MPR": True,
+        "t1 axial: Processed_CaPTk": True,
+        "SWIP": True,
+        "T1 SE": False,
+    }

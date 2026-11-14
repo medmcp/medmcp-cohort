@@ -9,6 +9,8 @@ EXPECTED_TOOLS = {
     "index_dataset",
     "summarize_dataset",
     "select_series",
+    "review_selection",
+    "confirm_selection",
     "check_dataset",
     "identify_body_regions",
     "ingest_table",

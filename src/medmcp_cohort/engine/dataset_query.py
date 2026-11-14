@@ -19,6 +19,7 @@ from medmcp_cohort.engine.dataset_index import (
     INDEX_COLUMNS,
     INDEX_DIRNAME,
     INDEX_FILENAME,
+    OPTIONAL_COLUMNS,
     TABLES_FILENAME,
     col,
     collection_breakdown,
@@ -143,6 +144,9 @@ def load_index(index_path: str | Path) -> pd.DataFrame:
     """
     path = resolve_index_path(index_path)
     frame = pd.read_csv(path, dtype=str, keep_default_na=False)
+    for column in OPTIONAL_COLUMNS:
+        if column not in frame.columns:
+            frame[column] = ""
     missing = [column for column in INDEX_COLUMNS if column not in frame.columns]
     if missing:
         raise ValueError(
@@ -662,6 +666,8 @@ class Selection:
         n_sessions_if_unknown_contrast_counted: Sessions that would satisfy
             ``require_in_session`` if unknown contrast counted as a match (None
             when not applicable).
+        subjects_not_found: Ids of the ``subjects`` criterion that match no
+            subject of the index, not even ignoring case and a ``sub-`` prefix.
     """
 
     selected: pd.DataFrame
@@ -671,6 +677,7 @@ class Selection:
     n_localizers_held_back: int
     n_masks_held_back: int
     n_sessions_if_unknown_contrast_counted: int | None
+    subjects_not_found: list[str] = field(default_factory=lambda: [])
 
 
 def _as_list(value: object, key: str) -> list[Any]:
@@ -764,6 +771,28 @@ def validate_criteria(criteria: Mapping[str, object]) -> dict[str, Any]:
     return clean
 
 
+def _subject_key(subject: object) -> str:
+    """``sub-P01`` and ``p01`` are one subject: case and a BIDS prefix ignored."""
+    text = str(subject).strip().casefold()
+    return text.removeprefix("sub-")
+
+
+def match_subjects(subject_ids: pd.Series, wanted: Sequence[str]) -> tuple[pd.Series, list[str]]:
+    """Rows whose subject is in *wanted*, and the wanted ids that match nothing.
+
+    An id matches exactly, or else ignoring case and a leading ``sub-``, so
+    ``"001"`` finds the BIDS subject ``sub-001``.
+    """
+    present = set(subject_ids.astype(str))
+    exact = [item for item in wanted if item in present]
+    loose = {_subject_key(item) for item in wanted if item not in present}
+    keys = subject_ids.astype(str).map(_subject_key)
+    mask = subject_ids.astype(str).isin(exact) | keys.isin(sorted(loose))
+    found = set(keys[mask])
+    missing = [item for item in wanted if item not in present and _subject_key(item) not in found]
+    return mask, missing
+
+
 def _run_selection(
     frame: pd.DataFrame, criteria: dict[str, Any]
 ) -> tuple[pd.DataFrame, list[dict[str, object]], dict[str, int], int | None]:
@@ -826,7 +855,7 @@ def _run_selection(
         apply(
             f"subject in list ({len(criteria['subjects'])})",
             "",
-            col(current, "subject_id").isin(criteria["subjects"]),
+            match_subjects(col(current, "subject_id"), criteria["subjects"])[0],
         )
     if "session_index" in criteria:
         apply(
@@ -843,11 +872,15 @@ def _run_selection(
             col(current, "modality") == "",
         )
     if "sequence" in criteria:
+        # "unknown" asked for by name is a match, not an unknown value to drop.
+        unknown_sequence = (col(current, "sequence") == "unknown") & (
+            "unknown" not in criteria["sequence"]
+        )
         apply(
             f"sequence in {_listed(criteria['sequence'])}",
             "sequence",
             col(current, "sequence").isin(criteria["sequence"]),
-            col(current, "sequence") == "unknown",
+            unknown_sequence,
         )
     if "contrast" in criteria:
         apply(
@@ -934,6 +967,11 @@ def select_from_index(frame: pd.DataFrame, criteria: Mapping[str, object]) -> Se
     selected, flow, dropped, lenient = _run_selection(frame, clean)
     with_localizers = len(_run_selection(frame, {**clean, "include_localizers": True})[0])
     with_masks = len(_run_selection(frame, {**clean, "include_masks": True})[0])
+    not_found = (
+        match_subjects(col(frame, "subject_id"), clean["subjects"])[1]
+        if ("subjects" in clean)
+        else []
+    )
     return Selection(
         selected,
         flow,
@@ -942,4 +980,5 @@ def select_from_index(frame: pd.DataFrame, criteria: Mapping[str, object]) -> Se
         n_localizers_held_back=with_localizers - len(selected),
         n_masks_held_back=with_masks - len(selected),
         n_sessions_if_unknown_contrast_counted=lenient,
+        subjects_not_found=not_found,
     )

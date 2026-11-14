@@ -1,0 +1,682 @@
+"""Review and confirm a series selection: rules, statuses, overrides, provenance."""
+
+from __future__ import annotations
+
+import csv
+import hashlib
+import json
+import re
+from pathlib import Path
+from typing import Any
+
+import pandas as pd
+import pytest
+
+from medmcp_cohort.engine.dataset_index import INDEX_COLUMNS, parse_time
+from medmcp_cohort.engine.dataset_query import load_index
+from medmcp_cohort.engine.flow import build_flow
+from medmcp_cohort.engine.review import (
+    UnresolvedRowsError,
+    build_review,
+    confirm_review,
+    parse_roles,
+    run_review,
+)
+from medmcp_cohort.tools.dataset import select_series
+from medmcp_cohort.tools.review import confirm_selection, review_selection
+
+_counter = iter(range(1, 10_000))
+
+
+def series(
+    subject: str = "P01",
+    session: str = "2020-01-01",
+    number: int | None = 1,
+    description: str = "T1",
+    **values: object,
+) -> dict[str, object]:
+    """One index row with sensible defaults (a 2D axial T1, 1 x 1 x 3 mm, 30 slices)."""
+    uid = next(_counter)
+    row: dict[str, object] = dict.fromkeys(INDEX_COLUMNS, "")
+    row.update(
+        dataset="synthetic",
+        subject_id=subject,
+        session_id=session,
+        session_index=1,
+        series_uid=f"1.2.3.{uid}",
+        series_number="" if number is None else float(number),
+        path=f"/data/{subject}/{session}/s{uid}",
+        input_kind="dicom",
+        modality="MR",
+        series_description=description,
+        sequence="T1",
+        sequence_confidence="high",
+        contrast="no",
+        plane="axial",
+        is_3d=False,
+        voxel_x_mm=1.0,
+        voxel_y_mm=1.0,
+        voxel_z_mm=3.0,
+        slice_thickness_mm=3.0,
+        n_slices=30,
+        matrix="256x256",
+        is_localizer=False,
+        is_derived=False,
+        object_kind="image",
+        acquisition_time="",
+        center_mm="0;0;0",
+    )
+    row.update(values)
+    return row
+
+
+def write_manifest(
+    folder: Path, rows: list[dict[str, object]], criteria: dict[str, Any] | None = None
+) -> Path:
+    """Write a select_series-shaped manifest (and its criteria file)."""
+    folder.mkdir(parents=True, exist_ok=True)
+    path = folder / "sel_series.csv"
+    pd.DataFrame(rows, columns=pd.Index(INDEX_COLUMNS)).to_csv(path, index=False)
+    (folder / "sel_criteria.json").write_text(
+        json.dumps({"criteria": criteria or {}, "flow": []}), encoding="utf-8"
+    )
+    return path
+
+
+def review_of(rows: list[dict[str, object]], roles: list[str], **kwargs: Any) -> Any:
+    """Build a review from index rows."""
+    frame = pd.DataFrame(rows, columns=pd.Index(INDEX_COLUMNS))
+    return build_review(frame.astype(str).replace("nan", ""), roles, **kwargs)
+
+
+def only_row(review: Any, role: str | None = None) -> Any:
+    """The single review row (of one role)."""
+    rows = [r for r in review.rows if role is None or r.role == role]
+    assert len(rows) == 1
+    return rows[0]
+
+
+# --------------------------------------------------------------------------- #
+# Roles
+# --------------------------------------------------------------------------- #
+
+
+def test_roles_bare_sequence_next_to_contrast_means_the_other_state() -> None:
+    """Roles bare sequence next to contrast means the other state."""
+    roles = parse_roles(["T1", "T1+contrast", "FLAIR", "T2@sagittal"])
+    assert [r.label for r in roles] == ["T1-contrast", "T1+contrast", "FLAIR", "T2@sagittal"]
+    assert "read as T1-contrast" in roles[0].note
+
+
+@pytest.mark.parametrize(
+    "roles",
+    [["T2", "T2@axial"], ["T1", "T1"], ["T1", "T1+contrast", "T1-contrast"], ["T9"], ["T2@up"]],
+)
+def test_roles_that_overlap_or_do_not_exist_are_refused(roles: list[str]) -> None:
+    """Roles that overlap or do not exist are refused."""
+    with pytest.raises(ValueError, match=r"overlap|duplicate|unknown"):
+        parse_roles(roles)
+
+
+# --------------------------------------------------------------------------- #
+# Each rule
+# --------------------------------------------------------------------------- #
+
+
+def test_derived_and_localizers_are_dropped_first() -> None:
+    """Derived and localizers are dropped first."""
+    review = review_of(
+        [
+            series(number=2, description="T1 AX"),
+            series(number=9, description="T1 MPR COR", is_derived=True),
+            series(number=10, description="T1 loc", is_localizer=True),
+        ],
+        ["T1"],
+    )
+    row = only_row(review)
+    assert row.status == "ok"
+    assert row.chosen["description"] == "T1 AX"
+    assert "drop_localizers_derived" in row.reason
+
+
+def test_only_derived_candidates_are_kept_and_flagged() -> None:
+    """UPenn-GBM: every T1 is a CaPTk-processed copy; never 'missing'."""
+    review = review_of(
+        [
+            series(description="t1 axial: Processed_CaPTk", is_derived=True),
+            series(description="AIMI loc", number=3, is_localizer=True),
+        ],
+        ["T1"],
+    )
+    row = only_row(review)
+    assert row.status == "only_derived"
+    assert row.only_derived
+    assert row.chosen["description"] == "t1 axial: Processed_CaPTk"
+
+
+def test_a_lone_localizer_is_missing() -> None:
+    """A lone localizer is missing."""
+    row = only_row(review_of([series(description="T1 survey", is_localizer=True)], ["T1"]))
+    assert row.status == "missing"
+
+
+def test_requested_plane_prefers_the_first_listed_plane() -> None:
+    """Requested plane prefers the first listed plane."""
+    rows = [
+        series(number=5, plane="axial", description="T1 AX"),
+        series(number=3, plane="coronal", description="T1 COR"),
+    ]
+    row = only_row(review_of(rows, ["T1"], criteria={"plane": ["coronal", "axial"]}))
+    assert row.chosen["description"] == "T1 COR"
+    assert "requested_plane" in row.reason
+
+
+def test_3d_beats_2d_and_isotropic_spacing_counts_as_3d() -> None:
+    """3d beats 2d and isotropic spacing counts as 3d."""
+    rows = [
+        series(number=8, description="T1 SE"),
+        series(number=2, description="T1 MPRAGE", is_3d=True, slice_thickness_mm=1.0),
+    ]
+    assert only_row(review_of(rows, ["T1"])).chosen["description"] == "T1 MPRAGE"
+    spacing_only = [
+        series(number=8, description="T1 SE"),
+        series(
+            number=2,
+            description="T1 iso",
+            is_3d="",
+            voxel_z_mm=1.0,
+            slice_thickness_mm=1.0,
+            n_slices=176,
+        ),
+    ]
+    row = only_row(review_of(spacing_only, ["T1"]))
+    assert row.chosen["description"] == "T1 iso"
+    assert row.chosen["dimension_source"] == "voxel spacing"
+
+
+def test_thinnest_slices_then_inplane_resolution_then_latest_series() -> None:
+    """Thinnest slices then inplane resolution then latest series."""
+    thin = [
+        series(number=9, description="T1 5mm", slice_thickness_mm=5.0, voxel_z_mm=5.0),
+        series(number=4, description="T1 3mm"),
+    ]
+    assert only_row(review_of(thin, ["T1"])).chosen["description"] == "T1 3mm"
+    fine = [
+        series(number=9, description="coarse"),
+        series(number=4, description="fine", voxel_x_mm=0.5, voxel_y_mm=0.5),
+    ]
+    row = only_row(review_of(fine, ["T1"]))
+    assert row.chosen["description"] == "fine"
+    assert "highest_inplane_resolution" in row.reason
+    latest = [series(number=4, description="first"), series(number=9, description="repeat")]
+    row = only_row(review_of(latest, ["T1"]))
+    assert row.chosen["description"] == "repeat"
+    assert "latest_series" in row.reason
+
+
+def test_latest_series_falls_back_to_acquisition_time() -> None:
+    """Latest series falls back to acquisition time."""
+    rows = [
+        series(number=None, description="a", acquisition_time="10:00:00"),
+        series(number=None, description="b", acquisition_time="10:20:00"),
+    ]
+    row = only_row(review_of(rows, ["T1"]))
+    assert row.chosen["description"] == "b"
+    assert "acquired 10:20:00" in row.reason
+
+
+def test_partial_coverage_loses_before_thin_slices() -> None:
+    """cmb-mml 'Ax T2 add' (10 slices) and needle-check CT must not beat a full scan."""
+    rows = [
+        series(number=3, description="Ax T2 FRFSE", n_slices=25, sequence="T2"),
+        series(
+            number=7,
+            description="Ax T2 add",
+            n_slices=10,
+            sequence="T2",
+            slice_thickness_mm=2.0,
+            voxel_z_mm=2.0,
+        ),
+    ]
+    row = only_row(review_of(rows, ["T2"]))
+    assert row.chosen["description"] == "Ax T2 FRFSE"
+    assert "full_coverage" in row.reason
+    assert "partial coverage" in row.reason
+
+
+def test_needle_check_passes_lose_on_their_short_extent() -> None:
+    """cmb-aml: 21 images over 3 positions (15 mm) is not a full 20-slice scan."""
+    rows = [
+        series(number=2, description="Pre Procedure", n_slices=20, extent_mm=100.0),
+        series(number=3, description="", n_slices=21, voxel_z_mm=2.5, extent_mm=15.0),
+    ]
+    row = only_row(review_of(rows, ["T1"]))
+    assert row.chosen["description"] == "Pre Procedure"
+    assert "full_coverage" in row.reason
+
+
+def test_a_pick_between_half_and_most_coverage_is_flagged() -> None:
+    """A pick between half and most coverage is flagged."""
+    rows = [
+        series(number=3, description="multi-slab", n_slices=100, voxel_z_mm=0.7),
+        series(
+            number=6,
+            description="high-res",
+            n_slices=80,
+            voxel_z_mm=0.5,
+            slice_thickness_mm=0.5,
+        ),
+    ]
+    row = only_row(review_of(rows, ["T1"]))
+    assert row.chosen["description"] == "high-res"
+    assert "partial coverage?" in row.reason
+
+
+def test_different_stations_are_multiple_stations_not_a_pick() -> None:
+    """C-, T- and L-spine sagittal T2 of one visit are not alternatives."""
+    rows = [
+        series(number=n, description=d, sequence="T2", plane="sagittal", center_mm=c)
+        for n, d, c in (
+            (6, "Csp Sag T2", "0;-95;0"),
+            (11, "Tsp Sag T2", "4;-107;-260"),
+            (16, "Sag T2", "4;-74;-500"),
+        )
+    ]
+    row = only_row(review_of(rows, ["T2"]))
+    assert row.status == "multiple_stations"
+    assert row.chosen is None
+    assert len(row.tied) == 3
+    assert "same_station" in row.reason
+
+
+def test_overlapping_series_are_one_station() -> None:
+    """Overlapping series are one station."""
+    rows = [
+        series(number=3, description="T2 a", sequence="T2", center_mm="0;0;0"),
+        series(number=4, description="T2 b", sequence="T2", center_mm="0;0;10"),
+    ]
+    assert only_row(review_of(rows, ["T2"])).status == "ok"
+
+
+def test_identical_copies_count_once() -> None:
+    """The same acquisition stored twice (other UID, other description) is not a tie."""
+    copy = {"acquisition_time": "18:16:40", "sequence": "T2", "plane": "sagittal"}
+    rows = [
+        series(number=5, description="QS - Sag T2 FSE L-Spine", **copy),
+        series(number=5, description="Sag T2 FSE L-Spine>", **copy),
+    ]
+    row = only_row(review_of(rows, ["T2"]))
+    assert row.status == "ok"
+    assert "identical copies" in row.reason
+    assert row.chosen["description"] == "QS - Sag T2 FSE L-Spine"
+
+
+def test_identical_rows_without_a_time_are_a_tie() -> None:
+    """Identical rows without a time are a tie."""
+    rows = [series(number=2, description="T1"), series(number=2, description="T1")]
+    row = only_row(review_of(rows, ["T1"]))
+    assert row.status == "needs_decision"
+    assert "identical on every criterion" in row.reason
+    assert len(row.tied) == 2
+
+
+def test_contrast_uncertainty_is_a_tie() -> None:
+    """Contrast uncertainty is a tie."""
+    rows = [
+        series(number=7, description="T1 post", contrast="yes"),
+        series(number=7, description="T1 post", contrast="unknown"),
+    ]
+    row = only_row(review_of(rows, ["T1+contrast"]))
+    assert row.status == "needs_decision"
+    assert "differ only in contrast certainty" in row.reason
+
+
+def test_unknown_contrast_pick_needs_a_decision_unless_its_partner_is_certain() -> None:
+    """Unknown contrast pick needs a decision unless its partner is certain."""
+    alone = only_row(review_of([series(description="T1 3D", contrast="unknown")], ["T1+contrast"]))
+    assert alone.status == "needs_decision"
+    assert "contrast is unknown" in alone.reason
+    pair = review_of(
+        [
+            series(number=3, description="t1 axial", contrast="unknown"),
+            series(number=7, description="t1 axial stealth-post", contrast="yes"),
+        ],
+        ["T1", "T1+contrast"],
+    )
+    native = only_row(pair, "T1-contrast")
+    assert native.status == "ok"
+    assert native.chosen["description"] == "t1 axial"
+    assert "read as T1-contrast" in native.reason
+    assert only_row(pair, "T1+contrast").chosen["description"] == "t1 axial stealth-post"
+
+
+def test_complementary_phase_encoding_pairs_are_flagged() -> None:
+    """Complementary phase encoding pairs are flagged."""
+    rows = [
+        series(number=n, description=d, sequence="DWI")
+        for n, d in ((4, "dti_tra_dir16_PA"), (5, "dti_tra_dir16_AP"))
+    ]
+    row = only_row(review_of(rows, ["DWI"]))
+    assert row.status == "needs_decision"
+    assert "complementary_pair?" in row.reason
+
+
+def test_file_name_contradicting_the_header_needs_a_decision() -> None:
+    """ds005096: an acq-MRV file whose sidecar says 3DTOF."""
+    row = only_row(
+        review_of(
+            [
+                series(
+                    description="3DTOF 3 SLAB HR",
+                    sequence="angio",
+                    input_kind="bids",
+                    path="/bids/sub-004/ses-1/anat/sub-004_ses-1_acq-MRV_angio.nii.gz",
+                )
+            ],
+            ["angio"],
+        )
+    )
+    assert row.status == "needs_decision"
+    assert "venous" in row.reason and "tof" in row.reason
+
+
+def test_custom_rule_order_and_unknown_rule() -> None:
+    """Custom rule order and unknown rule."""
+    rows = [
+        series(number=9, description="2D late"),
+        series(number=2, description="3D early", is_3d=True),
+    ]
+    row = only_row(review_of(rows, ["T1"], prefer=["latest_series"]))
+    assert row.chosen["description"] == "2D late"
+    with pytest.raises(ValueError, match="unknown rule"):
+        review_of(rows, ["T1"], prefer=["newest"])
+
+
+def test_missing_role_and_one_series_per_role() -> None:
+    """Missing role and one series per role."""
+    review = review_of([series(description="FLAIR", sequence="FLAIR")], ["T1", "FLAIR"])
+    assert only_row(review, "T1").status == "missing"
+    assert only_row(review, "FLAIR").status == "ok"
+
+
+# --------------------------------------------------------------------------- #
+# Files, confirmation and the core's role logic
+# --------------------------------------------------------------------------- #
+
+_CORE_ROLE = re.compile(r"^(?P<seq>[^@+?-]+?)(?:(?P<mark>[+?-])contrast)?(?:@(?P<plane>\w+))?$")
+
+
+def core_runs(path: Path, role_map: dict[str, str]) -> tuple[list[dict[str, str]], list[str]]:
+    """A minimal copy of the core's ``runs_from_selection`` for a multi-input recipe.
+
+    Groups rows by (collection, subject, session); every role must match exactly
+    one row (sequence, then contrast and plane when the role names them), else
+    the unit is skipped as missing or ambiguous.
+    """
+    with path.open(encoding="utf-8", newline="") as handle:
+        rows = [{k: v or "" for k, v in row.items()} for row in csv.DictReader(handle)]
+    assert rows and "path" in rows[0] and "subject_id" in rows[0]
+    assert "status" not in rows[0]  # the core would skip rows whose status is not ok
+
+    def matches(role: str, row: dict[str, str]) -> bool:
+        found = _CORE_ROLE.match(role)
+        assert found is not None
+        contrast = {"+": "yes", "-": "no", "?": "unknown"}.get(found.group("mark") or "", "")
+        plane = (found.group("plane") or "").lower()
+        return (
+            row["sequence"].lower() == found.group("seq").lower()
+            and (not contrast or row["contrast"].lower() == contrast)
+            and (not plane or row["plane"].lower() == plane)
+        )
+
+    groups: dict[tuple[str, str, str], list[dict[str, str]]] = {}
+    for row in rows:
+        groups.setdefault((row["collection"], row["subject_id"], row["session_id"]), []).append(row)
+    runs: list[dict[str, str]] = []
+    skipped: list[str] = []
+    for unit, members in groups.items():
+        run: dict[str, str] = {}
+        for name, role in role_map.items():
+            hits = [m for m in members if matches(role, m)]
+            if len(hits) != 1:
+                skipped.append(f"{unit}: {len(hits)} x {role}")
+                break
+            run[name] = hits[0]["path"]
+        else:
+            runs.append(run)
+    return runs, skipped
+
+
+def _cohort(folder: Path) -> Path:
+    rows = [
+        # P01: two T1 (repeat), one T1+contrast, one FLAIR -> ok by latest series.
+        series("P01", number=3, description="T1 SE", contrast="unknown"),
+        series("P01", number=8, description="T1 SE repeat", contrast="unknown"),
+        series("P01", number=12, description="T1 post", contrast="yes"),
+        series("P01", number=5, description="FLAIR", sequence="FLAIR", contrast="unknown"),
+        # P02: a T1 tie (identical, no time) -> needs_decision.
+        series("P02", number=2, description="T1", contrast="no"),
+        series("P02", number=2, description="T1", contrast="no"),
+        series("P02", number=12, description="T1 post", contrast="yes"),
+        series("P02", number=5, description="FLAIR", sequence="FLAIR"),
+        # P03: no FLAIR -> missing.
+        series("P03", number=3, description="T1", contrast="no"),
+        series("P03", number=12, description="T1 post", contrast="yes"),
+        # P04: a FLAIR labelled 'unknown' sequence, picked by override.
+        series("P04", number=3, description="T1", contrast="no"),
+        series("P04", number=12, description="T1 post", contrast="yes"),
+        series("P04", number=6, description="dark fluid", sequence="unknown"),
+    ]
+    return write_manifest(folder, rows)
+
+
+def test_review_writes_csv_html_and_record(tmp_path: Path) -> None:
+    """Review writes csv html and record."""
+    manifest = _cohort(tmp_path)
+    review, files, record = run_review(manifest, ["T1", "T1+contrast", "FLAIR"])
+    assert files.csv.name == "sel_review.csv"
+    assert files.html.read_text(encoding="utf-8").startswith("<!doctype html>")
+    assert record["manifest"]["sha256"] == hashlib.sha256(manifest.read_bytes()).hexdigest()
+    assert record["rule_order"][0] == "drop_localizers_derived"
+    counts = review.counts()
+    assert counts == {
+        "ok": 9,
+        "only_derived": 0,
+        "needs_decision": 1,
+        "multiple_stations": 0,
+        "missing": 2,
+    }
+    table = pd.read_csv(files.csv, dtype=str, keep_default_na=False)
+    assert len(table) == 12
+    p01 = table[(table["subject_id"] == "P01") & (table["role"] == "T1-contrast")].iloc[0]
+    assert p01["chosen_description"] == "T1 SE repeat"
+    assert "T1 SE" in p01["alternatives"]
+
+
+def test_confirm_refuses_open_decisions_then_writes_core_shaped_manifest(tmp_path: Path) -> None:
+    """Confirm refuses open decisions then writes core shaped manifest."""
+    manifest = _cohort(tmp_path)
+    _, files, _ = run_review(manifest, ["T1", "T1+contrast", "FLAIR"])
+    with pytest.raises(UnresolvedRowsError, match="P02") as refused:
+        confirm_review(files.csv)
+    assert len(refused.value.rows) == 1
+    assert not (tmp_path / "sel_confirmed.csv").exists()
+
+    p02 = [
+        r for r in pd.read_csv(manifest, dtype=str).to_dict("records") if r["subject_id"] == "P02"
+    ]
+    overrides: list[dict[str, object]] = [
+        {"subject_id": "P02", "session_id": "2020-01-01", "role": "T1", "series": p02[1]["path"]},
+        {"subject_id": "P03", "role": "FLAIR", "series": "exclude"},
+        {"subject_id": "P04", "role": "FLAIR", "series": "6"},
+    ]
+    confirmation = confirm_review(files.csv, overrides, note="checked by JM")
+    record = confirmation.record
+    assert record["counts"]["subject_sessions_confirmed"] == 3
+    assert record["counts"]["series_confirmed"] == 9
+    assert [e["subject_id"] for e in record["excluded"]] == ["P03"]
+    assert record["excluded"][0]["source"] == "override"
+    assert (
+        record["confirmed_csv"]["sha256"]
+        == hashlib.sha256(confirmation.csv.read_bytes()).hexdigest()
+    )
+    assert record["manifest"]["sha256"] == hashlib.sha256(manifest.read_bytes()).hexdigest()
+    assert record["note"] == "checked by JM"
+    assert all(o["applied_at"] for o in record["overrides"])
+    assert record["rule_version"] and record["rule_order"]
+
+    runs, skipped = core_runs(
+        confirmation.csv, {"in_1": "T1-contrast", "in_2": "T1+contrast", "in_3": "FLAIR"}
+    )
+    assert skipped == []
+    assert len(runs) == 3
+    confirmed = pd.read_csv(confirmation.csv, dtype=str, keep_default_na=False)
+    p04 = confirmed[(confirmed["subject_id"] == "P04") & (confirmed["role"] == "FLAIR")].iloc[0]
+    assert (p04["sequence"], p04["index_sequence"], p04["decided_by"]) == (
+        "FLAIR",
+        "unknown",
+        "override",
+    )
+    p01 = confirmed[(confirmed["subject_id"] == "P01") & (confirmed["role"] == "T1-contrast")]
+    assert p01.iloc[0]["contrast"] == "no"
+    assert p01.iloc[0]["index_contrast"] == "unknown"
+    assert list(confirmed.columns[: len(INDEX_COLUMNS)]) == list(INDEX_COLUMNS)
+
+
+def test_confirm_rejects_edited_review_and_changed_manifest(tmp_path: Path) -> None:
+    """Confirm rejects edited review and changed manifest."""
+    manifest = _cohort(tmp_path)
+    _, files, _ = run_review(manifest, ["T1+contrast"])
+    files.csv.write_text(files.csv.read_text(encoding="utf-8") + "\n", encoding="utf-8")
+    with pytest.raises(ValueError, match="edited by hand"):
+        confirm_review(files.csv)
+    _, files, _ = run_review(manifest, ["T1+contrast"])
+    manifest.write_text(manifest.read_text(encoding="utf-8") + "\n", encoding="utf-8")
+    with pytest.raises(ValueError, match="changed since the review"):
+        confirm_review(files.csv)
+
+
+def test_overrides_must_name_one_series_of_the_session(tmp_path: Path) -> None:
+    """Overrides must name one series of the session."""
+    manifest = _cohort(tmp_path)
+    _, files, _ = run_review(manifest, ["T1"])
+    resolve = {"subject_id": "P02", "role": "T1", "series": "2"}  # series number 2 twice
+    with pytest.raises(ValueError, match="matches 2 series"):
+        confirm_review(files.csv, [resolve])
+    with pytest.raises(ValueError, match="matches no review row"):
+        confirm_review(files.csv, [{"subject_id": "P99", "role": "T1", "series": "2"}])
+    with pytest.raises(ValueError, match="no role"):
+        confirm_review(files.csv, [{"subject_id": "P02", "role": "T2", "series": "2"}])
+
+
+def test_multiple_stations_must_be_resolved(tmp_path: Path) -> None:
+    """Multiple stations must be resolved."""
+    rows = [
+        series(number=6, description="Csp", sequence="T2", center_mm="0;0;0"),
+        series(number=11, description="Tsp", sequence="T2", center_mm="0;0;-300"),
+    ]
+    _, files, _ = run_review(write_manifest(tmp_path, rows), ["T2"])
+    with pytest.raises(UnresolvedRowsError, match="multiple_stations"):
+        confirm_review(files.csv)
+    done = confirm_review(files.csv, [{"subject_id": "P01", "role": "T2", "series": "11"}])
+    assert done.confirmed["series_description"].tolist() == ["Tsp"]
+
+
+def test_only_derived_picks_pass_confirmation(tmp_path: Path) -> None:
+    """Only derived picks pass confirmation."""
+    rows = [series(description="t1: Processed_CaPTk", is_derived=True)]
+    _, files, _ = run_review(write_manifest(tmp_path, rows), ["T1"])
+    done = confirm_review(files.csv)
+    assert done.record["decisions"][0]["status_at_review"] == "only_derived"
+    assert len(done.confirmed) == 1
+
+
+# --------------------------------------------------------------------------- #
+# End to end through the tools, and the flow diagram
+# --------------------------------------------------------------------------- #
+
+
+def test_tools_and_flow_end_to_end(tmp_path: Path) -> None:
+    """Tools and flow end to end."""
+    index_dir = tmp_path / "index"
+    index_dir.mkdir()
+    rows = [
+        series("P01", number=3, description="T1 SE", contrast="no"),
+        series("P01", number=8, description="T1 SE repeat", contrast="no"),
+        series("P01", number=5, description="FLAIR", sequence="FLAIR"),
+        series("P02", number=3, description="T1", contrast="no"),
+        series("P03", number=3, description="T1", contrast="no"),
+        series("P03", number=5, description="FLAIR", sequence="FLAIR"),
+        series("P03", number=9, description="T2", sequence="T2"),
+    ]
+    index = index_dir / "series_index.csv"
+    pd.DataFrame(rows, columns=pd.Index(INDEX_COLUMNS)).to_csv(index, index=False)
+    work = tmp_path / "work"
+    selected = select_series(index, {"sequence": ["T1", "FLAIR"]}, output_dir=work, name="sel")
+    reviewed = review_selection(Path(selected["selection_path"]), ["T1", "FLAIR"])
+    assert reviewed["counts"]["ok"] == 5
+    assert reviewed["counts"]["missing"] == 1
+    assert "NEVER start a roll-out" in reviewed["_render"]
+    confirmed = confirm_selection(Path(reviewed["review_csv_path"]), note="ok")
+    assert confirmed["n_subject_sessions_confirmed"] == 2
+    assert confirmed["roles"] == ["T1", "FLAIR"]
+    assert confirmed["excluded"][0]["subject_id"] == "P02"
+
+    flow = build_flow(
+        [
+            {"kind": "selection", "path": selected["criteria_path"]},
+            {"kind": "confirmed", "path": confirmed["provenance_path"]},
+        ]
+    )
+    last = flow.steps[-1]
+    assert last.source_kind == "confirmed"
+    assert (last.remaining.subjects, last.remaining.series) == (2, 4)
+    reasons = {reason.reason: reason.excluded for reason in last.reasons}
+    assert reasons["no FLAIR series"].subjects == 1
+    assert reasons["other series of the session, not chosen for a role"].series == 1
+    alone = build_flow([{"kind": "confirmed", "path": confirmed["provenance_path"]}])
+    assert alone.steps[-1].remaining.series == 4
+    assert alone.steps[0].source_kind == "selection"
+
+
+def test_review_refuses_a_manifest_from_an_older_index(tmp_path: Path) -> None:
+    """Review refuses a manifest from an older index."""
+    index_dir = tmp_path / "index"
+    index_dir.mkdir()
+    index = index_dir / "series_index.csv"
+    pd.DataFrame([series()], columns=pd.Index(INDEX_COLUMNS)).to_csv(index, index=False)
+    selected = select_series(index, {}, output_dir=tmp_path / "work", name="sel")
+    index.write_text(index.read_text(encoding="utf-8") + "\n", encoding="utf-8")
+    with pytest.raises(ValueError, match="changed since select_series"):
+        review_selection(Path(selected["selection_path"]), ["T1"])
+
+
+# --------------------------------------------------------------------------- #
+# Index helpers this relies on
+# --------------------------------------------------------------------------- #
+
+
+@pytest.mark.parametrize(
+    ("value", "expected"),
+    [
+        ("142530.123", "14:25:30"),
+        ("14:25:30.5", "14:25:30"),
+        ("2024-01-01T09:05:00", "09:05:00"),
+        ("20240101142530", "14:25:30"),
+        ("2024-01-01", ""),
+        ("20240101", ""),
+        ("n/a", ""),
+        (None, ""),
+    ],
+)
+def test_parse_time(value: object, expected: str) -> None:
+    """Parse time."""
+    assert parse_time(value) == expected
+
+
+def test_an_index_without_acquisition_time_still_loads(tmp_path: Path) -> None:
+    """An index without acquisition time still loads."""
+    path = tmp_path / "series_index.csv"
+    frame = pd.DataFrame([series()], columns=pd.Index(INDEX_COLUMNS))
+    frame.drop(columns="acquisition_time").to_csv(path, index=False)
+    assert load_index(path)["acquisition_time"].tolist() == [""]
