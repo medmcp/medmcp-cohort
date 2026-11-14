@@ -2,7 +2,9 @@
 
 Each test copies the shape of a dataset that broke an earlier version:
 openneuro-ds005096 (dates in ``ses-YYYYMMDD``), LUMIERE (nested timepoints with
-processed copies) and dcm_qa_enh (enhanced multi-frame DICOM).
+processed copies), ReMIND (pre- and intra-operative study on one shifted date)
+against UPENN-GBM (one visit split into many studies) and dcm_qa_enh (enhanced
+multi-frame DICOM).
 """
 
 from __future__ import annotations
@@ -225,6 +227,94 @@ def test_processed_file_name_next_to_the_original_is_derived(tmp_path: Path) -> 
     frame = by_file_name(build_series_index(root).frame)
     assert not bool(frame.loc["T1.nii.gz", "is_derived"])
     assert bool(frame.loc["T1_bet.nii.gz", "is_derived"])
+
+
+# --------------------------------------------------------------------------- #
+# Several studies on one date (ReMIND vs UPENN-GBM)
+# --------------------------------------------------------------------------- #
+
+
+def _study(root: Path, patient: str, study: str, description: str, times: list[str]) -> str:
+    uid = f"1.2.826.{abs(hash((patient, study))) % 10**8}"
+    for number, time in enumerate(times, start=1):
+        write_series(
+            root / patient / study / f"s{number}",
+            patient=patient,
+            study_date="19821225",
+            description=f"3D_AX_T{1 + number % 2}_{study}",
+            study_uid=uid,
+            StudyDescription=description,
+            SeriesTime=time,
+            SeriesNumber=number,
+        )
+    return uid
+
+
+def test_pre_and_intra_operative_studies_on_one_date_stay_apart(tmp_path: Path) -> None:
+    """ReMIND: ``Preop`` and ``Intraop`` on one shifted date are two sessions."""
+    root = tmp_path / "remind"
+    _study(root, "ReMIND-001", "b", "Intraop", ["171030", "171031", "171032"])
+    _study(root, "ReMIND-001", "a", "Preop", ["171026", "171027"])
+    # The tumour segmentation of the pre-op study was made later the same day.
+    write_series(
+        root / "ReMIND-001" / "seg",
+        patient="ReMIND-001",
+        study_date="19821225",
+        description="tumor seg",
+        study_uid=f"1.2.826.{abs(hash(('ReMIND-001', 'a'))) % 10**8}",
+        StudyDescription="Preop",
+        SeriesTime="173243",
+        Modality="SEG",
+    )
+    frame = build_series_index(root).frame
+    sessions = frame.drop_duplicates("session_id").set_index("session_id")
+    assert list(sessions.index) == ["1982-12-25_Preop", "1982-12-25_Intraop"]
+    assert sessions["session_index"].tolist() == [1, 2]
+    assert set(sessions["session_date"]) == {"1982-12-25"}
+    assert set(sessions["days_since_first_session"]) == {0}
+    assert len(where(frame, "session_id", "1982-12-25_Preop")) == 3  # two MR + the SEG
+    assert frame["problems"].str.contains("same-date studies kept apart").all()
+
+    findings = _findings(root, tmp_path)
+    kept = _kind(findings, "same_date_studies_kept_apart")
+    assert kept[["severity", "session_id"]].values.tolist() == [
+        ["info", "1982-12-25_Preop, 1982-12-25_Intraop"]
+    ]
+    assert not (findings["kind"] == "same_date_studies_merged").any()
+
+
+def test_one_visit_split_into_many_studies_stays_one_session(tmp_path: Path) -> None:
+    """UPENN-GBM: studies of one visit stay one session; differing ones are flagged."""
+    root = tmp_path / "upenn"
+    _study(root, "UPENN-GBM-00003", "r1", "BRAIN^ROUTINE", ["085151"])
+    _study(root, "UPENN-GBM-00003", "r2", "BRAIN^ROUTINE", ["090046"])
+    _study(root, "UPENN-GBM-00003", "s1", "BRAIN^SPECTROSCOPY", ["083325"])
+    _study(root, "UPENN-GBM-00003", "s2", "BRAIN^SPECTROSCOPY", ["083851"])
+    frame = build_series_index(root).frame
+    assert distinct(frame, "session_id") == ["1982-12-25"]
+    assert frame["study_uid"].nunique() == 4
+
+    findings = _findings(root, tmp_path)
+    merged = _kind(findings, "same_date_studies_merged")
+    assert len(merged) == 1
+    row = merged.iloc[0]
+    assert (row["severity"], row["session_id"], row["value_a"]) == ("warning", "1982-12-25", 4)
+    assert "BRAIN^ROUTINE" in row["what"] and "BRAIN^SPECTROSCOPY" in row["what"]
+
+
+def test_interleaved_or_undescribed_studies_are_merged_silently(tmp_path: Path) -> None:
+    """Timepoint words alone do not split studies whose scans interleave."""
+    root = tmp_path / "mixed"
+    _study(root, "P1", "a", "Preop", ["100000", "103000"])
+    _study(root, "P1", "b", "Postop", ["101500"])
+    # Same exam stored twice under two study UIDs (cmb-mml): identical times.
+    _study(root, "P2", "a", "MRI_LSpine", ["104759", "110417"])
+    _study(root, "P2", "b", "MRI_L_Spine", ["104759", "110417"])
+    frame = build_series_index(root).frame
+    assert distinct(where(frame, "subject_id", "P1"), "session_id") == ["1982-12-25"]
+    assert distinct(where(frame, "subject_id", "P2"), "session_id") == ["1982-12-25"]
+    findings = _findings(root, tmp_path)
+    assert not findings["kind"].str.startswith("same_date_studies").any()
 
 
 # --------------------------------------------------------------------------- #

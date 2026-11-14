@@ -37,6 +37,7 @@ from medmcp_cohort.engine.series_rules import (
     AcquisitionParams,
     classify_contrast,
     classify_sequence,
+    normalise,
 )
 from medmcp_cohort.engine.table_inventory import (
     TableInfo,
@@ -54,6 +55,7 @@ INDEX_COLUMNS: Final[tuple[str, ...]] = (
     "session_index",
     "days_since_first_session",
     "study_uid",
+    "study_description",
     "series_uid",
     "series_number",
     "acquisition_time",
@@ -111,6 +113,7 @@ INDEX_COLUMNS: Final[tuple[str, ...]] = (
 OPTIONAL_COLUMNS: Final[tuple[str, ...]] = (
     "acquisition_time",
     "extent_mm",
+    "study_description",
     "n_frames",
 )
 
@@ -702,6 +705,7 @@ def _dicom_row(
     if row["subject_id"] in above:
         row["_collection"] = "/".join(above[: above.index(str(row["subject_id"]))])
     row["study_uid"] = _text(ds.get("StudyInstanceUID"))
+    row["study_description"] = _text(ds.get("StudyDescription"))
     row["series_uid"] = _text(ds.get("SeriesInstanceUID"))
     if not row["series_uid"]:
         notes.append("no SeriesInstanceUID; grouped by folder")
@@ -1425,6 +1429,150 @@ def _add_note(frame: pd.DataFrame, mask: pd.Series, note: str) -> None:
     frame.loc[mask, "problems"] = (existing + "; " + note).str.removeprefix("; ")
 
 
+#: StudyDescription words naming a timepoint of a treatment (after :func:`normalise`).
+_TIMEPOINT_WORD = re.compile(
+    r"(?<![a-z])(?:(pre|intra|peri|post) ?(?:op|operative|operatively|surgery|surgical|"
+    r"resection|treatment|therapy|tx)|(baseline|screening)|(follow ?up))(?![a-z])"
+)
+
+
+def timepoint_word(description: str) -> str:
+    """The treatment timepoint a StudyDescription names (``preop``, ``baseline`` ...), or ''.
+
+    ``Pre-op``, ``preoperative`` and ``PRE SURGERY`` all give ``pre``-something;
+    the returned word is canonical so two spellings of one timepoint compare equal.
+    """
+    match = _TIMEPOINT_WORD.search(normalise(description))
+    if match is None:
+        return ""
+    if match.group(1):
+        return f"{match.group(1)}-op/treatment"
+    return match.group(2) or "follow-up"
+
+
+def image_time_span(group: pd.DataFrame) -> tuple[str, str] | None:
+    """Earliest and latest acquisition time of the original image series of a group.
+
+    Masks, reports and derived series are left out: their times are when they
+    were made (a segmentation hours later), not when the patient was scanned.
+    Falls back to all image series, and gives None when none has a time.
+    """
+    images = rows(group, col(group, "object_kind") == "image")
+    original = rows(images, col(images, "is_derived").astype(str) != "True")
+    for part in (original, images):
+        times = sorted(str(value) for value in col(part, "acquisition_time") if str(value))
+        if times:
+            return times[0], times[-1]
+    return None
+
+
+def _spans_apart(a: tuple[str, str] | None, b: tuple[str, str] | None) -> bool:
+    """True when two time spans are both known and do not overlap."""
+    return a is not None and b is not None and (a[1] < b[0] or b[1] < a[0])
+
+
+def _same_date_components(
+    studies: list[str],
+    words: dict[str, str],
+    spans: dict[str, tuple[str, str] | None],
+) -> list[list[str]]:
+    """Group same-date studies into sessions; see :func:`_split_same_date_studies`.
+
+    Every pair not clearly separate is merged (union-find), so a study that
+    interleaves with two others joins them. Groups are ordered by their first
+    scan time.
+    """
+    parent = {uid: uid for uid in studies}
+
+    def find(uid: str) -> str:
+        while parent[uid] != uid:
+            uid = parent[uid]
+        return uid
+
+    for i, first in enumerate(studies):
+        for second in studies[i + 1 :]:
+            separate = (
+                bool(words[first])
+                and bool(words[second])
+                and words[first] != words[second]
+                and _spans_apart(spans[first], spans[second])
+            )
+            if not separate:
+                parent[find(second)] = find(first)
+    components: dict[str, list[str]] = {}
+    for uid in studies:
+        components.setdefault(find(uid), []).append(uid)
+
+    def start(members: list[str]) -> str:
+        times = [span[0] for span in (spans[uid] for uid in members) if span is not None]
+        return min(times) if times else "99"
+
+    return sorted(components.values(), key=start)
+
+
+def _split_same_date_studies(frame: pd.DataFrame) -> None:
+    """Keep same-date DICOM studies apart when they are separate timepoints.
+
+    DICOM sessions are keyed by patient and study date, so every
+    StudyInstanceUID of one date becomes one session. That is right for one
+    visit stored as many studies (UPENN-GBM: 158 study UIDs for 30 visits; one
+    exam split into C-, T- and L-spine studies) and wrong when a (shifted) date
+    holds two different timepoints (ReMIND: a pre-operative and an
+    intra-operative study, both on 1982-12-25).
+
+    Rule: two studies of one patient and date are kept apart only when **both**
+    StudyDescriptions name a treatment timepoint and the timepoints differ
+    (``Preop`` vs ``Intraop``, ``baseline`` vs ``follow-up``) **and** the
+    acquisition times of their original image series do not interleave.
+    Everything else stays merged; ``check_dataset`` reports merged studies whose
+    descriptions differ and whose times do not interleave
+    (``same_date_studies_merged``), so a reader can decide.
+
+    Kept-apart studies get the session label ``<date>_<StudyDescription>``,
+    ordered by time on that date; ``session_date`` stays the date.
+    """
+    dicom = (
+        (col(frame, "input_kind") == "dicom")
+        & (col(frame, "_date") != "")
+        & (col(frame, "study_uid") != "")
+    )
+    for _, group in rows(frame, dicom).groupby(["subject_id", "_date"], sort=False):
+        studies = list(dict.fromkeys(col(group, "study_uid")))
+        if len(studies) < 2:
+            continue
+        parts = {uid: rows(group, col(group, "study_uid") == uid) for uid in studies}
+        words = {
+            uid: timepoint_word(
+                next((str(d) for d in col(part, "study_description") if str(d)), "")
+            )
+            for uid, part in parts.items()
+        }
+        spans = {uid: image_time_span(part) for uid, part in parts.items()}
+        ordered = _same_date_components(studies, words, spans)
+        if len(ordered) < 2:
+            continue
+        labels: list[str] = []
+        for members in ordered:
+            description = next(
+                (str(d) for uid in members for d in col(parts[uid], "study_description") if str(d)),
+                "",
+            )
+            slug = re.sub(r"[^A-Za-z0-9]+", "-", description).strip("-") or "study"
+            label = f"{group['_date'].iloc[0]}_{slug}"
+            labels.append(label if label not in labels else f"{label}-{len(labels) + 1}")
+        names = ", ".join(labels)
+        for label, members in zip(labels, ordered, strict=True):
+            mask = dicom & col(frame, "subject_id").eq(group["subject_id"].iloc[0])
+            mask &= col(frame, "study_uid").isin(members)
+            frame.loc[mask, "session_id"] = label
+            _add_note(
+                frame,
+                mask,
+                f"same-date studies kept apart ({names}): their descriptions name different "
+                "timepoints and their scan times do not interleave",
+            )
+
+
 def _assign_sessions(frame: pd.DataFrame) -> None:
     """Fill session_date, session_index and days_since_first_session in place.
 
@@ -1438,10 +1586,18 @@ def _assign_sessions(frame: pd.DataFrame) -> None:
     orphans = col(frame, "session_id") == ""
     _add_note(frame, orphans, "not assigned to a session")
 
-    dated = rows(frame, ~orphans).assign(_when=pd.to_datetime(col(frame, "_date"), errors="coerce"))
+    dated = rows(frame, ~orphans).assign(
+        _when=pd.to_datetime(col(frame, "_date"), errors="coerce"),
+        # "~" sorts after every time, so a session without one comes last on its date.
+        _time=col(frame, "acquisition_time").astype(str).replace("", "~"),
+    )
     sessions = (
-        dated.groupby(["subject_id", "session_id"], sort=False)["_when"]
-        .agg(session_when="min", n_dates="nunique")
+        dated.groupby(["subject_id", "session_id"], sort=False)
+        .agg(
+            session_when=("_when", "min"),
+            n_dates=("_when", "nunique"),
+            _first_time=("_time", "min"),
+        )
         .reset_index()
     )
     if sessions.empty:
@@ -1449,7 +1605,8 @@ def _assign_sessions(frame: pd.DataFrame) -> None:
     all_dated = sessions.groupby("subject_id")["session_when"].transform(_all_dated)
     sessions["_label_key"] = natural_rank(col(sessions, "session_id"))
     by_label = sessions.sort_values("_label_key", kind="stable")
-    by_date = by_label.sort_values("session_when", kind="stable")
+    # Sessions on one date (kept-apart studies) follow their scan times.
+    by_date = by_label.sort_values(["session_when", "_first_time"], kind="stable")
     ordered = pd.concat(
         [
             rows(by_date, all_dated.loc[by_date.index]),
@@ -1529,6 +1686,7 @@ def build_series_index(dataset_dir: str | Path) -> IndexBuild:
     ).fillna("")
     if not frame.empty:
         _assign_collections(frame)
+        _split_same_date_studies(frame)
         _assign_sessions(frame)
         with_images = {
             (str(subject), str(session))
