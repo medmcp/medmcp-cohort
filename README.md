@@ -84,13 +84,14 @@ place of the index path. `.medmcp/` and other hidden folders are never indexed.
 
 **Columns of `series_index.csv`** (stable names): `dataset`, `collection`, `subject_id`,
 `session_id`, `session_date`, `session_index`, `days_since_first_session`,
-`study_uid`, `series_uid`, `series_number`, `acquisition_time` (`HH:MM:SS`), `path`, `input_kind`
+`study_uid`, `study_description`, `series_uid`, `series_number`, `acquisition_time` (`HH:MM:SS`), `path`, `input_kind`
 (dicom\|nifti\|bids), `modality`, `body_part`, `series_description`, `sequence`,
 `sequence_evidence`, `sequence_confidence` (high\|medium\|low), `contrast`
 (yes\|no\|unknown), `contrast_evidence`, `plane`
 (axial\|coronal\|sagittal\|oblique\|mixed\|unknown), `plane_evidence`, `obliquity_deg`,
 `is_3d`, `voxel_x_mm`, `voxel_y_mm`, `voxel_z_mm`, `slice_thickness_mm`,
-`n_slices`, `tr_ms`, `te_ms`, `ti_ms`, `image_type`, `is_localizer`,
+`n_slices` (distinct slice positions for enhanced multi-frame DICOM), `n_frames` (images: DICOM
+instances, or all frames of an enhanced series), `tr_ms`, `te_ms`, `ti_ms`, `image_type`, `is_localizer`,
 `is_derived`, `object_kind` (image\|mask\|non_image), `manufacturer`, `model`, `field_strength_t`, `age_at_scan`, `sex`,
 then the raw header fields `check_dataset` compares — `bids_suffix`, `name_text` (file-name tokens of a
 non-BIDS NIfTI), `protocol_name`, `scanning_sequence`, `contrast_agent` (empty when the tag is absent,
@@ -179,8 +180,8 @@ value is never a finding: a rule only fires when both sides it compares are know
 | Severity | Meaning | Kinds |
 |---|---|---|
 | `error` | Two headers contradict each other about identity or geometry; results built on the series may be wrong. | `subject_id_vs_header`, `sex_differs`, `age_backwards`, `nifti_vs_sidecar`, `qform_sform_mismatch` |
-| `warning` | Probably needs a human look. | `sequence_name_vs_content`, `plane_name_vs_orientation`, `contrast_name_vs_tag` (agent set but name says pre/nativ, or tag says none), `body_part_vs_description`, `session_order_vs_dates`, `same_date_sessions`, `missing_sequence`, `missing_instances`, `mixed_orientation`, `duplicate_series` (same name) |
-| `info` | Often legitimate; listed so nothing is hidden. | `protocol_outlier`, `placeholder_date`, `contrast_name_vs_tag` (name says contrast, tag present but empty), `irregular_slice_spacing`, `duplicate_series` (different names: possible repeat), `image_without_sidecar`, `sidecar_without_image`, `empty_folder` |
+| `warning` | Probably needs a human look. | `sequence_name_vs_content`, `plane_name_vs_orientation`, `contrast_name_vs_tag` (agent set but name says pre/nativ, or tag says none), `body_part_vs_description`, `session_order_vs_dates`, `same_date_sessions`, `same_date_studies_merged`, `invalid_session_date`, `missing_sequence`, `missing_instances`, `mixed_orientation`, `duplicate_series` (same name) |
+| `info` | Often legitimate; listed so nothing is hidden. | `protocol_outlier`, `placeholder_date`, `same_date_studies_kept_apart`, `contrast_name_vs_tag` (name says contrast, tag present but empty), `irregular_slice_spacing`, `duplicate_series` (different names: possible repeat), `image_without_sidecar`, `sidecar_without_image`, `empty_folder` |
 
 Rules and tolerances:
 
@@ -201,6 +202,13 @@ Rules and tolerances:
   TE beyond ±max(3 ms, 30 %) of the group median, or matrix / field strength
   different from the group's most frequent value. When more than 20 % of a group
   differs, a `protocol_notes` sentence describes the drift instead.
+- **Same-date studies** — `same_date_studies_merged`: a DICOM session holds
+  several StudyInstanceUIDs, and two of them have different StudyDescriptions
+  and image-series scan times that do not interleave (separate exams on one
+  date, e.g. C- and L-spine, or routine and spectroscopy). `same_date_studies_kept_apart`:
+  studies the index split into separate sessions (see *Sessions and dates*).
+- **Invalid session date** — a session label shaped like a date that is not one
+  (`ses-20181404`); the session has no date.
 - **Missing sequence** — a sequence held by at least 80 % (but not all) of at
   least 5 sessions of a collection.
 - **Duplicates** — same SeriesInstanceUID in two files; or same subject,
@@ -225,14 +233,46 @@ How the labels are derived:
   instances; tilted stacks of one plane stay that plane.
 - **Sequence** — explicit BIDS suffix, else name rules over description /
   protocol / file name (vendor and German terms), cross-checked against TR/TE/TI;
-  parameters alone or a name/parameter conflict give `low` confidence.
+  parameters alone or a name/parameter conflict give `low` confidence. A plane
+  glued to the weighting is split (`AXT1`, `AXIALT2`, `*AXT2SP`); Philips `T2ST`
+  is a STIR; `CT1` (LUMIERE, BraTS-style names) is a T1 with contrast, not a CT;
+  a bare `IR` is FLAIR / STIR / IR-T1 by TI, and low-confidence STIR without one;
+  in an MR series `PET` or `CT` in the name (`Aligned_STIRtoPET`) never names
+  the sequence.
 - **Contrast** — BIDS `ce-`, a non-empty `ContrastBolusAgent`, or keywords
   (`+C`, `post`, `Gd`, `KM` → yes; `pre`, `nativ`, `ohne KM` → no). A missing tag
   never means "no": it stays `unknown`.
 - **Sessions and dates** — study date (DICOM) or session label; placeholder
-  dates (year ≤ 1925) are ignored and noted. Intervals are pandas date
-  differences between consecutive sessions; sessions without a date are left
-  out and listed.
+  dates (year ≤ 1925) are ignored and noted. When a sidecar or `scans.tsv` /
+  `sessions.tsv` gives no date, a session label that is a date (`ses-20181104`,
+  a folder `20181104` or `2018-11-04`) is the session date; a label shaped like a
+  date that does not exist (`ses-20181404`) is noted and left undated, never
+  read as another date. Intervals are pandas date differences between
+  consecutive sessions; sessions without a date are left out and listed.
+- **Several studies on one date (DICOM)** — a session is patient + study date,
+  so every StudyInstanceUID of that date is one session (UPENN-GBM stores one
+  visit as up to 8 studies; a spine exam may be split into C/T/L studies). Two
+  studies of one date are kept apart only when both StudyDescriptions name a
+  treatment timepoint and these differ (`Preop` vs `Intraop`, `baseline` vs
+  `follow-up`, pre/post treatment) and the scan times of their original image
+  series do not interleave (masks and derived series, made later, are
+  ignored). They become sessions `<date>_<StudyDescription>` (ReMIND:
+  `1982-12-25_Preop`, `1982-12-25_Intraop`), ordered by time, with the same
+  `session_date`. Merged studies that look separate are reported by
+  `check_dataset` (`same_date_studies_merged`).
+- **Nested NIfTI folders** — below a subject- or session-like folder, a
+  processing folder (`segmentation`, `registered`, `skull_strip`, `atlas`,
+  `processed`, `masks`, `labels`, `results` ...) holds processed copies: they
+  stay with that subject and session and are `is_derived`, as are files named
+  like a copy (`_bet`, `skull_strip`, `_reg`, `r2s`, `mni` ...). The subject is
+  the nearest subject-like folder (`Patient-001`, `sub01`, `case_12`, `P7`), the
+  session the timepoint folder below it (`week-000-1`, `ses-02`, `visit3`, a
+  date). LUMIERE: 91 patients and 638 timepoints, not one subject per
+  segmentation folder.
+- **Enhanced multi-frame DICOM** — `n_slices` counts distinct slice positions
+  from the per-frame functional groups, `n_frames` all frames; `problems` spells
+  out the rest (`520 frames = 40 slice positions x 13 (volumes, echoes or image
+  types)`).
 
 ### Typical workflow
 

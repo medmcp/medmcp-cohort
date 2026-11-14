@@ -28,12 +28,48 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   coverage from the slice positions, so repeated needle-check passes over three
   positions are not mistaken for a 21-slice scan); schema version 4. A version 3
   index still loads with the columns empty.
+- `select_series` `require_in_session` and `summarize_dataset` `require` accept
+  alternatives: an inner list (`[["T2", "STIR"], "T1"]`), `"T2|STIR"` or
+  `"T2 or STIR"` is satisfied by any one sequence. The criteria JSON stores the
+  inner list; the flow step reads "session holds all of (T2 or STIR), T1".
+- Series index columns `study_description` and `n_frames`; schema version 5. An
+  older index still loads with them empty.
+- `check_dataset` kinds `same_date_studies_merged` (warning: one DICOM session
+  holds studies with different descriptions whose scan times do not
+  interleave, e.g. routine and spectroscopy, or C- and L-spine exams),
+  `same_date_studies_kept_apart` (info) and `invalid_session_date` (warning).
 - `select_series` records the index's SHA-256 and the time in
   `<name>_criteria.json`; `review_selection` refuses a manifest whose index
   changed since. Its result now points multi-input roll-outs to the review.
 
 ### Fixed
 
+- BIDS session labels holding a date (`ses-20181104`, openneuro-ds005096) were
+  ignored, so a dataset dated only by its folder names had no intervals. The
+  label is now the session date when no sidecar or table gives one; an
+  impossible date (`ses-20181404`) is noted and reported, never parsed into
+  another date. Date-named session folders outside BIDS are read the same way.
+- Nested NIfTI layouts with processed copies (LUMIERE:
+  `Patient-001/week-044/{T1,CT1,T2,FLAIR}.nii.gz` plus
+  `HD-GLIO-AUTO-segmentation/registered/…` and `DeepBraTumIA-segmentation/…`)
+  gave one subject per processing folder: 3,774 subjects and 4,232 sessions
+  instead of 91 patients and 638 timepoints. Processing folders below a subject
+  or session folder now keep their files with that subject and session and mark
+  them derived; timepoint folders with a suffix (`week-000-1`) are sessions; a
+  container folder below the session (`.../week-010/nifti/`) is not the subject.
+- `CT1` (contrast-enhanced T1) was labelled CT. It is now T1 with contrast `yes`.
+- ReMIND's pre-operative and intra-operative studies (both on the shifted date
+  1982-12-25) were merged into one session per patient. Same-date studies whose
+  descriptions name different treatment timepoints and whose scan times do not
+  interleave are now separate sessions; one visit stored as many studies
+  (UPENN-GBM: 158 study UIDs, 30 visits) stays one session.
+- Enhanced multi-frame DICOM reported frames as slices (520, 64, 256 for
+  dcm_qa_enh). `n_slices` now counts slice positions from the per-frame
+  functional groups (40, 32, 32), `n_frames` the frames, and `problems` says
+  what the rest are; slice spacing and coverage are measured for these series too.
+- Sequence names of the soft-tissue-sarcoma collection: `T2ST` (Philips STIR) was
+  T2, `Aligned_STIRtoPET_BOX` (an MR registered to PET) was PET, and `AXT1`,
+  `AXIALT1`, `AXIALT2 FSE FS`, `*AXT2SP` and `AX IR` were unknown.
 - `select_series` with `sequence: ["unknown"]` returned nothing: the series
   asked for by name were dropped as unknown values.
 - `select_series` with `subjects` matched ids exactly only, so `"001"` found no

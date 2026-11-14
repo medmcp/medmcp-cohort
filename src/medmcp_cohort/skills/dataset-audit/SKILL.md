@@ -43,6 +43,13 @@ check compares every series deterministically and records both values.
   instances, mixed geometry, duplicates, a sequence most sessions have);
   **info** = often legitimate (protocol outliers, placeholder dates, empty
   contrast tag, missing sidecars, empty folders).
+- `same_date_studies_merged`: one DICOM session holds studies that may be
+  separate exams on one date (different study descriptions, scan times that
+  do not interleave). Name them and ask whether they are one visit; the
+  `study_description` column of `series_index.csv` tells them apart.
+  `same_date_studies_kept_apart` (info) lists studies the index already split
+  (e.g. ReMIND `Preop` / `Intraop` on one shifted date): intervals of 0 days
+  between them are expected.
 - Mention up to three `protocol_notes`: they describe protocol drift across the
   whole group (several scanners, varying slice thickness), not single series.
 - Findings are not verdicts. Say that a person should look at the flagged
