@@ -48,9 +48,10 @@ survival, imputation, plots — is a tool of
 | `index_dataset` | Walk a DICOM / NIfTI / BIDS folder (headers only) and write `series_index.csv`, one row per series, plus `dataset_summary.json`. |
 | `summarize_dataset` | From the index: sessions and dates per subject, availability table, intervals between sessions (first → second and all consecutive pairs, pandas statistics) with the tables as markdown, plane/scanner/modality tallies, missing required sequences, and with `group_by="study_description"` (or `"session_id"`) subjects / sessions / series per visit description plus subjects per combination (`Intraop + Preop`). Names the clinical tables that may hold dates when the images have none. |
 | `select_series` | Filter the index by sequence, contrast, plane, modality, 3D, slice thickness, session, subjects, collection, series description and study (visit) description text (`description`, `study_description`: case-insensitive substrings or `re:` regular expressions), same-session co-occurrence (`require_in_session`) and per-subject requirements across visits (`require_in_visits`: e.g. a 'tumor seg' in the pre-op study and a 'tumor_residual seg' in the intra-op study, with subjects counted per item and for all together) → manifest CSV + per-criterion counts. Reformats are selected by default; localizers, masks and non-image objects are held back and counted. |
-| `review_selection` | Before a roll-out of a pipeline that reads several series per session: one row per subject × session × role (e.g. `T1`, `T1+contrast`, `FLAIR`) with the series a fixed order of named rules picks and why, the alternatives, and a status — `ok`, `only_derived` (only a reformat / processed copy exists), `needs_decision` (tie, complementary AP/PA or b-value series, file name vs header conflict, unconfirmable contrast), `multiple_stations` (C/T/L-spine or body stations: not alternatives) or `missing` → `<name>_review.csv` + `.html` + `.json`. |
-| `confirm_selection` | Apply the user's overrides (a series, or `exclude`), refuse while a `needs_decision` / `multiple_stations` row is open, write `<name>_confirmed.csv` (exactly one series per role per subject-session, the layout the core's roll-out binds by role) and `<name>_confirmed.json` (provenance: SHA-256 of the manifest, source selection and index, rule version and order, every decision and override with time, note, counts). |
-| `check_dataset` | Find discrepancies from the index: names vs image headers, folder subject vs PatientID, session order and dates, sex/age across sessions, protocol outliers and drift, missing scans and sidecars, broken or duplicate series, NIfTI header vs sidecar → `discrepancies.csv` with severities. |
+| `query_index` | Count series, sessions and subjects of the index matching a filter on any index column (`series_description` / `study_description` / `path` / `image_type` by substring or `re:`, the others exactly), per combination of up to three `group_by` fields → markdown + `query_groups.csv`. Answers "how many X per Y" without grepping the index. |
+| `review_selection` | Before a roll-out of a pipeline that reads several series per session: one row per subject × session × role (e.g. `T1`, `T1+contrast`, `FLAIR`) with the series a fixed order of named rules picks and why, the alternatives, and a status — `ok`, `only_derived` (only a reformat / processed copy exists), `needs_decision` (tie, complementary AP/PA or b0 + b-value series, file name vs header conflict, unconfirmable contrast, a pick under 80 % of the widest candidate's coverage, CT kernels to choose, a 3D series in another plane to reslice), `multiple_stations` (C/T/L-spine or body stations: not alternatives) or `missing` → `<name>_review.csv` + `.html` + `.json`. |
+| `confirm_selection` | Only with the user's reply quoted verbatim (`user_reply`; self-written notes such as "User approved" or "Automatic confirmation" and calls seconds after the review are refused). Apply the user's overrides (a series, or `exclude`), refuse while a `needs_decision` / `multiple_stations` row is open, write `<name>_confirmed.csv` (exactly one series per role per subject-session, the layout the core's roll-out binds by role) and `<name>_confirmed.json` (provenance: SHA-256 of the manifest, source selection and index, rule version and order, every decision and override with time, the user's reply, note, counts). |
+| `check_dataset` | Find discrepancies from the index: names vs image headers, folder subject vs PatientID, session order and dates, sex/age across sessions, protocol outliers and drift, missing scans and sidecars, broken series, series stored twice (same SeriesNumber + AcquisitionTime under other UIDs, listed per session in `stored_twice`) apart from repeated acquisitions, NIfTI header vs sidecar → `discrepancies.csv` with severities. |
 | `ingest_table` | Read a CSV/TSV/XLSX (clinical scores, demographics) into an AnnData cohort; optional `session_col` for longitudinal data. |
 | `define_cohort` | Select a sub-cohort by inclusion/exclusion criteria (e.g. females 40–50) → filtered cohort + a CONSORT-style flow. |
 | `flow_diagram` | Participant flow diagram (CONSORT-style: main boxes down, exclusion boxes to the side) for CONSORT / STARD / STROBE / CLAIM, chained from the files the selection tools wrote: the `select_series` flow, the `confirm_selection` record (sessions left out at review, series not chosen for a role), exclusion lists (subject / session / series + reason, e.g. failed QC or failed segmentation), chosen `check_dataset` findings and a `define_cohort` flow. Counts per box in subjects, sessions and series, all computed from those files → PNG + SVG + PDF + `<name>_counts.csv` (per step and reason). |
@@ -108,7 +109,8 @@ change):
 |---|---|
 | `schema_version`, `tool`, `tool_version`, `created` | Index layout version, writer, stack version, UTC timestamp. |
 | `dataset`, `dataset_dir`, `index_path`, `summary_path`, `problems_path` | Name (BIDS `Name` or folder name) and absolute paths (`problems_path` is null without problems). |
-| `newest_mtime`, `n_files_seen` | Newest modification time found in the folder (UTC) and files visited; a newer file on disk means the index is stale. |
+| `newest_mtime`, `n_files_seen` | Newest modification time found in the folder (UTC) and files visited. |
+| `engine`, `fingerprint` | Hash of the indexing code, and `{n_files, newest_mtime}` of the folder (dot folders and the index's own folder skipped). Every tool that reads the index compares both and refuses a stale index (other rules, files added, removed or changed) with the `index_dataset` call that rebuilds it. |
 | `n_subjects`, `n_sessions`, `n_series` | Counts; a session is a subject's study date (DICOM) or session label (BIDS/NIfTI). |
 | `sessions_per_subject` | `{min, median, max}`. |
 | `n_subjects_with_2plus_sessions` | Subjects with follow-up. |
@@ -123,7 +125,8 @@ change):
 | `n_tables`, `tables`, `tables_path` | Tabular files found; up to 8 of them as `{path, n_rows, n_columns, subject_columns, date_columns, time_columns, session_columns}` (those with date or time columns first); path of `tables.csv` or null. |
 | `n_series_with_problems`, `n_problems`, `problems`, `problem_examples` | Series with a note; dataset-level problems in total, per kind, and up to three example paths per kind. |
 
-`schema_version` is 6: version 2 added `collection`, `object_kind` and the plane
+`schema_version` is 7: version 7 added `engine` and `fingerprint` (an index without
+them is stale); version 2 added `collection`, `object_kind` and the plane
 value `mixed`; version 3 added the raw header fields for `check_dataset`; version
 4 added `acquisition_time` and `extent_mm`, version 5 `study_description` and
 `n_frames`, version 6 `days_basis` (an index of version 3 to 5 still loads, with
@@ -285,15 +288,23 @@ criterion of `select_series` restrict to one of them.
 several series per session needs exactly one per input; the core skips a
 session where a role is absent or present twice. `review_selection` applies,
 per subject × session × role, these named rules in order (configurable with
-`prefer`): `drop_localizers_derived` (derived kept, flagged `only_derived`,
-when nothing else exists) → `requested_plane` → `identical_copies` (one
-acquisition stored twice counts once) → `complementary_series` (AP/PA or
-b-value partners: `needs_decision`) → `same_station` (z-extents overlapping
-< 80 %: `multiple_stations`) → `full_coverage` (drop < 50 % of the largest
-through-plane extent; a pick under 60 % is flagged) → `prefer_3d` →
+`prefer`; rules v3): `drop_localizers_derived` (derived kept, flagged
+`only_derived`, when nothing else exists) → `requested_plane` →
+`requested_kernel` (CT: a role such as `"CT@axial soft-tissue"` keeps ST / soft /
+standard / B30-B4x over LG / lung / bone / sharp reconstructions; without a
+kernel in the role, candidates of different kernels are `needs_decision`) →
+`identical_copies` (one acquisition stored twice, also across StudyInstanceUIDs,
+counts once) → `complementary_series` (AP/PA or b0 + b1500 partners:
+`needs_decision`) → `same_station` (z-extents overlapping < 80 %:
+`multiple_stations`) → `full_coverage` (drop < 50 % of the largest
+through-plane extent; a pick under 80 % of it is `needs_decision`, so a 52 mm
+needle-guidance series never beats the 100 mm scan) → `prefer_3d` →
 `thinnest_slices` → `highest_inplane_resolution` → `latest_series`. A tie after
 all rules, a file name contradicting the header, or a pick whose contrast is
-unknown is `needs_decision`, never a silent pick. A bare role next to the same
+unknown is `needs_decision`, never a silent pick. A role with a plane
+(`T2@axial`) whose session holds only a 3D series in another plane gets
+`needs_decision` ("needs reslice") with that series, not `missing`; a 2D one, or
+one the selection's criteria left out, is named in the missing row's reason. A bare role next to the same
 sequence with contrast means the other state (`["T1", "T1+contrast"]` reads as
 `T1-contrast`, `T1+contrast`). A role may name alternatives — `"T2|STIR"`,
 `"T2 or STIR"` or `["T2", "STIR"]` — one series per session chosen among both by
@@ -301,7 +312,8 @@ the same rules; its label (and the confirmed manifest's `sequence` and `role`)
 is `T2|STIR`, which the core binds as one role. `confirm_selection` writes the roll-out manifest
 with the role in the `sequence` / `contrast` / `plane` columns the core matches
 (the index's own labels kept as `index_sequence`, `index_contrast`,
-`index_plane`) and refuses while a decision is open.
+`index_plane`) and refuses while a decision is open, without the user's verbatim
+reply (`user_reply`), or within 20 s of the review (the same turn).
 
 **What `select_series` leaves out by default.** Localizers / scouts / topograms
 (`include_localizers`) and masks or non-image objects (`include_masks`).
@@ -345,8 +357,8 @@ compressed data would need codecs), nor are MetaImage / NRRD files.
 | Severity | Meaning | Kinds |
 |---|---|---|
 | `error` | Two headers contradict each other about identity or geometry, or the image data is damaged; results built on the series may be wrong. | `subject_id_vs_header`, `shared_patient_id`, `sex_differs`, `age_backwards`, `nifti_vs_sidecar`, `qform_sform_mismatch`, `damaged_file`, `degenerate_affine` |
-| `warning` | Probably needs a human look. | `sequence_name_vs_content`, `plane_name_vs_orientation`, `contrast_name_vs_tag` (agent set but name says pre/nativ, or tag says none), `body_part_vs_description`, `session_order_vs_dates`, `same_date_sessions`, `same_date_studies_merged`, `invalid_session_date`, `missing_sequence`, `missing_instances`, `mixed_orientation`, `duplicate_series` (same name), `archive_not_indexed` (info when the folder also holds images), `no_images`, `missing_geometry`, `split_series`, `shared_series_uid`, `mixed_matrix`, `invalid_scaling`, `non_finite_voxels`, `empty_file`, `symlink_loop`, `missing_series_uid`, `split_patient_id` |
-| `info` | Often legitimate; listed so nothing is hidden. | `protocol_outlier`, `placeholder_date`, `same_date_studies_kept_apart`, `contrast_name_vs_tag` (name says contrast, tag present but empty), `irregular_slice_spacing`, `duplicate_series` (different names: possible repeat), `image_without_sidecar`, `sidecar_without_image`, `empty_folder`, `text_encoding`, `raw_dicom`, `unrecognised_file`, `symlink_not_followed`, `unsupported_image_format`, `nifti_vs_sidecar` for ReconMatrixPE (Philips, resampled or cropped data differ legitimately) |
+| `warning` | Probably needs a human look. | `sequence_name_vs_content`, `plane_name_vs_orientation`, `contrast_name_vs_tag` (agent set but name says pre/nativ, or tag says none), `body_part_vs_description`, `session_order_vs_dates`, `same_date_sessions`, `same_date_studies_merged`, `invalid_session_date`, `missing_sequence`, `missing_instances`, `mixed_orientation`, `duplicate_series` (one acquisition stored more than once: same SeriesNumber and AcquisitionTime under several UIDs, or files sharing a UID; also same-geometry series without a recorded number or time and the same name), `archive_not_indexed` (info when the folder also holds images), `no_images`, `missing_geometry`, `split_series`, `shared_series_uid`, `mixed_matrix`, `invalid_scaling`, `non_finite_voxels`, `empty_file`, `symlink_loop`, `missing_series_uid`, `split_patient_id` |
+| `info` | Often legitimate; listed so nothing is hidden. | `protocol_outlier`, `placeholder_date`, `same_date_studies_kept_apart`, `contrast_name_vs_tag` (name says contrast, tag present but empty), `irregular_slice_spacing`, `repeated_series` (same protocol and position, another series number or time: a repeat, not a copy), `duplicate_series` (no number or time recorded, different names: possible repeat), `image_without_sidecar`, `sidecar_without_image`, `empty_folder`, `text_encoding`, `raw_dicom`, `unrecognised_file`, `symlink_not_followed`, `unsupported_image_format`, `nifti_vs_sidecar` for ReconMatrixPE (Philips, resampled or cropped data differ legitimately) |
 
 Rules and tolerances:
 
