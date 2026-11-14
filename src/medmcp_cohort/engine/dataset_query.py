@@ -47,6 +47,8 @@ CRITERIA_KEYS: Final = (
     "contrast",
     "plane",
     "modality",
+    "description",
+    "study_description",
     "is_3d",
     "min_slice_thickness_mm",
     "max_slice_thickness_mm",
@@ -54,11 +56,19 @@ CRITERIA_KEYS: Final = (
     "subjects",
     "collection",
     "require_in_session",
+    "require_in_visits",
     "include_localizers",
     "include_masks",
     "exclude_derived",
     "unknown_policy",
 )
+
+#: Keys of one ``require_in_visits`` item: what one series of the subject must match.
+VISIT_ITEM_KEYS: Final = ("description", "study_description", "sequence", "modality")
+#: Index columns ``summarize_dataset(group_by=...)`` can count by.
+GROUP_BY_FIELDS: Final = ("study_description", "session_id")
+#: Prefix that makes a text pattern a regular expression instead of a substring.
+REGEX_PREFIX: Final = "re:"
 
 _MAX_LISTED = 12
 _MAX_HINT_TABLES = 4
@@ -269,6 +279,68 @@ def _requirement_mask(
     return mask
 
 
+def parse_text_patterns(value: object, key: str) -> list[str]:
+    """Validate the text patterns of a ``description`` / ``study_description`` criterion.
+
+    Args:
+        value: One pattern or a list of them. A pattern is a case-insensitive
+            substring (``"tumor seg"``), or a regular expression after ``re:``
+            (``"re:^tumou?r seg"``), searched case-insensitively.
+        key: The criterion name, for error messages.
+
+    Returns:
+        The patterns, stripped, in the given order.
+
+    Raises:
+        ValueError: On an empty pattern list or an invalid regular expression.
+    """
+    raw = _as_list(value, key)
+    patterns = [str(item).strip() for item in raw if str(item).strip()]
+    if not patterns:
+        raise ValueError(
+            f"{key} needs at least one text, e.g. ['tumor seg'] (case-insensitive substring) "
+            "or ['re:^t1.*post'] (regular expression after 're:')"
+        )
+    for pattern in patterns:
+        if pattern.lower().startswith(REGEX_PREFIX):
+            try:
+                re.compile(pattern[len(REGEX_PREFIX) :])
+            except re.error as exc:
+                raise ValueError(
+                    f"invalid regular expression in {key}: {pattern!r} ({exc})"
+                ) from exc
+    return patterns
+
+
+def text_mask(values: pd.Series, patterns: Sequence[str]) -> pd.Series:
+    """Rows whose text matches any of *patterns* (substring, or regex after ``re:``)."""
+    text = values.astype(str)
+    lower = text.str.lower()
+    mask = pd.Series(False, index=values.index)
+    for pattern in patterns:
+        if pattern.lower().startswith(REGEX_PREFIX):
+            regex = re.compile(pattern[len(REGEX_PREFIX) :], re.IGNORECASE)
+            found = [regex.search(item) is not None for item in text]
+            mask |= pd.Series(found, index=values.index, dtype=bool)
+        else:
+            mask |= lower.str.contains(pattern.lower(), regex=False)
+    return mask
+
+
+def visit_text(frame: pd.DataFrame) -> pd.Series:
+    """How each series' visit is described: its study description, else its session label.
+
+    DICOM studies carry a StudyDescription (``Preop``); BIDS and NIfTI folders do
+    not, and their session label (``ses-preop``) is the only description.
+    """
+    study = col(frame, "study_description").astype(str)
+    return study.where(study.str.strip() != "", col(frame, "session_id").astype(str))
+
+
+def _patterns_text(patterns: Sequence[str]) -> str:
+    return " or ".join(f"'{pattern}'" for pattern in patterns)
+
+
 def _session_keys(frame: pd.DataFrame) -> pd.Series:
     """One string per subject-session, for counting and set operations."""
     return col(frame, "subject_id") + "\x1f" + col(frame, "session_id")
@@ -327,6 +399,7 @@ class DatasetSummary:
         missing: One row per session lacking a required sequence (empty when no
             requirement was given).
         undated: One row per session without a usable date.
+        groups: One row per value of ``group_by`` (empty without it).
         facts: Small JSON-serialisable figures for the tool result.
     """
 
@@ -336,6 +409,7 @@ class DatasetSummary:
     missing: pd.DataFrame
     undated: pd.DataFrame
     facts: dict[str, Any] = field(default_factory=lambda: {})
+    groups: pd.DataFrame = field(default_factory=pd.DataFrame)
 
 
 def _date_sources_note(frame: pd.DataFrame, n_dated: int, n_sessions: int) -> str:
@@ -456,12 +530,67 @@ def _tables_hint(tables: pd.DataFrame | None, collection: str | None) -> tuple[s
     return hint, [str(path) for path in useful["path"]]
 
 
+_NO_VALUE = "(none)"
+
+
+def _joined_values(values: pd.Series) -> str:
+    """``Intraop + Preop``: the distinct values of one subject, sorted."""
+    return " + ".join(sorted({str(value) for value in values}))
+
+
+def group_counts(frame: pd.DataFrame, group_by: str) -> tuple[pd.DataFrame, pd.DataFrame]:
+    """Subjects, sessions and series per value of *group_by*, and value combinations.
+
+    Every series counts, masks and localizers included. Values are compared as
+    written (``Preop`` and ``PREOP`` are two values); an empty value is
+    ``(none)``.
+
+    Args:
+        frame: The index (already restricted to a collection, if any).
+        group_by: ``"study_description"`` or ``"session_id"``.
+
+    Returns:
+        ``(groups, combinations)``: ``groups`` has one row per value with
+        ``n_subjects``, ``n_sessions`` and ``n_series``; ``combinations`` has one
+        row per set of values a subject has (``"Intraop + Preop"``) with
+        ``n_subjects``, most common first.
+    """
+    values = col(frame, group_by).astype(str).str.strip().replace("", _NO_VALUE)
+    work = pd.DataFrame(
+        {
+            "value": values,
+            "subject_id": col(frame, "subject_id").astype(str),
+            "session": _session_keys(frame),
+        }
+    )
+    groups = (
+        work.groupby("value", sort=True)
+        .agg(
+            n_subjects=("subject_id", "nunique"),
+            n_sessions=("session", "nunique"),
+            n_series=("session", "size"),
+        )
+        .reset_index()
+        .rename(columns={"value": group_by})
+        .sort_values(["n_subjects", group_by], ascending=[False, True], kind="stable")
+        .reset_index(drop=True)
+    )
+    per_subject = work.groupby("subject_id")["value"].agg(_joined_values)
+    combinations = (
+        per_subject.value_counts().rename_axis("values").reset_index(name="n_subjects")
+        if len(per_subject)
+        else pd.DataFrame(columns=pd.Index(["values", "n_subjects"]))
+    )
+    return groups, combinations
+
+
 def summarize_index(
     frame: pd.DataFrame,
     require: Sequence[str | Sequence[str]] = (),
     *,
     tables: pd.DataFrame | None = None,
     collection: str | None = None,
+    group_by: str | None = None,
 ) -> DatasetSummary:
     """Describe a dataset from its series index.
 
@@ -473,14 +602,22 @@ def summarize_index(
         tables: The table inventory from :func:`load_tables`, used to point at
             clinical tables when the images carry no dates.
         collection: Restrict the summary to one collection of the folder.
+        group_by: ``"study_description"`` or ``"session_id"``: count subjects,
+            sessions and series per value, and subjects per combination of
+            values (``Intraop + Preop``); see :func:`group_counts`.
 
     Returns:
         A :class:`DatasetSummary` with the tables and the summary figures.
 
     Raises:
-        ValueError: If a requirement names an unknown sequence.
+        ValueError: If a requirement names an unknown sequence or ``group_by``
+            an unknown field.
     """
     requirements = [parse_requirement_group(item) for item in require]
+    if group_by is not None and group_by not in GROUP_BY_FIELDS:
+        raise ValueError(
+            f"invalid group_by {group_by!r}. Valid values: {', '.join(GROUP_BY_FIELDS)}."
+        )
     all_collections = collection_breakdown(frame)
     frame = filter_collection(frame, collection)
     assigned = rows(frame, col(frame, "session_id") != "").copy()
@@ -788,7 +925,17 @@ def summarize_index(
     missing = pd.DataFrame(
         missing_rows, columns=pd.Index(["subject_id", "session_id", "session_index", "missing"])
     )
-    return DatasetSummary(sessions, availability, intervals, missing, undated, facts)
+    groups, combinations = (
+        group_counts(frame, group_by) if group_by else (pd.DataFrame(), pd.DataFrame())
+    )
+    facts["group_by"] = group_by
+    facts["groups"] = cast("list[dict[str, Any]]", groups.to_dict("records")) if group_by else None
+    facts["group_combinations"] = (
+        dict(zip(combinations["values"], combinations["n_subjects"].astype(int), strict=True))
+        if group_by
+        else None
+    )
+    return DatasetSummary(sessions, availability, intervals, missing, undated, facts, groups)
 
 
 # --------------------------------------------------------------------------- #
@@ -816,6 +963,11 @@ class Selection:
             when not applicable).
         subjects_not_found: Ids of the ``subjects`` criterion that match no
             subject of the index, not even ignoring case and a ``sub-`` prefix.
+        visit_requirements: Per ``require_in_visits`` item, its text and how many
+            subjects meet it on its own (and how many do not), counted on every
+            series of the collection.
+        n_subjects_meeting_all_visit_requirements: Subjects meeting every item
+            (each item may be met in a different visit), or None.
     """
 
     selected: pd.DataFrame
@@ -826,6 +978,8 @@ class Selection:
     n_masks_held_back: int
     n_sessions_if_unknown_contrast_counted: int | None
     subjects_not_found: list[str] = field(default_factory=lambda: [])
+    visit_requirements: list[dict[str, object]] = field(default_factory=lambda: [])
+    n_subjects_meeting_all_visit_requirements: int | None = None
 
 
 def _as_list(value: object, key: str) -> list[Any]:
@@ -845,6 +999,64 @@ def _choices(values: list[Any], key: str, valid: Sequence[str]) -> list[str]:
             raise ValueError(f"invalid {key} {value!r}. Valid values: {', '.join(valid)}.")
         chosen.append(match)
     return chosen
+
+
+def _visit_item(item: object, number: int) -> dict[str, Any]:
+    """Validate one ``require_in_visits`` item into its canonical form."""
+    example = "{'study_description': 'preop', 'description': 'tumor seg'}"
+    if not isinstance(item, Mapping):
+        raise ValueError(
+            f"require_in_visits item {number} must be an object such as {example}, got {item!r}"
+        )
+    fields = cast("Mapping[object, object]", item)
+    unknown = [str(name) for name in fields if name not in VISIT_ITEM_KEYS]
+    if unknown:
+        raise ValueError(
+            f"require_in_visits item {number} has unknown keys {unknown}. Valid keys: "
+            f"{', '.join(VISIT_ITEM_KEYS)}."
+        )
+    clean: dict[str, Any] = {}
+    for name, value in fields.items():
+        if value is None:
+            continue
+        if name in {"description", "study_description"}:
+            clean[str(name)] = parse_text_patterns(value, f"require_in_visits[{number}].{name}")
+        elif name == "sequence":
+            clean["sequence"] = _canonical_requirement(parse_requirement_group(value))
+        else:
+            clean["modality"] = [str(part).strip().upper() for part in _as_list(value, "modality")]
+    if not clean:
+        raise ValueError(f"require_in_visits item {number} is empty; write it like {example}")
+    return clean
+
+
+def visit_item_mask(frame: pd.DataFrame, item: Mapping[str, Any]) -> pd.Series:
+    """Series that satisfy one ``require_in_visits`` item on their own."""
+    mask = pd.Series(True, index=frame.index)
+    if "description" in item:
+        mask &= text_mask(col(frame, "series_description"), item["description"])
+    if "study_description" in item:
+        mask &= text_mask(visit_text(frame), item["study_description"])
+    if "sequence" in item:
+        mask &= _requirement_mask(frame, parse_requirement_group(item["sequence"]))
+    if "modality" in item:
+        mask &= col(frame, "modality").str.upper().isin(item["modality"])
+    return mask
+
+
+def visit_item_text(item: Mapping[str, Any]) -> str:
+    """``a series described as 'tumor seg' in a visit described as 'preop'``."""
+    text = "a"
+    if "sequence" in item:
+        text += " " + requirement_text(parse_requirement_group(item["sequence"]))
+    text += " series"
+    if "modality" in item:
+        text += f" (modality {' or '.join(item['modality'])})"
+    if "description" in item:
+        text += f" described as {_patterns_text(item['description'])}"
+    if "study_description" in item:
+        text += f" in a visit described as {_patterns_text(item['study_description'])}"
+    return text
 
 
 def validate_criteria(criteria: Mapping[str, object]) -> dict[str, Any]:
@@ -875,6 +1087,16 @@ def validate_criteria(criteria: Mapping[str, object]) -> dict[str, Any]:
             clean[key] = _choices([value], key, CONTRAST_VALUES)[0]
         elif key == "modality":
             clean[key] = [str(item).strip().upper() for item in _as_list(value, key)]
+        elif key in {"description", "study_description"}:
+            clean[key] = parse_text_patterns(value, key)
+        elif key == "require_in_visits":
+            items = [value] if isinstance(value, Mapping) else _as_list(value, key)
+            clean[key] = [_visit_item(item, n) for n, item in enumerate(items, 1)]
+            if not clean[key]:
+                raise ValueError(
+                    "require_in_visits needs at least one item, e.g. "
+                    "[{'study_description': 'preop', 'description': 'tumor seg'}]"
+                )
         elif key == "collection":
             clean[key] = str(value).strip()
         elif key == "subjects":
@@ -942,9 +1164,19 @@ def match_subjects(subject_ids: pd.Series, wanted: Sequence[str]) -> tuple[pd.Se
     return mask, missing
 
 
-def _run_selection(
-    frame: pd.DataFrame, criteria: dict[str, Any]
-) -> tuple[pd.DataFrame, list[dict[str, object]], dict[str, int], int | None]:
+@dataclass
+class _Run:
+    """What one pass of the selection produced."""
+
+    selected: pd.DataFrame
+    flow: list[dict[str, object]]
+    dropped_unknown: dict[str, int]
+    lenient_sessions: int | None
+    visit_requirements: list[dict[str, object]]
+    n_subjects_meeting_all: int | None
+
+
+def _run_selection(frame: pd.DataFrame, criteria: dict[str, Any]) -> _Run:
     policy: dict[str, str] = criteria.get("unknown_policy", {})
     flow: list[dict[str, object]] = []
     dropped_unknown: dict[str, int] = {}
@@ -989,6 +1221,9 @@ def _run_selection(
         kept = filter_collection(current, criteria["collection"])
         record(f"collection {criteria['collection']}", kept)
         current = kept
+    # Visit requirements are judged on every series of a subject, masks and
+    # localizers included: "a tumour segmentation on the pre-op scan" is a mask.
+    base = current
     if not criteria.get("include_localizers", False):
         apply("exclude localizers and calibration scans", "", ~col(current, "is_localizer"))
     if not criteria.get("include_masks", False):
@@ -1019,6 +1254,18 @@ def _run_selection(
             "modality",
             col(current, "modality").str.upper().isin(criteria["modality"]),
             col(current, "modality") == "",
+        )
+    if "description" in criteria:
+        apply(
+            f"series description matches {_patterns_text(criteria['description'])}",
+            "",
+            text_mask(col(current, "series_description"), criteria["description"]),
+        )
+    if "study_description" in criteria:
+        apply(
+            f"visit (study) described as {_patterns_text(criteria['study_description'])}",
+            "",
+            text_mask(visit_text(current), criteria["study_description"]),
         )
     if "sequence" in criteria:
         # "unknown" asked for by name is a match, not an unknown value to drop.
@@ -1092,7 +1339,33 @@ def _run_selection(
             kept,
         )
         current = kept
-    return current, flow, dropped_unknown, lenient_sessions
+
+    visit_requirements: list[dict[str, object]] = []
+    n_meeting_all: int | None = None
+    if criteria.get("require_in_visits"):
+        subjects = col(base, "subject_id").astype(str)
+        n_base = int(subjects.nunique())
+        meeting: list[set[str]] = []
+        for item in criteria["require_in_visits"]:
+            have = set(subjects[visit_item_mask(base, item)])
+            meeting.append(have)
+            visit_requirements.append(
+                {
+                    "requirement": visit_item_text(item),
+                    "n_subjects": len(have),
+                    "n_subjects_without": n_base - len(have),
+                }
+            )
+        qualifying = set.intersection(*meeting)
+        n_meeting_all = len(qualifying)
+        # One cumulative flow step per item, so the flow diagram shows each loss.
+        cumulative: set[str] = set(subjects)
+        for item, have in zip(criteria["require_in_visits"], meeting, strict=True):
+            cumulative &= have
+            kept = rows(current, col(current, "subject_id").astype(str).isin(sorted(cumulative)))
+            record(f"subject has {visit_item_text(item)}", kept)
+            current = kept
+    return _Run(current, flow, dropped_unknown, lenient_sessions, visit_requirements, n_meeting_all)
 
 
 def select_from_index(frame: pd.DataFrame, criteria: Mapping[str, object]) -> Selection:
@@ -1100,7 +1373,11 @@ def select_from_index(frame: pd.DataFrame, criteria: Mapping[str, object]) -> Se
 
     Localizers and non-image objects (masks, reports, screenshots) are excluded
     first unless the criteria say otherwise; derived image series such as
-    reformats stay in unless ``exclude_derived`` is set. ``require_in_session``
+    reformats stay in unless ``exclude_derived`` is set. ``description`` and
+    ``study_description`` match the series and visit descriptions as text.
+    ``require_in_visits`` keeps subjects that have, for every item, one series
+    matching it (in any visit; different items may be met in different visits),
+    judged on all series of the subject including masks. ``require_in_session``
     is judged on every eligible series of a session (after those exclusions), not
     only on the series that pass the
     per-series conditions, so "T1 with contrast, in sessions that also have a
@@ -1117,9 +1394,10 @@ def select_from_index(frame: pd.DataFrame, criteria: Mapping[str, object]) -> Se
         ValueError: On an invalid criterion; the message names valid values.
     """
     clean = validate_criteria(criteria)
-    selected, flow, dropped, lenient = _run_selection(frame, clean)
-    with_localizers = len(_run_selection(frame, {**clean, "include_localizers": True})[0])
-    with_masks = len(_run_selection(frame, {**clean, "include_masks": True})[0])
+    run = _run_selection(frame, clean)
+    selected = run.selected
+    with_localizers = len(_run_selection(frame, {**clean, "include_localizers": True}).selected)
+    with_masks = len(_run_selection(frame, {**clean, "include_masks": True}).selected)
     not_found = (
         match_subjects(col(frame, "subject_id"), clean["subjects"])[1]
         if ("subjects" in clean)
@@ -1127,11 +1405,13 @@ def select_from_index(frame: pd.DataFrame, criteria: Mapping[str, object]) -> Se
     )
     return Selection(
         selected,
-        flow,
-        dropped,
+        run.flow,
+        run.dropped_unknown,
         clean,
         n_localizers_held_back=with_localizers - len(selected),
         n_masks_held_back=with_masks - len(selected),
-        n_sessions_if_unknown_contrast_counted=lenient,
+        n_sessions_if_unknown_contrast_counted=run.lenient_sessions,
         subjects_not_found=not_found,
+        visit_requirements=run.visit_requirements,
+        n_subjects_meeting_all_visit_requirements=run.n_subjects_meeting_all,
     )

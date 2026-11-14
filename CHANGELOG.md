@@ -9,6 +9,23 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- `select_series` criteria `description` and `study_description`: match the
+  series description and the visit (study description, or the session label
+  where there is none) by case-insensitive substrings or `re:` regular
+  expressions, combined with the other criteria.
+- `select_series` criterion `require_in_visits`: keep subjects that have one
+  series matching each item (description, study description, sequence,
+  modality), each item possibly in a different visit, judged on every series
+  including masks. The result counts subjects per item and for all items
+  together (`visit_requirements`, `n_subjects_meeting_all_visit_requirements`),
+  says them in its sentence, and adds one flow step per item. Answers "pre-op
+  tumour segmentation and intra-op residual segmentation" in one call instead of
+  grepping the index.
+- `summarize_dataset(group_by="study_description" | "session_id")`: subjects,
+  sessions and series per value, subjects per combination of values
+  (`group_combinations`, e.g. `Intraop + Preop`), as markdown and
+  `groups_by_<field>.csv`.
+
 - Layout-robustness corpus for the dataset index (`tests/layouts/`,
   `tests/test_layout_corpus.py`): 76 synthetic layouts (PACS DICOM exports, BIDS,
   nested NIfTI, longitudinal naming, corrupted and odd files) whose ground truth

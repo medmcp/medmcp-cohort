@@ -47,6 +47,9 @@ shown. If the tools cannot answer, say so and ask — do not fall back to a scri
 | "How many subjects in the cross-sectional part?" (folder with several collections) | `index_dataset` → `collections`; `summarize_dataset(collection=...)` |
 | "Only the coronal ones" / "only FLAIR" / "only the first session" | `select_series` |
 | "Who has T1 with contrast and FLAIR in one session?" | `select_series` with `require_in_session` |
+| "How many have both a pre-op and an intra-op study?" / "per visit type" | `summarize_dataset(group_by="study_description")` → `group_combinations` |
+| "Series called 'tumor seg'" / "only the pre-op study" | `select_series` with `description` / `study_description` |
+| "Who has a tumour segmentation pre-op AND a residual segmentation intra-op?" | `select_series` with `require_in_visits` |
 | "Pick the T1, T1+contrast and FLAIR for every session" / "run this pipeline on every session" (several inputs) | `select_series` → `review_selection` → user confirms → `confirm_selection` (see below) |
 | "Is anything wrong / inconsistent?" / "Are the labels right?" | `check_dataset` (skill `dataset-audit`) |
 | "Flow diagram" / "CONSORT / STARD figure" / "how many were excluded and why?" | `flow_diagram` (see below) |
@@ -102,6 +105,39 @@ selections combined by hand:
 select_series(index_path="/data/study",
               criteria={"require_in_session": [["T2", "STIR"], "T1"]})
 ```
+
+Names in the series or study description (segmentation names, "Preop" /
+"Intraop", protocol names) are criteria too. NEVER grep, awk or read
+`series_index.csv` to count them: `description` matches the series description,
+`study_description` the visit (StudyDescription, or the session label such as
+`ses-preop` when there is none); both take case-insensitive substrings, any of a
+list, or a regular expression after `re:`. Segmentations are masks: add
+`"include_masks": true` to have them in the manifest.
+
+"How many patients have a pre-op and an intra-op MRI?"
+
+```
+summarize_dataset(index_path="/data/remind", group_by="study_description")
+```
+
+Report `groups_table_markdown` and `group_combinations` (`"Intraop + Preop": 114`
+= patients with both).
+
+"For how many is there a tumour segmentation pre-op and a residual-tumour
+segmentation intra-op?" — one call; each item may be met in a different visit:
+
+```
+select_series(index_path="/data/remind",
+              criteria={"require_in_visits": [
+                  {"study_description": "preop", "description": "tumor seg"},
+                  {"study_description": "intraop", "description": "tumor_residual seg"}]})
+```
+
+`visit_requirements` gives subjects per item and
+`n_subjects_meeting_all_visit_requirements` those meeting all; the result
+sentence says both. These are subjects, not series. An item takes
+`description`, `study_description`, `sequence` (`"T1+contrast"` notation) and
+`modality`, all for the same series.
 
 Other criteria: `sequence`, `contrast` (`"yes"`/`"no"`), `modality`, `is_3d`,
 `min_slice_thickness_mm` / `max_slice_thickness_mm`, `session_index` (1 = first

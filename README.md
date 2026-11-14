@@ -46,8 +46,8 @@ survival, imputation, plots — is a tool of
 | Tool | Description |
 |---|---|
 | `index_dataset` | Walk a DICOM / NIfTI / BIDS folder (headers only) and write `series_index.csv`, one row per series, plus `dataset_summary.json`. |
-| `summarize_dataset` | From the index: sessions and dates per subject, availability table, intervals between sessions (first → second and all consecutive pairs, pandas statistics) with the tables as markdown, plane/scanner/modality tallies, missing required sequences. Names the clinical tables that may hold dates when the images have none. |
-| `select_series` | Filter the index by sequence, contrast, plane, modality, 3D, slice thickness, session, subjects, collection and same-session co-occurrence → manifest CSV + per-criterion counts. Reformats are selected by default; localizers, masks and non-image objects are held back and counted. |
+| `summarize_dataset` | From the index: sessions and dates per subject, availability table, intervals between sessions (first → second and all consecutive pairs, pandas statistics) with the tables as markdown, plane/scanner/modality tallies, missing required sequences, and with `group_by="study_description"` (or `"session_id"`) subjects / sessions / series per visit description plus subjects per combination (`Intraop + Preop`). Names the clinical tables that may hold dates when the images have none. |
+| `select_series` | Filter the index by sequence, contrast, plane, modality, 3D, slice thickness, session, subjects, collection, series description and study (visit) description text (`description`, `study_description`: case-insensitive substrings or `re:` regular expressions), same-session co-occurrence (`require_in_session`) and per-subject requirements across visits (`require_in_visits`: e.g. a 'tumor seg' in the pre-op study and a 'tumor_residual seg' in the intra-op study, with subjects counted per item and for all together) → manifest CSV + per-criterion counts. Reformats are selected by default; localizers, masks and non-image objects are held back and counted. |
 | `review_selection` | Before a roll-out of a pipeline that reads several series per session: one row per subject × session × role (e.g. `T1`, `T1+contrast`, `FLAIR`) with the series a fixed order of named rules picks and why, the alternatives, and a status — `ok`, `only_derived` (only a reformat / processed copy exists), `needs_decision` (tie, complementary AP/PA or b-value series, file name vs header conflict, unconfirmable contrast), `multiple_stations` (C/T/L-spine or body stations: not alternatives) or `missing` → `<name>_review.csv` + `.html` + `.json`. |
 | `confirm_selection` | Apply the user's overrides (a series, or `exclude`), refuse while a `needs_decision` / `multiple_stations` row is open, write `<name>_confirmed.csv` (exactly one series per role per subject-session, the layout the core's roll-out binds by role) and `<name>_confirmed.json` (provenance: SHA-256 of the manifest, source selection and index, rule version and order, every decision and override with time, note, counts). |
 | `check_dataset` | Find discrepancies from the index: names vs image headers, folder subject vs PatientID, session order and dates, sex/age across sessions, protocol outliers and drift, missing scans and sidecars, broken or duplicate series, NIfTI header vs sidecar → `discrepancies.csv` with severities. |
@@ -75,7 +75,7 @@ medmcp-stats as `describe_table`, `table_one`, `regress`, `survival_analysis`
 | `tables.csv` | Tabular files (CSV/TSV/XLSX) found in the folder: path, rows, column names and which columns look like a subject id, a date, a time span or a visit label. Header rows only; nothing is computed from them. |
 
 `check_dataset` adds `discrepancies.csv` (see below). `summarize_dataset` adds `sessions.csv`, `availability.csv`,
-`session_intervals.csv`, `sessions_without_date.csv` and `missing_required.csv`; `select_series` adds
+`session_intervals.csv`, `sessions_without_date.csv`, `missing_required.csv` and `groups_by_<field>.csv` (with `group_by`); `select_series` adds
 `<name>_series.csv` and `<name>_criteria.json` (the criteria as applied, the
 per-criterion flow, which `flow_diagram` reads, and the index's SHA-256);
 `review_selection` adds `<name>_review.csv/.html/.json` and `confirm_selection`
@@ -308,6 +308,26 @@ with the role in the `sequence` / `contrast` / `plane` columns the core matches
 Derived image series — reformats such as a coronal MPR, vendor-processed images
 — are selected like any other and marked `is_derived`; `exclude_derived` drops
 them.
+
+**Selecting by description, per visit.** `description` matches the series
+description and `study_description` the visit (the DICOM StudyDescription, or
+the session label where there is none, e.g. BIDS `ses-preop`); each takes a list
+of case-insensitive substrings, or regular expressions after `re:`.
+`require_in_visits` keeps subjects that have, for every item, one series
+matching all of the item's keys (`description`, `study_description`,
+`sequence`, `modality`); different items may be met in different visits, and
+masks count, so segmentations can be required. On ReMIND (114 patients, a
+`Preop` and an `Intraop` study each):
+
+```python
+select_series(index_path, {"require_in_visits": [
+    {"study_description": "preop", "description": "tumor seg"},
+    {"study_description": "intraop", "description": "tumor_residual seg"},
+]})
+# Of 114 subjects, 113 have a series described as 'tumor seg' in a visit described
+# as 'preop'; 58 have a series described as 'tumor_residual seg' in a visit described
+# as 'intraop'; 57 have all of these.
+```
 
 ### Discrepancy check
 
