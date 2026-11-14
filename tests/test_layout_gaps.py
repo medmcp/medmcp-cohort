@@ -7,10 +7,15 @@ files. Each test builds the smallest tree that shows one rule.
 
 from __future__ import annotations
 
+import gzip
 import json
+import os
+import struct
 from pathlib import Path
 from typing import Any, cast
 
+import nibabel as nib
+import numpy as np
 import pandas as pd
 import pydicom
 import pytest
@@ -23,8 +28,12 @@ from medmcp_cohort.engine.dataset_index import (
     rows,
     session_label_date,
 )
+from medmcp_cohort.engine.deep_check import read_nifti_fully
 from medmcp_cohort.tools.dataset import check_dataset, index_dataset
-from tests.dataset_fixtures import by_file_name, write_nifti, write_series
+from tests.dataset_fixtures import SAGITTAL, by_file_name, write_nifti, write_series
+
+# pydicom warns about the broken values these tests write on purpose.
+pytestmark = pytest.mark.filterwarnings("ignore::UserWarning")
 
 
 def _findings(root: Path, tmp_path: Path, **options: object) -> pd.DataFrame:
@@ -423,3 +432,304 @@ def test_mosaic_without_slice_count_says_so(tmp_path: Path) -> None:
     row = build_series_index(tmp_path / "d").frame.iloc[0]
     assert (row["n_slices"], row["n_frames"]) == ("", 5)
     assert "MOSAIC: slices per mosaic not in the header" in row["problems"]
+
+
+# --------------------------------------------------------------------------- #
+# Damaged and unusual files
+# --------------------------------------------------------------------------- #
+
+
+def _t2(folder: Path, n: int = 4, description: str = "t2_tse_tra", **tags: object) -> str:
+    return write_series(
+        folder,
+        patient="P1",
+        study_date="20230301",
+        description=description,
+        n=n,
+        study_uid="1.2.9",
+        **cast("dict[str, Any]", tags),
+    )
+
+
+def _strip_preamble(path: Path, target: Path) -> None:
+    """Write *path*'s dataset as a raw implicit-VR dataset (no preamble, no DICM)."""
+    ds = pydicom.dcmread(path)
+    del ds.file_meta
+    ds.preamble = None
+    target.parent.mkdir(parents=True, exist_ok=True)
+    ds.save_as(target, implicit_vr=True, little_endian=True, enforce_file_format=False)
+
+
+def test_raw_dicom_without_preamble_is_indexed(tmp_path: Path) -> None:
+    """Raw datasets, with .dcm or without extension, are read with force and noted."""
+    root = tmp_path / "d"
+    _t2(tmp_path / "src", n=3)
+    for number, path in enumerate(sorted((tmp_path / "src").iterdir())):
+        _strip_preamble(path, (root / "s" / (f"IM{number}" if number else "a.dcm")))
+    frame = build_series_index(root).frame
+    assert len(frame) == 1 and frame.iloc[0]["n_slices"] == 3
+    assert "3 file(s) without DICOM preamble" in frame.iloc[0]["problems"]
+    assert len(_kind(_findings(root, tmp_path), "raw_dicom")) == 1
+
+
+def test_dicom_cut_inside_pixel_data_is_reported(tmp_path: Path) -> None:
+    """A file shorter than its PixelData element is a damaged instance."""
+    root = tmp_path / "d"
+    _t2(root / "s")
+    last = sorted((root / "s").iterdir())[-1]
+    last.write_bytes(last.read_bytes()[:-3])
+    build = build_series_index(root)
+    damaged = [p for p in build.problems if p.kind == "damaged_dicom"]
+    assert [Path(p.path).name for p in damaged] == [last.name]
+    assert "file ends inside PixelData (5 of 8 bytes present)" in damaged[0].detail
+    assert "damaged instances" in build.frame.iloc[0]["problems"]
+    found = _kind(_findings(root, tmp_path), "damaged_file")
+    assert len(found) == 1 and found.iloc[0]["severity"] == "error"
+
+
+def test_pixel_data_shorter_than_its_matrix(tmp_path: Path) -> None:
+    """A complete file whose PixelData holds fewer bytes than Rows x Columns x bits."""
+    root = tmp_path / "d"
+    _t2(root / "s", n=1)
+    path = next((root / "s").iterdir())
+    ds = pydicom.dcmread(path)
+    ds.PixelData = b"\x00\x00"
+    ds.save_as(path)
+    problems = build_series_index(root).problems
+    assert any("PixelData holds 2 bytes" in p.detail for p in problems)
+
+
+def test_image_without_pixel_data_and_geometry(tmp_path: Path) -> None:
+    """An MR image instance without PixelData and without geometry is noted twice."""
+    root = tmp_path / "d"
+    _t2(root / "s", n=2)
+    for path in (root / "s").iterdir():
+        ds = pydicom.dcmread(path)
+        del ds.PixelData, ds.ImageOrientationPatient, ds.ImagePositionPatient
+        ds.save_as(path)
+    problems = build_series_index(root).frame.iloc[0]["problems"]
+    assert "no PixelData x2" in problems
+    assert "no ImageOrientationPatient / ImagePositionPatient" in problems
+    kinds = set(_findings(root, tmp_path)["kind"])
+    assert {"damaged_file", "missing_geometry"} <= kinds
+
+
+def test_secondary_capture_without_geometry_is_fine(tmp_path: Path) -> None:
+    """Screenshots carry no patient geometry by design: no note."""
+    root = tmp_path / "d"
+    _t2(root / "s", n=1, SOPClassUID="1.2.840.10008.5.1.4.1.1.7", Modality="OT")
+    path = next((root / "s").iterdir())
+    ds = pydicom.dcmread(path)
+    del ds.ImageOrientationPatient, ds.ImagePositionPatient
+    ds.save_as(path)
+    assert "geometry" not in build_series_index(root).frame.iloc[0]["problems"]
+
+
+@pytest.mark.parametrize(
+    ("charset", "text", "note"),
+    [
+        ("ISO_IR 192", "Schäd".encode("latin-1"), "is not valid UTF-8 although"),
+        (None, "Schä".encode(), "holds non-ASCII bytes but no SpecificCharacterSet"),
+        ("ISO_IR 100", "Schäd".encode("latin-1"), ""),
+        ("ISO_IR 192", "Schäd".encode(), ""),
+    ],
+)
+def test_text_that_does_not_fit_its_charset(
+    tmp_path: Path, charset: str | None, text: bytes, note: str
+) -> None:
+    """Description bytes are checked against SpecificCharacterSet before decoding."""
+    root = tmp_path / "d"
+    _t2(root / "s", n=1, description="t2 XXXXX")
+    path = next((root / "s").iterdir())
+    ds = pydicom.dcmread(path)
+    if charset is None:
+        ds.pop("SpecificCharacterSet", None)
+    else:
+        ds.SpecificCharacterSet = charset
+    ds.save_as(path)
+    path.write_bytes(path.read_bytes().replace(b"XXXXX", text.ljust(5, b" ")[:6]))
+    problems = build_series_index(root).frame.iloc[0]["problems"]
+    if note:
+        assert f"SeriesDescription {note}" in problems
+    else:
+        assert "SeriesDescription" not in problems
+
+
+def test_description_longer_than_lo_allows(tmp_path: Path) -> None:
+    """A 1011-character SeriesDescription is noted (LO allows 64)."""
+    root = tmp_path / "d"
+    _t2(root / "s", n=1, description="t2_tse_tra " + "x" * 1000)
+    assert (
+        "SeriesDescription has 1011 characters (LO allows 64)"
+        in (build_series_index(root).frame.iloc[0]["problems"])
+    )
+    assert len(_kind(_findings(root, tmp_path), "text_encoding")) == 1
+
+
+def _set(paths: list[Path], **tags: object) -> None:
+    for path in paths:
+        ds = pydicom.dcmread(path)
+        for key, value in tags.items():
+            setattr(ds, key, value)
+        ds.save_as(path)
+
+
+def test_stack_split_over_two_uids(tmp_path: Path) -> None:
+    """Same number, description and geometry with consecutive positions: one stack."""
+    root = tmp_path / "d"
+    _t2(root / "s", n=6, SeriesNumber=3)
+    _set(sorted((root / "s").iterdir())[3:], SeriesInstanceUID="1.2.3.4.5")
+    frame = build_series_index(root).frame
+    assert len(frame) == 2
+    assert frame["problems"].str.contains("one stack split over 2 SeriesInstanceUIDs").all()
+    assert len(_kind(_findings(root, tmp_path), "split_series")) == 2
+
+
+def test_echoes_with_two_uids_are_not_a_split_stack(tmp_path: Path) -> None:
+    """Two series covering the same positions (echoes, repeats) are not one stack."""
+    root = tmp_path / "d"
+    _t2(root / "a", n=3, SeriesNumber=3)
+    _t2(root / "b", n=3, SeriesNumber=3)
+    frame = build_series_index(root).frame
+    assert not frame["problems"].str.contains("one stack split").any()
+
+
+def test_two_series_sharing_one_uid(tmp_path: Path) -> None:
+    """One UID carried by a T2 and a FLAIR (different descriptions and numbers)."""
+    root = tmp_path / "d"
+    uid = _t2(root / "a", n=3, SeriesNumber=2)
+    _t2(root / "b", n=3, description="flair_tra", SeriesNumber=9)
+    _set(sorted((root / "b").iterdir()), SeriesInstanceUID=uid)
+    frame = build_series_index(root).frame
+    assert len(frame) == 1
+    problems = frame.iloc[0]["problems"]
+    assert "SeriesInstanceUID shared by different series" in problems
+    assert "SeriesDescription flair_tra / t2_tse_tra" in problems
+    assert "SeriesNumber 2 / 9" in problems
+    assert len(_kind(_findings(root, tmp_path), "shared_series_uid")) == 1
+
+
+def test_mixed_matrix_sizes_in_one_series(tmp_path: Path) -> None:
+    """2x2 and 4x4 instances under one UID."""
+    root = tmp_path / "d"
+    _t2(root / "s", n=4)
+    for path in sorted((root / "s").iterdir())[2:]:
+        ds = pydicom.dcmread(path)
+        ds.Rows = ds.Columns = 4
+        ds.PixelData = bytes(32)
+        ds.save_as(path)
+    assert (
+        "mixed matrix sizes in one series: 2x2 x2, 4x4 x2"
+        in (build_series_index(root).frame.iloc[0]["problems"])
+    )
+
+
+def test_mixed_planes_still_report_as_before(tmp_path: Path) -> None:
+    """Mixed orientations keep their own note; no split-stack note appears."""
+    root = tmp_path / "d"
+    _t2(root / "s", n=4)
+    _set(sorted((root / "s").iterdir())[2:], ImageOrientationPatient=SAGITTAL)
+    problems = build_series_index(root).frame.iloc[0]["problems"]
+    assert "series mixes several orientations" in problems
+    assert "split" not in problems
+
+
+def test_empty_and_unrecognised_files_without_extension(tmp_path: Path) -> None:
+    """Zero-byte and non-DICOM extension-less files next to DICOM are listed; README is not."""
+    root = tmp_path / "d"
+    _t2(root / "P1" / "SE01", n=2)
+    (root / "P1" / "SE02").mkdir()
+    (root / "P1" / "SE02" / "IM0001").write_bytes(b"")
+    (root / "P1" / "SE01" / "VERSION").write_text("export tool 1.2\n")
+    (root / "README").write_text("study notes\n")
+    build = build_series_index(root)
+    kinds = {Path(p.path).name: p.kind for p in build.problems}
+    assert kinds["IM0001"] == "empty_file"
+    assert kinds["VERSION"] == "unrecognised_file"
+    assert "README" not in kinds
+    found = set(_findings(root, tmp_path)["kind"])
+    assert {"empty_file", "unrecognised_file"} <= found
+
+
+def test_folder_symlinks_are_reported_and_never_followed(tmp_path: Path) -> None:
+    """A loop to the parent and a link to another folder: reported, not walked, no hang."""
+    root = tmp_path / "d"
+    write_nifti(root / "P001" / "visit1" / "T1.nii.gz")
+    write_nifti(tmp_path / "elsewhere" / "T2.nii.gz")
+    os.symlink("..", root / "P001" / "visit1" / "loop")
+    os.symlink(tmp_path / "elsewhere", root / "P001" / "visit1" / "other")
+    build = build_series_index(root)
+    assert len(build.frame) == 1
+    kinds = {Path(p.path).name: p.kind for p in build.problems}
+    assert kinds["loop"] == "symlink_loop"
+    assert kinds["other"] == "symlink_not_followed"
+
+
+def test_nifti_with_short_voxel_data(tmp_path: Path) -> None:
+    """``.nii``: the file size; ``.nii.gz``: the gzip trailer tells a short file cheaply."""
+    root = tmp_path / "d" / "P001" / "visit1"
+    write_nifti(root / "T2.nii", shape=(8, 8, 8))
+    short = root / "T2.nii"
+    short.write_bytes(short.read_bytes()[:400])
+    write_nifti(root / "PD.nii.gz", shape=(8, 8, 8))
+    cut = root / "PD.nii.gz"
+    raw = gzip.decompress(cut.read_bytes())[:500]
+    cut.write_bytes(gzip.compress(raw))
+    build = build_series_index(tmp_path / "d")
+    frame = by_file_name(build.frame)
+    assert (
+        "truncated: the file holds 400 bytes, the header needs 864"
+        in frame.loc["T2.nii"]["problems"]
+    )
+    assert (
+        "gzip stream ends with an uncompressed size of 500 bytes"
+        in frame.loc["PD.nii.gz"]["problems"]
+    )
+    assert {p.kind for p in build.problems} >= {"damaged_nifti"}
+
+
+def test_bad_gzip_crc_needs_the_deep_check(tmp_path: Path) -> None:
+    """A wrong CRC with an intact trailer size is only found by reading to the end."""
+    root = tmp_path / "d"
+    # Large enough that reading the header does not reach the end of the stream.
+    write_nifti(root / "P001" / "visit1" / "PD.nii.gz", shape=(32, 32, 32))
+    path = root / "P001" / "visit1" / "PD.nii.gz"
+    raw = gzip.compress(gzip.decompress(path.read_bytes()), mtime=0)
+    path.write_bytes(raw[:-8] + struct.pack("<I", 0xDEADBEEF) + raw[-4:])
+    assert build_series_index(root).frame.iloc[0]["problems"] == ""
+    assert _kind(_findings(root, tmp_path), "damaged_file").empty
+    deep = _kind(_findings(root, tmp_path / "deep", deep_check=True), "damaged_file")
+    assert len(deep) == 1 and "CRC" in deep.iloc[0]["what"]
+
+
+def test_nan_voxels_only_in_the_deep_check(tmp_path: Path) -> None:
+    """NaN and inf voxels are counted by the deep check."""
+    path = tmp_path / "nan.nii.gz"
+    data = np.zeros((4, 4, 4), dtype=np.float32)
+    data[0, 0, 0], data[1, 1, 1], data[2, 2, 2] = np.nan, np.inf, -np.inf
+    nib.save(nib.Nifti1Image(data, np.diag([1.0, 1.0, 3.0, 1.0])), str(path))
+    found = read_nifti_fully(path)
+    assert [(f.kind, f.value) for f in found] == [("non_finite_voxels", "3")]
+    write_nifti(tmp_path / "clean.nii.gz")
+    assert read_nifti_fully(tmp_path / "clean.nii.gz") == []
+
+
+def test_invalid_scaling_and_zero_affine(tmp_path: Path) -> None:
+    """An infinite scl_inter and an all-zero affine are noted from the header."""
+    root = tmp_path / "d" / "P001" / "visit1"
+    root.mkdir(parents=True)
+    scaled = nib.Nifti1Image(np.zeros((4, 4, 4), dtype=np.int16), np.eye(4))
+    scaled.header["scl_slope"] = np.nan
+    scaled.header["scl_inter"] = np.inf
+    nib.save(scaled, str(root / "slope.nii.gz"))
+    zero = nib.Nifti1Image(np.zeros((4, 4, 4), dtype=np.int16), None)
+    zero.header.set_sform(np.zeros((4, 4)), code=2)
+    zero.header.set_qform(None, code=0)
+    nib.save(zero, str(root / "zero.nii.gz"))
+    write_nifti(root / "plain.nii.gz")
+    frame = by_file_name(build_series_index(tmp_path / "d").frame)
+    assert "invalid scaling: scl_slope nan, scl_inter inf" in frame.loc["slope.nii.gz"]["problems"]
+    assert "degenerate affine" in frame.loc["zero.nii.gz"]["problems"]
+    assert frame.loc["plain.nii.gz"]["problems"] == ""
+    kinds = set(_findings(tmp_path / "d", tmp_path)["kind"])
+    assert {"invalid_scaling", "degenerate_affine"} <= kinds

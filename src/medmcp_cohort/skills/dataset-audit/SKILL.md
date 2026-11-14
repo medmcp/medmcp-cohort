@@ -6,8 +6,8 @@ description: >
   data", "Unstimmigkeiten", "Plausibilität", "Plausibilitätsprüfung": names that
   contradict the image headers, subject vs PatientID, session dates and order,
   sex or age changing between visits, protocol outliers, missing scans,
-  duplicates, broken series, NIfTI headers vs sidecars. Uses check_dataset on
-  the series index.
+  duplicates, broken or damaged files, shared PatientIDs, NIfTI headers vs
+  sidecars. Uses check_dataset on the series index.
 license: GPL-3.0-or-later
 compatibility: Requires the medmcp-cohort MCP server (console script medmcp-cohort).
 ---
@@ -27,7 +27,10 @@ compatibility: Requires the medmcp-cohort MCP server (console script medmcp-coho
 1. `index_dataset(dataset_dir)` if the folder has no index yet (the
    `dataset-overview` skill).
 2. `check_dataset(index_path)` — once. Pass `collection` when the folder holds
-   several collections and the user means one of them.
+   several collections and the user means one of them. Pass `deep_check=True`
+   only when the user asks for a thorough or integrity check (are the files
+   intact, corrupt downloads): it reads every NIfTI file to the end, which is
+   slow on large datasets, and finds bad gzip CRCs and NaN voxels.
 
 Never look for discrepancies by shell, by reading sidecars or by script: the
 check compares every series deterministically and records both values.
@@ -38,11 +41,20 @@ check compares every series deterministically and records both values.
   (errors first) and give `discrepancies_path`. That CSV has every finding with
   both values and a suggested action.
 - Severity: **error** = two headers contradict each other about identity or
-  geometry (PatientID, sex, age, NIfTI vs sidecar, qform vs sform); **warning** =
-  probably needs a look (name vs header, session order or date, missing
-  instances, mixed geometry, duplicates, a sequence most sessions have);
-  **info** = often legitimate (protocol outliers, placeholder dates, empty
-  contrast tag, missing sidecars, empty folders).
+  geometry (PatientID, a PatientID shared by different people, sex, age, NIfTI
+  vs sidecar, qform vs sform), or the image data is damaged (`damaged_file`,
+  `degenerate_affine`); **warning** = probably needs a look (name vs header,
+  session order or date, missing instances, mixed geometry, duplicates, a
+  sequence most sessions have, missing geometry, a stack split over two UIDs,
+  two series under one UID, mixed matrices, invalid scaling, NaN voxels, empty
+  files, symlink loops); **info** = often legitimate (protocol outliers,
+  placeholder dates, empty contrast tag, missing sidecars, empty folders, text
+  encoding, raw DICOM without preamble, symlinks not followed).
+- `shared_patient_id`: the index split one PatientID into `<id>-p1`, `<id>-p2`
+  because the series carry different names or birth dates. Ask whether they
+  are different people; the subject counts depend on it.
+- `damaged_file`: the file is cut short or corrupt. Name the files and say they
+  must be re-copied or re-exported before use.
 - `same_date_studies_merged`: one DICOM session holds studies that may be
   separate exams on one date (different study descriptions, scan times that
   do not interleave). Name them and ask whether they are one visit; the

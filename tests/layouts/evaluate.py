@@ -72,6 +72,8 @@ class Variant:
         table_named: A clinical table summarize_dataset must name for dates.
         non_root: The variant needs a non-root user (chmod 000).
         slow: Takes long enough to deserve ``-m "not slow"``.
+        deep_check: Run check_dataset with ``deep_check=True`` (faults that only
+            a full read of the files can find: a bad gzip CRC, NaN voxels).
     """
 
     id: str
@@ -85,6 +87,7 @@ class Variant:
     table_named: str = ""
     non_root: bool = False
     slow: bool = False
+    deep_check: bool = False
 
     def aspects(self) -> list[str]:
         """The aspects compared for this variant."""
@@ -143,7 +146,7 @@ def run_variant(variant: Variant, workdir: Path) -> Run:
     if problems_path:
         run.problems = pd.read_csv(problems_path, dtype=str, keep_default_na=False)
     try:
-        checked = check_dataset(out)
+        checked = check_dataset(out, deep_check=variant.deep_check)
         run.findings = pd.read_csv(checked["discrepancies_path"], dtype=str, keep_default_na=False)
     except Exception as exc:
         run.crashes["check_dataset"] = f"{type(exc).__name__}: {exc}"

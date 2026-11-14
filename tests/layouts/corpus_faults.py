@@ -393,6 +393,7 @@ VARIANTS: list[Variant] = [
         GROUP,
         ".nii.gz cut, .nii short data, bad gzip CRC",
         truncated_nifti,
+        deep_check=True,
     ),
     Variant("fault_no_preamble", GROUP, "raw DICOM without preamble/DICM", no_preamble),
     Variant(
@@ -413,6 +414,7 @@ VARIANTS: list[Variant] = [
         GROUP,
         "NaN voxels, zero affine, qform!=sform, 4D, bad slope, bad sidecar",
         nifti_values,
+        deep_check=True,
     ),
     Variant("fault_symlinks", GROUP, "symlink loops and a broken symlink", symlinks),
     Variant("fault_unreadable", GROUP, "chmod 000 files", unreadable, non_root=True),
