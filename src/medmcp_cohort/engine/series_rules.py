@@ -129,17 +129,27 @@ def _tok(pattern: str) -> re.Pattern[str]:
 
 
 _CAMEL = re.compile(r"(?<=[a-z])(?=[A-Z])")
+# "STIRtoPET", "T1toPET": a glued lower-case "to" between two upper-case words.
+_GLUED_TO = re.compile(r"(?<=[A-Z0-9])to(?=[A-Z])")
 _SEPARATORS = re.compile(r"[^a-z0-9+*]+")
+# "AXT1", "AXIALT2 FSE", "*AXT2SP", "SAGSTIR": a plane word glued to a weighting.
+_GLUED_PLANE = re.compile(
+    r"(?<![a-z])(ax|axi|axial|cor|coronal|sag|sagittal|tra|trans)(?=(?:t1|t2|pd|stir|flair|ir)"
+    r"(?![0-9]))"
+)
 
 
 def normalise(text: str) -> str:
     """Lower-case *text* and turn separators into single spaces.
 
     ``AddPost`` and ``sT1W`` are split at the lower-to-upper boundary first, so
-    vendor prefixes (Philips ``s``/``e``/``d``) and glued words become tokens.
-    ``+`` and ``*`` are kept because ``+C`` and ``T2*`` carry meaning.
+    vendor prefixes (Philips ``s``/``e``/``d``) and glued words become tokens;
+    so are ``STIRtoPET`` (``stir to pet``) and a plane glued to a weighting
+    (``AXT1`` becomes ``ax t1``). ``+`` and ``*`` are kept because ``+C`` and
+    ``T2*`` carry meaning.
     """
-    return _SEPARATORS.sub(" ", _CAMEL.sub(" ", text).lower()).strip()
+    text = _CAMEL.sub(" ", _GLUED_TO.sub(" to ", text)).lower()
+    return _GLUED_PLANE.sub(r"\1 ", _SEPARATORS.sub(" ", text)).strip()
 
 
 @dataclass(frozen=True)
@@ -193,8 +203,11 @@ _NAME_RULES: Final[tuple[_Rule, ...]] = (
         "high",
     ),
     _Rule("FLAIR", _tok(r"flair|dark ?fluid|da ?fl"), "high"),
-    _Rule("STIR", _tok(r"stir"), "high"),
+    # Philips "T2ST" is a T2-weighted STIR (ImageType M_IR, ScanningSequence IR).
+    _Rule("STIR", _tok(r"stir|t2 ?st"), "high"),
     _Rule("PD", _tok(r"pd|pdw|proton ?density"), "high"),
+    # "CT1" (LUMIERE, BraTS-style names) is a contrast-enhanced T1, not a CT.
+    _Rule("T1", _tok(r"ct1"), "high", "contrast-enhanced T1"),
     _Rule("T1", re.compile(r"(?<![a-z0-9])t1(?![0-9])"), "high"),
     _Rule("T2", re.compile(r"(?<![a-z0-9])t2(?![0-9])"), "high"),
     _Rule(
@@ -214,9 +227,13 @@ _NAME_RULES: Final[tuple[_Rule, ...]] = (
         "medium",
         "vendor term",
     ),
-    _Rule("CT", _tok(r"ct|cta"), "medium"),
+    _Rule("CT", re.compile(r"(?<![a-z0-9])(?:ct|cta)(?![a-z0-9])"), "medium"),
     _Rule("PET", _tok(r"pet|fdg"), "medium"),
 )
+#: Name labels that name another modality; an MR series ("Aligned_T1toPET") never gets them.
+_MODALITY_NAMES: Final = frozenset({"CT", "PET", "XR"})
+# A bare "IR" (inversion recovery) with no other weighting word: STIR or FLAIR by TI.
+_BARE_IR = _tok(r"ir")
 
 # Only read from file names: in a DICOM description "seg" is usually a
 # readout-segmented sequence, not a segmentation.
@@ -336,7 +353,36 @@ def parameter_conflict(label: str, params: AcquisitionParams) -> str | None:
     return None
 
 
-def _name_label(text: str, params: AcquisitionParams, *, is_filename: bool) -> SequenceLabel | None:
+def _bare_ir_label(text: str, params: AcquisitionParams) -> SequenceLabel | None:
+    """Label a name whose only weighting word is ``IR`` (``AX IR``), by TI.
+
+    Long TI is a FLAIR, short TI a STIR and a medium TI an IR-prepared T1. Without
+    a TI, an inversion-recovery series that names no weighting is read as STIR at
+    low confidence: a FLAIR or an IR-prepared T1 is nearly always named as such.
+    """
+    match = _BARE_IR.search(text)
+    if match is None:
+        return None
+    ti = params.ti_ms or None
+    if ti is not None and ti >= 1500:
+        return SequenceLabel("FLAIR", f"'ir' with TI={_fmt(ti)}", "medium")
+    if ti is not None and 80 <= ti <= 300:
+        return SequenceLabel("STIR", f"'ir' with TI={_fmt(ti)}", "medium")
+    if ti is not None and 600 <= ti <= 1300:
+        return SequenceLabel("T1", f"'ir' with TI={_fmt(ti)} (IR-prepared T1)", "medium")
+    if ti is not None:
+        return SequenceLabel("unknown", f"'ir' with TI={_fmt(ti)}: no weighting fits", "low")
+    return SequenceLabel(
+        "STIR",
+        "'ir' (inversion recovery) naming no other weighting and no TI: read as STIR; "
+        "a FLAIR or IR-prepared T1 is usually named as such",
+        "low",
+    )
+
+
+def _name_label(
+    text: str, params: AcquisitionParams, *, is_filename: bool, modality: str = ""
+) -> SequenceLabel | None:
     """Apply the name rules to one normalised text."""
     if is_filename:
         mask = _SEGMENTATION.search(text)
@@ -354,6 +400,8 @@ def _name_label(text: str, params: AcquisitionParams, *, is_filename: bool) -> S
             "unknown", "'tirm' without a usable TI: FLAIR or STIR, cannot tell", "low"
         )
     for rule in _NAME_RULES:
+        if modality == "MR" and rule.label in _MODALITY_NAMES:
+            continue
         match = rule.pattern.search(text)
         if match is None:
             continue
@@ -369,7 +417,7 @@ def _name_label(text: str, params: AcquisitionParams, *, is_filename: bool) -> S
             if dixon is not None:
                 evidence += f", Dixon image ('{dixon.group(0)}')"
         return SequenceLabel(label, evidence, confidence)
-    return None
+    return _bare_ir_label(text, params)
 
 
 def classify_sequence(
@@ -400,7 +448,7 @@ def classify_sequence(
         text = normalise(raw)
         if not text:
             continue
-        found = _name_label(text, params, is_filename=source == "filename")
+        found = _name_label(text, params, is_filename=source == "filename", modality=modality)
         if found is not None:
             named, named_source = found, f"{source} '{raw.strip()}'"
             break
@@ -500,6 +548,7 @@ _YES_RULES: Final[tuple[tuple[re.Pattern[str], str], ...]] = (
     (re.compile(r"(?<![a-z])(?:km|kontrastmittel)(?![a-z])"), "KM"),
     (re.compile(r"(?<![a-z])ce(?![a-z])"), "CE"),
     (re.compile(r"(?<![a-z0-9])t1w?(?:c|ce|gd|km|ks)(?![a-z])"), "T1 contrast suffix"),
+    (re.compile(r"(?<![a-z0-9])ct1(?![a-z0-9])"), "CT1 (contrast-enhanced T1)"),
     (
         re.compile(r"(?<![a-z])(?:with|w|mit|nach) (?:contrast|km|gad\w*|gd)(?![a-z])"),
         "with contrast",
