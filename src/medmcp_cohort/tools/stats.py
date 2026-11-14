@@ -53,7 +53,7 @@ def correlate(
     Returns:
         A :class:`CorrelateResult`, including a non-binding ``advisory``.
     """
-    # Imported here, not at module scope: this pulls in ehrapy/anndata/pandas, and
+    # Imported here, not at module scope: this pulls in anndata/pandas, and
     # importing it eagerly makes every stack-discovery handshake pay the full cost.
     from medmcp_cohort.engine import correlate_variables, load_anndata
 

@@ -49,7 +49,7 @@ def ingest_table(
     Returns:
         An :class:`IngestResult` describing the written cohort.
     """
-    # Imported here, not at module scope: this pulls in ehrapy/anndata/pandas, and
+    # Imported here, not at module scope: this pulls in anndata/pandas, and
     # importing it eagerly makes every stack-discovery handshake pay the full cost.
     from medmcp_cohort.engine import dataframe_to_anndata, read_table, save_anndata
 

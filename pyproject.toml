@@ -5,7 +5,7 @@ build-backend = "uv_build"
 [project]
 name = "medmcp-cohort"
 version = "0.0.0"
-description = "MedMCP stack for clinical cohort assembly, biomarker stratification, and association analysis (ehrapy-first)."
+description = "MedMCP stack for imaging datasets and clinical cohort assembly: index, select, merge biomarkers, define and export cohorts."
 readme = "README.md"
 license = { file = "LICENSE" }
 authors = [
@@ -29,18 +29,16 @@ keywords = ["medical", "cohort", "ehr", "biostatistics", "ai-agent", "mcp"]
 requires-python = ">=3.12"
 dependencies = [
     "mcp>=1.0",
-    # ehrapy-first: AnnData is the canonical object passed between tools as .h5ad.
-    "ehrapy>=0.14",
+    # AnnData is the canonical object passed between tools as .h5ad.
     "anndata>=0.10",
     "pandas>=2.2",
     "numpy>=1.26",
-    # Statistics layered on top of ehrapy where it does not reach.
-    "pingouin>=0.5",      # partial correlation, ANCOVA, effect sizes
-    "statsmodels>=0.14",  # ordinal regression (EDSS), OLS/logit, mixed-effects
-    "lifelines>=0.30",    # survival: Kaplan-Meier, Cox PH
-    "tableone>=0.9",      # publication Table 1
-    "scikit-learn>=1.5",  # stratification, clustering, propensity
-    "seaborn>=0.13",      # statistical plotting
+    "scipy>=1.13",        # connected components for lesion counts
+    # Engine of the former correlate / compare_groups / plot tools, kept for
+    # scripts/validate_*.py (the tools are medmcp-stats'), and the CONSORT figure.
+    "pingouin>=0.5",      # partial correlation
+    "statsmodels>=0.14",  # FDR correction of the correlation screen
+    "seaborn>=0.13",      # plotting
     "openpyxl>=3.1",      # read clinical tables shipped as .xlsx
     "nibabel>=5.2",       # read NIfTI lesion masks to derive volumes
     "pydicom>=3.0.2",
@@ -121,7 +119,7 @@ quote-style = "double"
 include = ["src", "tests"]
 pythonVersion = "3.12"
 typeCheckingMode = "strict"
-# anndata/ehrapy/pandas/pingouin/statsmodels/lifelines ship no (or partial) type
+# anndata/pandas/pingouin/statsmodels ship no (or partial) type
 # stubs; relax only the unknown-type rules they trigger, keeping strictness elsewhere.
 reportMissingTypeStubs = false
 reportUnknownMemberType = false

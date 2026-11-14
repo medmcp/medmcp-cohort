@@ -46,8 +46,7 @@ jobs:
       # `load: true` below materialises the image twice (export tarball, then import
       # into docker), so this stack needs headroom despite being CPU-only — the run
       # otherwise dies on "no space left on device" while exporting. Same reclaim the
-      # GPU stacks do. arm64 additionally compiles scikit-misc from source (no aarch64
-      # wheel exists), which needs the space too.
+      # GPU stacks do.
       - name: Free disk space
         run: |
           sudo rm -rf /usr/share/dotnet /opt/ghc /usr/local/lib/android "${AGENT_TOOLSDIRECTORY:-/opt/hostedtoolcache}" || true
@@ -76,8 +75,7 @@ jobs:
           cache-from: type=gha,scope=${{ matrix.arch }}
           cache-to: type=gha,mode=max,scope=${{ matrix.arch }}
       # Smoke test: the installed package must launch and register the cohort tools.
-      # Runs natively on each arch, so an arm64-only import failure is caught here —
-      # this stack builds scikit-misc from source on aarch64, so that matters.
+      # Runs natively on each arch, so an arm64-only import failure is caught here.
       - name: Smoke test (tool registration)
         run: |
           docker run --rm --entrypoint python \
