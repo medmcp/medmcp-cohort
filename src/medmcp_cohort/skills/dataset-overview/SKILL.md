@@ -35,6 +35,17 @@ writing a script (`ls`, `find`, `cat`, Python, nibabel, pydicom). The tools read
 every header deterministically; a hand-written loop is how wrong tables get
 shown. If the tools cannot answer, say so and ask — do not fall back to a script.
 
+**A truncated tool result is re-requested, never parsed.** If a result was cut
+off in your context, call the tool again with a narrower request (`collection=`,
+`subjects=`, a `require` list, `group_by`, one `sequence`) — never read the
+saved result JSON or the `.medmcp/*.csv` files with `bash`, `jq`, `grep`, `awk`
+or Python.
+
+**A stale index is rebuilt, not used.** If a tool says the index is stale
+(written by an older version of the indexing rules, or the folder changed since),
+run `index_dataset` again as the message says, then repeat the call. Never answer
+from the old numbers.
+
 ## Which tool for which question
 
 | The user asks | Call |
@@ -51,13 +62,14 @@ shown. If the tools cannot answer, say so and ask — do not fall back to a scri
 | "Series called 'tumor seg'" / "only the pre-op study" | `select_series` with `description` / `study_description` |
 | "Who has a tumour segmentation pre-op AND a residual segmentation intra-op?" | `select_series` with `require_in_visits` |
 | "Pick the T1, T1+contrast and FLAIR for every session" / "run this pipeline on every session" (several inputs) | `select_series` → `review_selection` → user confirms → `confirm_selection` (see below) |
-| "Is anything wrong / inconsistent?" / "Are the labels right?" | `check_dataset` (skill `dataset-audit`) |
+| "How many series / sessions / subjects per X?" ("per scanner model", "series called 'seg' per study") | `query_index(where=..., group_by=[...])` |
+| "Is anything wrong / inconsistent?" / "Is a series stored twice?" / "Are the labels right?" | `check_dataset` (skill `dataset-audit`) |
 | "Flow diagram" / "CONSORT / STARD figure" / "how many were excluded and why?" | `flow_diagram` (see below) |
 
 `summarize_dataset` and `select_series` accept the dataset folder in place of
-`index_path` once the folder has been indexed. If `<dataset_dir>/.medmcp/dataset_summary.json`
-already exists and the folder has not changed since (`newest_mtime`), the index
-is current and need not be rebuilt.
+`index_path` once the folder has been indexed. An existing index is checked on
+every call (indexing rules and the folder's files); while it is current it need
+not be rebuilt, and when it is not, the tool refuses and says to re-index.
 
 ## Worked examples
 
@@ -164,23 +176,41 @@ review_selection(manifest_path="<selection_path>", roles=["T1", "T1+contrast", "
   one role: `"T2|STIR"`, `"T2 or STIR"` or `["T2", "STIR"]` picks one series per
   session among both by the same rules; the role is then called `T2|STIR`
   (use that name in overrides and when assigning pipeline inputs).
+- Filter by plane in the role (`"T2@axial"`), not in `select_series`: a
+  session whose only T2 is a 3D sagittal then shows as `needs_decision` ("needs
+  reslice") instead of missing.
+- CT roles may name a kernel: `"CT@axial soft-tissue"` keeps ST / soft /
+  standard / B30-B4x reconstructions over lung, bone or sharp ones (`"CT@axial
+  lung"` the opposite). Without one, a session with several kernels needs a
+  decision.
+- Do not put a review or a confirmation into a plan that also rolls the pipeline
+  out: a selection task is "select → review → stop and show".
 - Show `review_table_markdown` and give `review_html_path`. Statuses:
   `ok`; `only_derived` (only a reformat or processed copy exists, e.g. UPenn-GBM
   CaPTk copies: say so and ask whether that is acceptable); `needs_decision` (a
-  tie, AP/PA or b-value partners, a file name contradicting the header, a pick
-  whose contrast is unknown); `multiple_stations` (C/T/L spine or body stations
-  in one visit: not alternatives); `missing` (that session drops out).
+  tie, AP/PA or b0 + b1500 partners, a file name contradicting the header, a pick
+  whose contrast is unknown, a pick covering under 80 % of the widest
+  candidate, kernels to choose, a 3D series to reslice); `multiple_stations`
+  (C/T/L spine or body stations in one visit: not alternatives); `missing` (that
+  session drops out).
 - For every `needs_decision` and `multiple_stations` row, list the options and
   ask the user to pick one series (number, UID or path) or `exclude`. Never
   pick for them.
-- Then confirm with ALL the user's overrides and who confirmed:
+- Name every subject-session that would drop out (`missing`, or only derived
+  copies the user may refuse) with its reason, not only the count.
+- **Then stop and wait.** Never call `confirm_selection` in the same turn as
+  `review_selection`: show the picks and end your turn. The tool refuses a call
+  made seconds after the review.
+- After the user replies, confirm with ALL their overrides and their reply
+  quoted verbatim in `user_reply`. Never write it yourself: "User approved",
+  "Automatic confirmation", "confirmed via chat on <date>" are refused.
 
 ```
 confirm_selection(review_path="<review_csv_path>",
+                  user_reply="ok, but take series 7 for P02 and leave P05 out",
                   overrides=[{"subject_id": "P02", "session_id": "2020-03-01",
                               "role": "T1-contrast", "series": "7"},
-                             {"subject_id": "P05", "role": "FLAIR", "series": "exclude"}],
-                  note="confirmed by Dr X")
+                             {"subject_id": "P05", "role": "FLAIR", "series": "exclude"}])
 ```
 
 - It refuses while a row to decide has no override and lists them: ask again,
@@ -200,16 +230,19 @@ confirm_selection(review_path="<review_csv_path>",
   count as enhanced; say how many are unknown.
 - **Several collections in one folder.** If `collections` is not empty, the
   folder holds separate datasets (e.g. `cross_sectional/raw` and
-  `longitudinal/raw`). Say so and answer per collection; if the question names
-  one, give that collection's counts, not the totals. Equally named subjects in
-  two collections are different people.
+  `longitudinal/raw`). Say so and answer per collection — never only the
+  totals; if the question names one ("the cross-sectional dataset"), give that
+  collection's counts (or call `summarize_dataset(collection=...)`). Equally
+  named subjects in two collections are different people.
 - **No dates, no interval — but name the tables.** If `intervals_available` is
   false, say the time between sessions cannot be determined from the image
   metadata and repeat `dates.note`. It names the clinical tables in the folder
   that may hold dates or intervals (e.g. `patient_info.csv`, column
-  `days_between_studies`). Then use medmcp-stats `describe_table` on that column
-  or ask the user which column holds the visit dates. Never estimate, and never
-  stop at "cannot be determined" when a table is named.
+  `days_between_studies`, or `participants.tsv` columns such as
+  `months_time1_time2`). Then use medmcp-stats `describe_table` on that column
+  (with `where` to split groups such as patients and controls, or
+  `compare_groups`) or ask the user which column holds the visit dates. Never
+  estimate, and never stop at "cannot be determined" when a table is named.
 - **Some dates missing.** Statistics cover only sessions with a date; say how
   many were left out (`dates.note`).
 - **Numbers come from the tools.** Quote counts and statistics as returned; do
@@ -220,6 +253,13 @@ confirm_selection(review_path="<review_csv_path>",
   counted (`n_localizers_held_back`, `n_masks_held_back`); unknown values are
   dropped (`dropped_as_unknown`). Offer `include_localizers`, `include_masks`,
   `exclude_derived` or `unknown_policy` when the user wants it differently.
+- **Name who dropped out, and why.** Whenever a selection, review or
+  confirmation leaves subjects or sessions out, name them (up to ~30, else the
+  CSV) with the reason the tool gives (e.g. "STS_009, STS_030: T1 stored only
+  as DERIVED"; "7 sessions with only a T2 reformat, 9 without T2"), not only the
+  count.
+- **Name the tool behind each number.** Say which tool produced a count; never
+  attribute numbers to a tool you did not call.
 - **Low confidence is flagged.** Mention `n_low_confidence_sequence`; the index
   column `sequence_evidence` says why each label was given.
 - **Tables come ready.** Paste `intervals_table_markdown`,

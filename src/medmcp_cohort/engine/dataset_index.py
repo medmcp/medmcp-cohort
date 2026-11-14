@@ -40,6 +40,7 @@ from pydicom.errors import InvalidDicomError
 from pydicom.multival import MultiValue
 
 from medmcp_cohort.engine.geometry import PlaneResult, plane_from_affine, plane_from_iop
+from medmcp_cohort.engine.index_freshness import engine_id, index_fingerprint
 from medmcp_cohort.engine.layout import ANNOTATION_DIR, MASK_CONTAINER, Layout, read_layout
 from medmcp_cohort.engine.series_rules import (
     MR_LABELS,
@@ -54,7 +55,9 @@ from medmcp_cohort.engine.table_inventory import (
     TableInfo,
     collect_key_values,
     describe_key_values,
+    describe_visit_table,
     inventory_tables,
+    is_bids_visit_table,
     is_inventory_candidate,
     key_value_csv_name,
 )
@@ -139,7 +142,7 @@ OPTIONAL_COLUMNS: Final[tuple[str, ...]] = (
 )
 
 #: Version of the index layout; bump when columns or their meaning change.
-INDEX_SCHEMA_VERSION: Final = 6
+INDEX_SCHEMA_VERSION: Final = 7
 #: Folder inside a dataset that holds the index and the tables derived from it.
 INDEX_DIRNAME: Final = ".medmcp"
 INDEX_FILENAME: Final = "series_index.csv"
@@ -3442,6 +3445,13 @@ def build_series_index(dataset_dir: str | Path) -> IndexBuild:
     newest = datetime.fromtimestamp(found.newest, tz=UTC).isoformat(timespec="seconds")
     index = cast("pd.DataFrame", frame[list(INDEX_COLUMNS)]).copy()
     tables = inventory_tables(found.tables, root)
+    # participants.tsv / *_sessions.tsv with interval columns (months_time1_time2).
+    visit_tables = [
+        info
+        for path in sorted(found.tsv_files)[:MAX_SUMMARY_TABLES]
+        if is_bids_visit_table(path) and (info := describe_visit_table(path, root)) is not None
+    ]
+    tables[:0] = visit_tables
     key_values: dict[str, list[dict[str, str]]] = {}
     for name, records in collect_key_values(found.key_values, root).items():
         csv_name = key_value_csv_name(name)
@@ -3462,7 +3472,7 @@ def build_series_index(dataset_dir: str | Path) -> IndexBuild:
         newest,
         found.n_files,
         tables,
-        len(found.tables) + len(key_values),
+        len(found.tables) + len(key_values) + len(visit_tables),
         archives,
         key_values,
     )
@@ -3566,6 +3576,9 @@ def summarise_index(
         "schema_version": INDEX_SCHEMA_VERSION,
         "tool": "medmcp-cohort index_dataset",
         "tool_version": stack_version(),
+        # What later calls compare to notice an index older than the rules or the folder.
+        "engine": engine_id(),
+        "fingerprint": index_fingerprint(Path(dataset_dir).resolve(), Path(index_path).parent),
         "created": datetime.now(tz=UTC).isoformat(timespec="seconds"),
         "dataset": str(col(frame, "dataset").iloc[0]) if len(frame) else Path(dataset_dir).name,
         "dataset_dir": str(Path(dataset_dir).resolve()),

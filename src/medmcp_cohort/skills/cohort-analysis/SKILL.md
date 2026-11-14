@@ -80,9 +80,10 @@ yourself one subject at a time.
 **Images in an indexed folder (DICOM / NIfTI / BIDS):** select with
 `select_series`; if the pipeline reads several series per session (T1 +
 T1+contrast + FLAIR), call `review_selection(manifest_path, roles)`, show the
-table, get the user's decision for every `needs_decision` / `multiple_stations`
-row, then `confirm_selection(review_path, overrides, note)` and roll out over
-its `confirmed_path` only (see the `dataset-overview` skill). Never roll out a
+table and stop (never confirm in the same turn as the review); get the user's
+decision for every `needs_decision` / `multiple_stations` row, then
+`confirm_selection(review_path, user_reply=<their reply, verbatim>, overrides)`
+and roll out over its `confirmed_path` only (see the `dataset-overview` skill). Never roll out a
 multi-input pipeline over the `select_series` manifest.
 
 **Files matched by name next to a cohort table:** plan with `plan_batch`:

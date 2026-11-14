@@ -472,6 +472,55 @@ def test_duplicates_are_flagged_not_chosen(tmp_path: Path) -> None:
     assert len(list(root.rglob("*.dcm"))) == 12  # nothing was removed
 
 
+def test_stored_twice_is_split_from_repeated_acquisitions(tmp_path: Path) -> None:
+    """U8: same SeriesNumber + AcquisitionTime under other UIDs is a copy; a rescan is not."""
+    root = tmp_path / "d"
+
+    def write(folder: str, description: str, study: str, number: int, time: str) -> None:
+        write_series(
+            root / folder,
+            patient="P1",
+            study_date="20200101",
+            description=description,
+            study_uid=study,
+            SeriesNumber=number,
+            AcquisitionTime=time,
+            RepetitionTime=4000,
+            EchoTime=100,
+        )
+
+    # One acquisition sent twice, in two studies, the second copy renamed.
+    write("a", "QS - Sag T2", "1.2.1", 5, "105021")
+    write("b", "Sag T2>", "1.2.2", 5, "105021")
+    # The same protocol acquired again later in the visit.
+    write("c", "Ax T1", "1.2.1", 7, "110000")
+    write("d", "Ax T1", "1.2.1", 9, "111500")
+    out = tmp_path / "work"
+    index_dataset(root, out)
+    result = check_dataset(out)
+    findings = pd.read_csv(result["discrepancies_path"], keep_default_na=False)
+    stored = _of(findings, "duplicate_series")
+    assert len(stored) == 1
+    assert stored.iloc[0]["severity"] == "warning"
+    assert "stored 2 times" in stored.iloc[0]["what"]
+    assert "in 2 studies" in stored.iloc[0]["what"]
+    assert "different descriptions" in stored.iloc[0]["what"]
+    repeated = _of(findings, "repeated_series")
+    assert len(repeated) == 1
+    assert repeated.iloc[0]["severity"] == "info"
+    assert "#7" in repeated.iloc[0]["what"] and "#9" in repeated.iloc[0]["what"]
+    assert result["stored_twice"] == [
+        {
+            "subject_id": "P1",
+            "session_id": "2020-01-01",
+            "n_acquisitions": 1,
+            "examples": stored.iloc[0]["series"],
+        }
+    ]
+    assert len(result["repeated_acquisitions"]) == 1
+    assert "STORED TWICE" in result["_render"]
+
+
 def test_bids_copy_with_same_series_uid(tmp_path: Path) -> None:
     """Two NIfTI files with the same SeriesInstanceUID are a duplicate."""
     root = tmp_path / "bids"
