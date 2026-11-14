@@ -136,9 +136,18 @@ TABLES_FILENAME: Final = "tables.csv"
 MAX_SUMMARY_TABLES: Final = 8
 SUMMARY_FILENAME: Final = "dataset_summary.json"
 
-# Dates at or before this year are de-identification placeholders (1900-01-01,
-# 1899-12-30 ...), not shifted real dates.
-_PLACEHOLDER_YEAR: Final = 1925
+#: Values de-identification tools write instead of a date. They are never a
+#: visit date, wherever they appear.
+PLACEHOLDER_DATES: Final = frozenset(
+    {date(1900, 1, 1), date(1899, 12, 30), date(1, 1, 1), date(1970, 1, 1)}
+)
+#: Dates up to this year are kept only as part of a shifted timeline (see
+#: :func:`_resolve_early_dates`); a lone one is treated as a placeholder.
+_EARLY_YEAR: Final = 1925
+#: A dataset whose dates all lie at or before this year is shifted as a whole.
+_SHIFTED_DATASET_YEAR: Final = 1930
+#: A shifted timeline of one subject spans at most this many years.
+_MAX_TIMELINE_YEARS: Final = 30
 _DICOM_SUFFIXES: Final = frozenset({".dcm", ".ima", ".dicom", ".dic"})
 _BIDS_DATATYPES: Final = frozenset(
     {"anat", "func", "dwi", "fmap", "perf", "pet", "meg", "eeg", "ieeg", "beh", "micr", "nirs"}
@@ -215,9 +224,9 @@ _NON_IMAGE_TYPES: Final = frozenset({"SCREEN SAVE", "DOSE_INFO", "DOSE", "REPORT
 #: A plane must hold at least this share of a series' instances to name the series.
 _DOMINANT_PLANE_SHARE: Final = 0.9
 _MISSING: Final = frozenset({"", "n/a", "na", "nan", "none", "null"})
-_SESSION_DIR = re.compile(
-    r"^(?:(?:ses|session|study|visit|tp|timepoint|time|day|week|month|scan|baseline|followup|fu|bl|"
-    r"t|v|m|w)[-_ ]?\d*(?:[-_]\d+)?|(?:19|20)\d{6}|(?:19|20)\d{2}-\d{2}-\d{2})$",
+_TIMEPOINT_DIR = re.compile(
+    r"^(?:ses|session|study|visit|tp|timepoint|time|day|week|month|scan|baseline|followup|fu|bl|"
+    r"t|v|m|w)[-_ ]?\d*(?:[-_]\d+)?$",
     re.IGNORECASE,
 )
 #: A folder named like a subject (``Patient-001``, ``sub01``, ``case_12``, ``P7``).
@@ -225,11 +234,27 @@ _SUBJECT_DIR = re.compile(
     r"^(?:sub|subj|subject|patient|pat|pt|participant|case|p)[-_ ]?\d+[A-Za-z0-9]*$",
     re.IGNORECASE,
 )
-#: A session label holding a calendar date: ``ses-20181104``, ``20181104``, ``visit_2018-11-04``.
-_LABEL_DATE = re.compile(
-    r"^(?:(?:ses|session|visit|scan|date)[-_]?)?((?:19|20)\d{2})(-?)(\d{2})\2(\d{2})$",
-    re.IGNORECASE,
+#: Optional word before a date in a folder or session label (``ses-2021-01-15``).
+_DATE_PREFIX = r"(?:(?:ses|session|visit|scan|date|study|exam)[-_ ]?)?"
+#: What may follow the date: nothing, or a separator before free text or a time
+#: (``2021-01-15 MRT Kopf``, ``20210115_143000``, ``2021-01-15T14:30:00``).
+_DATE_TAIL = r"(?=$|[ _T-])"
+#: Shapes of a calendar date in a label, year-month-day or day-month-year. The
+#: separator must be the same twice (``2021-01_15`` is not a date).
+_LABEL_DATE_SHAPES: Final = (
+    re.compile(
+        _DATE_PREFIX + r"(?P<y>\d{4})(?P<s>[-_.])(?P<m>\d{1,2})(?P=s)(?P<d>\d{1,2})" + _DATE_TAIL,
+        re.IGNORECASE,
+    ),
+    re.compile(_DATE_PREFIX + r"(?P<y>(?:19|20)\d{2})(?P<m>\d{2})(?P<d>\d{2})" + _DATE_TAIL, re.I),
+    re.compile(
+        _DATE_PREFIX + r"(?P<d>\d{1,2})(?P<s>[-_.])(?P<m>\d{1,2})(?P=s)(?P<y>\d{4})" + _DATE_TAIL,
+        re.IGNORECASE,
+    ),
 )
+#: Years a date-shaped label may carry: anonymisers shift dates by decades, and
+#: pandas timestamps end in 2262.
+_LABEL_YEARS: Final = range(1800, 2262)
 #: A session label holding a time offset with a unit: ``week-012``, ``week-000-2``
 #: (LUMIERE: a second scan in week 0), ``day-30``, ``month-06``, ``M06``, ``12months``.
 _LABEL_OFFSET = re.compile(
@@ -239,12 +264,19 @@ _LABEL_OFFSET = re.compile(
     r"(?:[-_](?P<repeat>\d{1,2}))?$",
     re.IGNORECASE,
 )
-#: A session label naming an order without a unit: ``baseline``, ``followup1``, ``fu-2``.
+#: A session label naming an order without a unit: ``baseline``, ``followup1``, ``fu-2``,
+#: ``pre`` / ``post`` (``preop``, ``post-treatment``), ``screening``.
 _LABEL_ORDER = re.compile(
     r"^(?:(?:ses|session|visit|tp|timepoint)[-_ ]?)?"
-    r"(?:(?P<baseline>baseline|bl)|(?:follow[-_ ]?up|fu)[-_ ]?(?P<n>\d{1,3}))$",
+    r"(?:(?P<baseline>baseline|bl)|(?P<screening>screening|scr)"
+    r"|(?P<phase>pre|intra|peri|post)"
+    r"(?:[-_ ]?(?:op|operative|surgery|surgical|treatment|therapy|tx))?"
+    r"|(?:follow[-_ ]?up|fu)(?:[-_ ]?(?P<n>\d{1,3}))?)$",
     re.IGNORECASE,
 )
+#: Order of treatment phases among undated sessions: screening, then pre (with
+#: baseline), intra, post, then the numbered follow-ups (1, 2, ...).
+_PHASE_ORDER: Final[dict[str, float]] = {"pre": 0.0, "intra": 0.25, "peri": 0.25, "post": 0.5}
 #: Days per unit of a session label: a week is 7 days, a month 30.44 (365.25 / 12)
 #: and a year 365.25. Month and year offsets are therefore approximate.
 LABEL_UNIT_DAYS: Final[dict[str, float]] = {
@@ -290,7 +322,9 @@ def session_label_time(label: str) -> LabelTime | None:
     ``week-012`` is 12 weeks, ``week-000-2`` the second scan of week 0,
     ``day-30`` 30 days, ``month-06`` / ``M06`` / ``6months`` 6 months, ``year-1``
     one year; ``baseline`` / ``bl`` is time zero and ``followup2`` / ``fu-2`` the
-    second follow-up (an order, no time). Anything else is None.
+    second follow-up (an order, no time). ``screening`` < ``pre`` (``preop``) <
+    ``intra`` < ``post`` (``post-treatment``) < ``followup1`` order sessions
+    without a time. Anything else is None.
 
     Args:
         label: The session label or folder name.
@@ -311,7 +345,11 @@ def session_label_time(label: str) -> LabelTime | None:
     if match is not None:
         if match.group("baseline"):
             return LabelTime("", 0.0, 0.0)
-        return LabelTime("", None, float(match.group("n")))
+        if match.group("screening"):
+            return LabelTime("", None, -1.0)
+        if match.group("phase"):
+            return LabelTime("", None, _PHASE_ORDER[match.group("phase").lower()])
+        return LabelTime("", None, float(match.group("n") or 1))
     return None
 
 
@@ -330,7 +368,7 @@ _PROCESSED_NAME = re.compile(
     r"warped|resampled|mni|bias ?corr\w*|n4|brain$)(?![a-z0-9])"
 )
 _SESSION_IN_NAME = re.compile(
-    r"(?:^|[_-])((?:study|ses|session|tp|timepoint|visit|week)[-_]?\d+)(?=[_.-]|$)",
+    r"(?:^|[_-])((?:study|ses|session|tp|timepoint|visit|week|day|month|fu|v)[-_]?\d+)(?=[_.-]|$)",
     re.IGNORECASE,
 )
 _SUBJECT_IN_NAME = re.compile(
@@ -342,6 +380,19 @@ _MASK_DIRS: Final = frozenset({"masks", "mask", "seg", "segmentation", "segmenta
 _ISO_DATE = re.compile(r"^(\d{4})-(\d{1,2})-(\d{1,2})")
 _COMPACT_DATE = re.compile(r"^(\d{4})(\d{2})(\d{2})")
 _GERMAN_DATE = re.compile(r"^(\d{1,2})\.(\d{1,2})\.(\d{4})")
+#: Where a DICOM series' visit date is read from, first usable value wins.
+#: StudyDate is the visit. AcquisitionDate / AcquisitionDateTime come next: they
+#: are when the images were acquired, which is the visit for an original series.
+#: SeriesDate follows because a derived series (reformat, post-processing) gets
+#: the date it was created. ContentDate is last: secondary captures and some
+#: post-processing exports carry only the date their content was made.
+DICOM_DATE_TAGS: Final = (
+    "StudyDate",
+    "AcquisitionDate",
+    "AcquisitionDateTime",
+    "SeriesDate",
+    "ContentDate",
+)
 _FAST_TAGS: Final = [
     "SeriesInstanceUID",
     "ImageOrientationPatient",
@@ -414,8 +465,12 @@ def parse_date(value: object) -> tuple[date | None, str]:
     """Read a date from a DICOM, BIDS or free-text timestamp, tolerantly.
 
     Only the date part is used, so malformed times such as
-    ``2025-09-01T13:21:0.530000`` (unpadded seconds) parse fine. Placeholder
-    dates (year 1925 or earlier, e.g. ``1900-01-01``) are rejected with a note.
+    ``2025-09-01T13:21:0.530000`` (unpadded seconds) parse fine. The values
+    de-identification tools write instead of a date (:data:`PLACEHOLDER_DATES`:
+    1900-01-01, 1899-12-30, 0001-01-01, 1970-01-01) are rejected with a note.
+    Other early dates are returned: anonymisers shift real dates into the 1910s,
+    and whether such a date is part of a shifted timeline is decided per
+    dataset (:func:`_resolve_early_dates`).
 
     Args:
         value: The raw value (``YYYYMMDD``, ISO date or datetime, ``DD.MM.YYYY``).
@@ -439,7 +494,7 @@ def parse_date(value: object) -> tuple[date | None, str]:
         parsed = date(year, month, day)
     except ValueError:
         return None, f"unreadable date '{text}'"
-    if year <= _PLACEHOLDER_YEAR:
+    if parsed in PLACEHOLDER_DATES:
         return None, f"placeholder date {parsed.isoformat()} ignored"
     return parsed, ""
 
@@ -453,13 +508,36 @@ def _words(name: str) -> str:
     return re.sub(r"[^a-z0-9]+", " ", name.lower()).strip()
 
 
-def session_label_date(label: str) -> tuple[date | None, str]:
-    """Read a calendar date from a session label such as ``ses-20181104``.
+def _label_date_match(label: str) -> re.Match[str] | None:
+    """The date shape *label* starts with, or None (see :data:`_LABEL_DATE_SHAPES`)."""
+    text = label.strip()
+    for shape in _LABEL_DATE_SHAPES:
+        match = shape.match(text)
+        if match is not None and int(match.group("y")) in _LABEL_YEARS:
+            return match
+    return None
 
-    Only labels that are a date (8 digits starting 19 or 20, or ``YYYY-MM-DD``,
-    after an optional ``ses-``/``session-``/``visit-`` prefix) are read. A label
-    shaped like a date but impossible as one (``ses-20181404``: month 14) is not
-    parsed into another date; it is returned as None with a note.
+
+def is_date_label(label: str) -> bool:
+    """Whether a folder or session label is shaped like a calendar date.
+
+    ``20210115``, ``2021-01-15``, ``2021_01_15``, ``2021.01.15``, ``15.01.2021``,
+    each optionally after ``ses-`` / ``visit-`` / ``scan-`` / ``date-`` and
+    optionally followed by free text or a time (``2021-01-15 MRT Kopf``,
+    ``20210115_143000``, ``2021-01-15T14:30``). The shape is enough: a folder
+    named ``2018-14-04`` is a visit folder with an invalid date, not a subject.
+    """
+    return _label_date_match(label) is not None
+
+
+def session_label_date(label: str) -> tuple[date | None, str]:
+    """Read a calendar date from a session or visit-folder label.
+
+    Every shape of :func:`is_date_label` is read (``ses-20181104``,
+    ``15.01.2021``, ``2021_01_15``, ``2021-01-15 MRT Kopf``). A label shaped like
+    a date but impossible as one (``ses-20181404``: month 14) is not parsed into
+    another date; it is returned as None with a note. A placeholder value
+    (:data:`PLACEHOLDER_DATES`) is None with a note as well.
 
     Args:
         label: The session label or folder name.
@@ -468,10 +546,10 @@ def session_label_date(label: str) -> tuple[date | None, str]:
         ``(date, note)``: the date or None, and a note when the label looks like
         a date but is not a valid one (empty otherwise).
     """
-    match = _LABEL_DATE.match(label.strip())
+    match = _label_date_match(label)
     if match is None:
         return None, ""
-    year, month, day = int(match.group(1)), int(match.group(3)), int(match.group(4))
+    year, month, day = int(match.group("y")), int(match.group("m")), int(match.group("d"))
     try:
         parsed = date(year, month, day)
     except ValueError:
@@ -480,9 +558,14 @@ def session_label_date(label: str) -> tuple[date | None, str]:
             f"invalid date in session label '{label}' ({reason} does not exist); "
             "not used as the session date"
         )
-    if year <= _PLACEHOLDER_YEAR:
+    if parsed in PLACEHOLDER_DATES:
         return None, f"session label '{label}': placeholder date {parsed.isoformat()} ignored"
     return parsed, ""
+
+
+def _is_session_dir(name: str) -> bool:
+    """A folder that names a scan visit: a timepoint word (``V1``, ``week-012``) or a date."""
+    return _TIMEPOINT_DIR.fullmatch(name) is not None or is_date_label(name)
 
 
 def _first_date(candidates: Iterable[tuple[str, object]]) -> tuple[str, str]:
@@ -885,10 +968,7 @@ def _dicom_row(
     row["age_at_scan"] = _round(_age_years(ds.get("PatientAge")), 2)
     row["sex"] = _sex(ds.get("PatientSex"))
 
-    row["_date"], date_note = _first_date(
-        (key, ds.get(key))
-        for key in ("StudyDate", "AcquisitionDate", "AcquisitionDateTime", "SeriesDate")
-    )
+    row["_date"], date_note = _first_date((key, ds.get(key)) for key in DICOM_DATE_TAGS)
     row["session_id"] = row["_date"] or row["study_uid"]
     if not row["_date"]:
         notes.append(date_note or "no study date")
@@ -1389,8 +1469,7 @@ def _nifti_row(
                 for i, part in enumerate(parents)
                 if _PROCESSING_DIR.search(_words(part))
                 and any(
-                    _SUBJECT_DIR.fullmatch(above) or _SESSION_DIR.fullmatch(above)
-                    for above in parents[:i]
+                    _SUBJECT_DIR.fullmatch(above) or _is_session_dir(above) for above in parents[:i]
                 )
             ),
             None,
@@ -1416,7 +1495,7 @@ def _nifti_row(
             parents.pop()
         subject = parents[-1] if parents else ""
         subject_dir = "/".join(parents)
-        if len(parents) >= 2 and _SESSION_DIR.fullmatch(parents[-1]):
+        if len(parents) >= 2 and _is_session_dir(parents[-1]):
             remainder = _remove_token(_remove_token(stem, parents[-2]), parents[-1])
             # "P1/T1/P1_T1_FLAIR.nii.gz": T1 is a timepoint folder. In
             # "sub1/T1/image.nii.gz" the folder names the sequence instead.
@@ -1426,6 +1505,22 @@ def _nifti_row(
                 subject, session = parents[-2], parents[-1]
                 subject_dir = "/".join(parents[:-1])
                 name_text = remainder
+        dated = [i for i, part in enumerate(parents) if is_date_label(part)]
+        if not session and parents and dated and dated[-1] == len(parents) - 1 == 0:
+            # "15.01.2021/T1.nii.gz": a date folder is a visit, never the subject.
+            session, subject, subject_dir = parents[0], "", ""
+        elif (
+            not session
+            and dated
+            and dated[-1] >= 1
+            and not any(_SUBJECT_DIR.fullmatch(part) for part in parents[dated[-1] + 1 :])
+        ):
+            # "MSB-0231/15.01.2021/nifti/T1.nii.gz": the subject is the folder above
+            # the visit date, whatever its name looks like.
+            at = dated[-1]
+            subject, session = parents[at - 1], parents[at]
+            subject_dir = "/".join(parents[:at])
+            name_text = _remove_token(_remove_token(stem, subject), session)
         if not session and len(parents) >= 2 and not _SUBJECT_DIR.fullmatch(parents[-1]):
             # "Patient-001/week-044/nifti/T1.nii.gz": the subject is the nearest
             # subject-like folder above, the session the timepoint folder below it.
@@ -1435,7 +1530,7 @@ def _nifti_row(
                 subject_dir = "/".join(parents[: above[-1] + 1])
                 below = parents[above[-1] + 1 :]
                 # "sub1/T1/image.nii.gz": a T1/T2 folder names the sequence here.
-                if _SESSION_DIR.fullmatch(below[0]) and not re.fullmatch(r"[tT][12]", below[0]):
+                if _is_session_dir(below[0]) and not re.fullmatch(r"[tT][12]", below[0]):
                     session = below[0]
                 name_text = _remove_token(_remove_token(stem, subject), session)
         if not session:
@@ -1929,6 +2024,54 @@ def _label_timeline(sessions: pd.DataFrame) -> pd.DataFrame:
     return out
 
 
+def _resolve_early_dates(frame: pd.DataFrame) -> None:
+    """Keep dates up to 1925 that belong to a shifted timeline; drop lone ones.
+
+    Date-shifting anonymisers (CTP ``DateShift``, offsets of decades) move real
+    visits into the 1910s, keeping their intervals. A lone early date, however,
+    is far more often a placeholder than a shifted visit. An early date is kept
+    when the dataset is shifted as a whole (every dated series lies in 1930 or
+    before), or when its subject has at least two distinct dates, all in 1930 or
+    before and at most 30 years apart, so the intervals between them are
+    plausible. Otherwise it is cleared with a ``placeholder date`` note, and a
+    DICOM session keyed by that date falls back to its StudyInstanceUID.
+    """
+    when = pd.to_datetime(col(frame, "_date"), errors="coerce")
+    if not bool((when.dt.year <= _EARLY_YEAR).any()):
+        return
+    dated = when.notna()
+    if bool((cast("pd.Series", when[dated]).dt.year <= _SHIFTED_DATASET_YEAR).all()):
+        return
+    for _, members in frame[dated].groupby("subject_id", sort=False).groups.items():
+        index = pd.Index(members)
+        days = when.loc[index]
+        early = index[(days.dt.year <= _EARLY_YEAR).to_numpy()]
+        if early.empty:
+            continue
+        distinct = days.drop_duplicates()
+        span_years = (distinct.max() - distinct.min()).days / 365.25
+        if (
+            len(distinct) >= 2
+            and bool((distinct.dt.year <= _SHIFTED_DATASET_YEAR).all())
+            and span_years <= _MAX_TIMELINE_YEARS
+        ):
+            continue
+        for position in early:
+            old = str(frame.at[position, "_date"])
+            frame.at[position, "_date"] = ""
+            if (
+                frame.at[position, "input_kind"] == "dicom"
+                and frame.at[position, "session_id"] == old
+            ):
+                frame.at[position, "session_id"] = frame.at[position, "study_uid"]
+        _add_note(
+            frame,
+            pd.Series(frame.index.isin(early), index=frame.index),
+            f"placeholder date {days.loc[early].min().date()!s} ignored (a lone date before "
+            f"{_EARLY_YEAR + 1}, not part of a shifted timeline)",
+        )
+
+
 def _assign_sessions(frame: pd.DataFrame) -> None:
     """Fill session_date, session_index, days_since_first_session and days_basis in place.
 
@@ -2059,6 +2202,7 @@ def build_series_index(dataset_dir: str | Path) -> IndexBuild:
     ).fillna("")
     if not frame.empty:
         _assign_collections(frame)
+        _resolve_early_dates(frame)
         _split_same_date_studies(frame)
         _assign_sessions(frame)
         with_images = {
