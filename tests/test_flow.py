@@ -57,8 +57,8 @@ def _selection(folder: Path, *, with_flow: bool = True) -> Path:
         record["flow"] = [
             _step("all series in the index", (5, 9, 30), (0, 0, 0)),
             _step("exclude localizers and calibration scans", (5, 9, 30), (0, 0, 0)),
-            _step("plane in ['axial']", (4, 6, 12), (1, 3, 18)),
-            _step("session holds all of ['T1', 'T2']", (3, 4, 8), (1, 2, 4)),
+            _step("plane in axial", (4, 6, 12), (1, 3, 18)),
+            _step("session holds all of T1, T2", (3, 4, 8), (1, 2, 4)),
         ]
     path = folder / "sel_criteria.json"
     path.write_text(json.dumps(record))
@@ -124,7 +124,7 @@ def test_box_texts_state_units_and_reasons(tmp_path: Path) -> None:
     assert [index for _, _, index in boxes] == [0, 2, 3, 4]
     assert boxes[0] == ("All series in the index\n5 subjects, 9 sessions, 30 series", None, 0)
     assert boxes[1][0] == "Remaining\n4 subjects, 6 sessions, 12 series"
-    assert boxes[1][1] == "Plane in ['axial']\nExcluded: 1 subject, 3 sessions, 18 series"
+    assert boxes[1][1] == "Plane in axial\nExcluded: 1 subject, 3 sessions, 18 series"
     main, side, _ = boxes[-1]
     assert main == "Analysed\n2 subjects, 2 sessions, 3 series"
     assert side == (
