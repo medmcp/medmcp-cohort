@@ -1375,6 +1375,7 @@ def build_review(
     criteria: Mapping[str, Any] | None = None,
     scope: Mapping[Unit, int | None] | None = None,
     index_frame: pd.DataFrame | None = None,
+    pixel_hints: Mapping[Unit, list[tuple[str, str]]] | None = None,
 ) -> Review:
     """Pick one series per subject x session x role, or say why not.
 
@@ -1390,6 +1391,9 @@ def build_review(
             reviews the subject-sessions of the manifest only.
         index_frame: The whole series index, to name series in another plane
             that the selection's criteria left out (for a missing ``@plane`` role).
+        pixel_hints: Per subject-session, ``(sequence, text)`` of the
+            ``pixel_second_opinion`` hints; a missing row names a hint for its
+            role's sequence (as a hint: the row stays missing).
 
     Returns:
         The :class:`Review`, one row per subject-session and role.
@@ -1460,6 +1464,11 @@ def build_review(
                         for p in positions
                     }
                 )
+                hinted = [
+                    text
+                    for sequence, text in (pixel_hints or {}).get(unit, [])
+                    if sequence in role.sequences
+                ]
                 row = ReviewRow(
                     unit,
                     session_index(unit),
@@ -1467,7 +1476,8 @@ def build_review(
                     "missing",
                     None,
                     f"no {role.label} series in this session (selected here: "
-                    f"{', '.join(present) or 'nothing'})",
+                    f"{', '.join(present) or 'nothing'})"
+                    + "".join(f"; not counted, {text}" for text in hinted),
                 )
                 out[(unit, role.label)] = decided[role.label] = row
                 continue
@@ -1728,6 +1738,33 @@ def _selection_scope(
     return scope, frame
 
 
+def _hints_by_unit(
+    index_path: Path | None, index_frame: pd.DataFrame | None
+) -> dict[Unit, list[tuple[str, str]]]:
+    """``pixel_second_opinion`` sequence hints per subject-session, as text."""
+    if index_path is None or index_frame is None:
+        return {}
+    from medmcp_cohort.engine.pixels import PIXEL_HINTS_FILENAME, hint_text
+
+    path = index_path.with_name(PIXEL_HINTS_FILENAME)
+    if not path.is_file():
+        return {}
+    hints = pd.read_csv(path, dtype=str, keep_default_na=False)
+    units = {
+        str(record.get("path", "")): _unit_of(record)
+        for record in cast("list[dict[str, object]]", index_frame.to_dict("records"))
+    }
+    out: dict[Unit, list[tuple[str, str]]] = {}
+    for hint in cast("list[dict[str, object]]", hints.to_dict("records")):
+        sequence = str(hint.get("pixel_sequence_hint", "") or "")
+        unit = units.get(str(hint.get("path", "")))
+        if not sequence or unit is None:
+            continue
+        name = str(hint.get("series_description", "") or Path(str(hint.get("path", ""))).name)
+        out.setdefault(unit, []).append((sequence, f"'{name}': {hint_text(hint)}"))
+    return out
+
+
 @dataclass
 class ReviewFiles:
     """Where a review was written."""
@@ -1777,7 +1814,13 @@ def run_review(
         index_at_selection = cast("str | None", saved.get("index_sha256"))
     scope, index_frame = _selection_scope(index_path, criteria)
     review = build_review(
-        frame, roles, prefer=prefer, criteria=criteria, scope=scope, index_frame=index_frame
+        frame,
+        roles,
+        prefer=prefer,
+        criteria=criteria,
+        scope=scope,
+        index_frame=index_frame,
+        pixel_hints=_hints_by_unit(index_path, index_frame),
     )
     index_info = _hashed(index_path)
     if index_at_selection and index_info["sha256"] and index_info["sha256"] != index_at_selection:

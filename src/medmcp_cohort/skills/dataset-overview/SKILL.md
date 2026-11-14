@@ -80,6 +80,7 @@ from the old numbers.
 | "Pick the T1, T1+contrast and FLAIR for every session" / "run this pipeline on every session" (several inputs) | `select_series` → `review_selection` → user confirms → `confirm_selection` (see below) |
 | "How many series / sessions / subjects per X?" ("per scanner model", "series called 'seg' per study") | `query_index(where=..., group_by=[...])` |
 | "Is anything wrong / inconsistent?" / "Is a series stored twice?" / "Are the labels right?" | `check_dataset` (skill `dataset-audit`) |
+| "What are these unknown series?" / "Can you look at the images?" (sequence `unknown`, no body part) | `pixel_second_opinion` → hints only ("header: unknown; pixels suggest FLAIR (0.91), unverified"); never relabel, select or count by them |
 | "Flow diagram" / "CONSORT / STARD figure" / "how many were excluded and why?" | `flow_diagram` (see below) |
 
 `summarize_dataset` and `select_series` accept the dataset folder in place of

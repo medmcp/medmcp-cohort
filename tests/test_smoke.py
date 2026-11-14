@@ -14,6 +14,7 @@ EXPECTED_TOOLS = {
     "confirm_selection",
     "check_dataset",
     "identify_body_regions",
+    "pixel_second_opinion",
     "ingest_table",
     "define_cohort",
     "export_cohort",

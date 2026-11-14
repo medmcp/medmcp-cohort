@@ -31,7 +31,7 @@ from __future__ import annotations
 
 import math
 import re
-from collections.abc import Iterable
+from collections.abc import Iterable, Mapping
 from dataclasses import dataclass, field
 from itertools import pairwise
 from pathlib import Path
@@ -160,6 +160,10 @@ _ACTIONS: Final[dict[str, str]] = {
     ),
     "body_part_vs_pixels": (
         "Look at the series: the header or name may be wrong, or the image model may be."
+    ),
+    "pixel_hint": (
+        "A suggestion from an image model, not a label: look at the series and relabel "
+        "only after checking; the index keeps the header value."
     ),
     "subject_id_vs_header": "Confirm which person this series belongs to before using it.",
     "shared_patient_id": (
@@ -541,6 +545,13 @@ def _region(text: str) -> str | None:
     return next(iter(found)) if len(found) == 1 else None
 
 
+def stated_region(row: Mapping[str, object]) -> str | None:
+    """Body region the header (BodyPartExamined) or the series name states, if one."""
+    return _region(str(row.get("body_part", "") or "")) or _region(
+        f"{row.get('series_description', '') or ''} {row.get('protocol_name', '') or ''}"
+    )
+
+
 def _check_body_part(images: pd.DataFrame, out: _Collector) -> None:
     for row in _each(rows(images, col(images, "body_part") != "")):
         tagged = _region(str(row["body_part"]))
@@ -598,9 +609,7 @@ def _check_pixel_regions(
         seen = str(px.get("pixel_region") or "")
         if p < _PIXEL_FINDING_P or not seen:
             continue
-        stated = _region(str(row["body_part"])) or _region(
-            f"{row['series_description']} {row['protocol_name']}"
-        )
+        stated = stated_region(row)
         if stated is None or seen in _PIXEL_COMPATIBLE.get(stated, frozenset({stated})):
             continue
         out.add(
@@ -610,6 +619,33 @@ def _check_pixel_regions(
             row=row,
             value_a=row["body_part"] or row["series_description"],
             value_b=f"{seen} (image)",
+        )
+
+
+def _check_pixel_hints(images: pd.DataFrame, hints: pd.DataFrame | None, out: _Collector) -> None:
+    """What ``pixel_second_opinion`` suggests where the header says nothing (info)."""
+    if hints is None or not len(hints):
+        return
+    from medmcp_cohort.engine.pixels import hint_text
+
+    records = cast("list[dict[str, object]]", hints.to_dict("records"))
+    by_uid = {str(r["series_uid"]): r for r in records if str(r.get("series_uid", ""))}
+    by_path = {str(r["path"]): r for r in records}
+    for row in _each(images):
+        hint = by_uid.get(str(row["series_uid"])) or by_path.get(str(row["path"]))
+        if hint is None:
+            continue
+        sequence = str(hint.get("pixel_sequence_hint", "") or "")
+        region = str(hint.get("pixel_region", "") or "")
+        if not sequence and not (region and not str(hint.get("header_region", "") or "")):
+            continue
+        out.add(
+            "info",
+            "pixel_hint",
+            hint_text(hint),
+            row=row,
+            value_a=row["sequence"] if sequence else "(no body region)",
+            value_b=f"{sequence or region} (pixels, unverified)",
         )
 
 
@@ -1373,6 +1409,7 @@ def check_index(
     dataset_dir: Path | None = None,
     pixels: pd.DataFrame | None = None,
     deep_check: bool = False,
+    pixel_hints: pd.DataFrame | None = None,
 ) -> CheckResult:
     """Run every discrepancy rule over a series index.
 
@@ -1383,6 +1420,8 @@ def check_index(
         dataset_dir: The indexed folder, used to compare folder names with
             patient ids.
         pixels: ``pixel_regions.csv`` from ``identify_body_regions``, or None.
+        pixel_hints: ``pixel_hints.csv`` from ``pixel_second_opinion``, or None;
+            its hints become ``pixel_hint`` findings (info), never labels.
         deep_check: Also read every NIfTI file to the end (bad gzip CRC, damaged
             streams, NaN or infinite voxels); slow on large datasets. See
             :mod:`medmcp_cohort.engine.deep_check`.
@@ -1398,6 +1437,7 @@ def check_index(
     _check_contrast_names(images, out)
     _check_body_part(images, out)
     _check_pixel_regions(images, pixels, out)
+    _check_pixel_hints(images, pixel_hints, out)
     _check_subject_ids(frame, dataset_dir, out)
     _check_shared_ids(frame, out)
     _check_dates(frame, out)
