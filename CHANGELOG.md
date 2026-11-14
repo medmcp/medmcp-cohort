@@ -83,8 +83,98 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `select_series` records the index's SHA-256 and the time in
   `<name>_criteria.json`; `review_selection` refuses a manifest whose index
   changed since. Its result now points multi-input roll-outs to the review.
+- `check_dataset(deep_check=True)` reads every NIfTI file to the end, in
+  chunks: `damaged_file` for a stream that cannot be read to its end (bad gzip
+  CRC, cut data) and `non_finite_voxels` for NaN or infinite voxels, which no
+  header shows. Off by default; the dataset-audit skill uses it only when asked
+  for a thorough check.
+- Damaged and unusual files are reported, never silently skipped (no crash
+  existed and none does now). Headers are read with the PixelData located but
+  not loaded: a DICOM file ending inside its PixelData, PixelData shorter than
+  Rows x Columns x Frames x Samples x BitsAllocated, or an image storage class
+  without PixelData is a `damaged_dicom` problem; raw DICOM without preamble or
+  `DICM` (with or without `.dcm`) is read with `force=True` and noted; a `.nii`
+  shorter than its header promises or a `.nii.gz` whose gzip trailer records
+  another size is `damaged_nifti`. Zero-byte and non-DICOM files without
+  extension next to DICOM (`empty_file`, `unrecognised_file`) and folder
+  symlinks (`symlink_loop`, `symlink_not_followed`; never followed, loops
+  cannot hang) are listed. Series notes name missing geometry, text that does
+  not fit SpecificCharacterSet or exceeds 64 characters, one stack split over
+  two SeriesInstanceUIDs, several series sharing one UID, mixed matrix sizes,
+  invalid NIfTI scaling and a degenerate affine. `check_dataset` turns them
+  into findings: `damaged_file`, `degenerate_affine`, `shared_patient_id`
+  (errors), `missing_geometry`, `split_series`, `shared_series_uid`,
+  `mixed_matrix`, `invalid_scaling`, `empty_file`, `symlink_loop` (warnings),
+  `text_encoding`, `raw_dicom`, `unrecognised_file`, `symlink_not_followed`
+  (info). `unreadable_*` problems now give the error message, not only its type.
 
 ### Fixed
+
+- Visit folders named by dates in any common format were not visits: every
+  visit of a person collapsed into one session, and with study-code subject
+  folders (`MSB-0231/15.01.2021/`) each visit became a person. One recogniser
+  now reads `YYYYMMDD`, `YYYY-MM-DD`, `YYYY_MM_DD`, `YYYY.MM.DD` and
+  `DD.MM.YYYY`, after `ses-` / `visit-` / `scan-` / `date-` and before free text
+  or a time (`2021-01-15 MRT Kopf`, `20210115_143000`), inside BIDS or not; a
+  date folder is never the subject. An impossible date stays an undated visit
+  with the `invalid_session_date` note.
+- A PatientID shared by different people (`ANONYMOUS`, `0000`, a reused id)
+  merged them silently. Different PatientNames or birth dates (for placeholder
+  ids also sex or the patient folder) now split the subject into `<id>-p1`,
+  `<id>-p2` ..., noted per row and reported as `shared_patient_id`; one person
+  exported twice stays one subject.
+- BIDS: `sourcedata/`, `code/` and `stimuli/` were indexed as raw data (the
+  source DICOMs added subjects and sessions) and `.bidsignore` was not read.
+  Both are now left out and listed (`bids_folder_skipped`, `bidsignored`).
+  Sidecar fields follow the BIDS inheritance principle (dataset-, subject- and
+  session-level JSON merged top-down, nearest wins), so inherited TR, field
+  strength and dates are read and inherited files no longer cause false
+  `image_without_sidecar` / `sidecar_without_image` findings.
+- Dates up to 1925 were all dropped as placeholders, also anonymiser-shifted
+  real visits (CTP DateShift). Now only the placeholder values 1900-01-01,
+  1899-12-30, 0001-01-01 and 1970-01-01 are rejected per value; other early
+  dates are kept when the dataset is shifted as a whole or the subject has a
+  plausible timeline of several distinct dates, so intervals and order survive.
+  A lone early date next to real ones is still a placeholder.
+- Undated `pre` / `post` sessions were ordered alphabetically (post first);
+  `screening` < `baseline` / `pre` < `intra` < `post` < `followupN` now.
+- The DICOM date fallback ends with ContentDate (secondary captures and
+  post-processing exports); the order StudyDate, AcquisitionDate,
+  AcquisitionDateTime, SeriesDate, ContentDate is documented.
+- Siemens MOSAIC: `n_slices` was the number of files (volumes); it is now
+  NumberOfImagesInMosaic or the CSA header's count, empty and noted without
+  either.
+- Flat names with visit codes (`P001_V1_T1.nii.gz`, also `day`, `month`, `fu`)
+  give subject and visit.
+- DICOM files never opened: AGFA exports named `011-0001.img` (any file whose
+  extension is not plainly something else is now checked for the DICM magic;
+  an `.img` next to an `.hdr` stays Analyze) and gzip-compressed `.dcm.gz`
+  instances (dcm_qa's Philips enhanced exports, 7373 files).
+- Media directories under other names (Philips `DIRFILE`, `DICOMDIR-bigEnd`,
+  `DICOMDIR-empty.dcm`) became phantom series; they are recognised by their
+  SOP class now.
+- Unrelated instances without SeriesInstanceUID in one folder were one
+  pseudo-series; they are grouped by study, SOP class, modality, matrix,
+  description and number, and reported as `missing_series_uid`.
+- MGH/MGZ, MINC, Analyze, PAR/REC and ECAT images were silently ignored; they
+  are indexed from their headers. CIFTI-2 files were `unreadable_nifti`; they
+  are non-image rows. AFNI, MRtrix, NumPy, GIFTI and tractography files are
+  listed as `unsupported_image_format`.
+- One person under several PatientIDs (CBIS-DDSM puts side and view in the
+  id) is reported as `split_patient_id`; nothing is merged.
+- A BIDS file without `ses-` folder next to sessions of its subject is a
+  subject-level file, not a visit (openneuro-ds004869: 8 PET visits).
+- A sidecar SeriesDescription naming another sequence wins over the BIDS
+  suffix (openneuro-ds004265 `acq-FLAIR1_T1w`), noted.
+- Per-subject key-value files (ACDC `Info.cfg`) are collected into
+  `key_values_<name>.csv` and listed in the tables; `BodyPartExamined` is no
+  longer taken for a date column.
+- Mask series under an image modality (CBIS `ROI mask images`, 1-bit pixels)
+  are masks.
+- `nifti_vs_sidecar` for ReconMatrixPE is info, not an error (Philips,
+  resampled or cropped data differ legitimately).
+- The layout-robustness corpus has no known gaps left
+  (`tests/layouts/known_gaps.py`: 42 -> 0) and seven new variants.
 
 - Subject ids in file names: a folder named like a sequence, split or
   container (`T1/`, `images/`, `imagesTr/`, `labelsTr/`) whose files start with

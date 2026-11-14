@@ -251,6 +251,12 @@ flow_diagram(sources=[{"kind": "selection", "path": "<criteria_path of select_se
   subjects.
 - BIDS `sourcedata/`, `code/`, `stimuli/` and `.bidsignore`d files are not
   indexed (listed under `problems` of the summary).
+- Besides DICOM (also `.dcm.gz` and DICOM under other extensions), NIfTI,
+  MetaImage and NRRD, the index reads MGH/MGZ, MINC, Analyze, PAR/REC and ECAT
+  headers; CIFTI-2 files are non-image rows; AFNI, MRtrix, NumPy, GIFTI and
+  tractography files are listed as `unsupported_image_format`, not indexed.
+- Per-subject key-value files (ACDC `Info.cfg`) appear in `tables` as one
+  table `key_values_<name>.csv` next to the index (subject = folder name).
 - `oblique` means the slice normal is more than 30° from every anatomical axis.
   An isotropic 3D NIfTI without sidecar has plane `unknown`. A multi-plane
   localizer has plane `mixed`.
