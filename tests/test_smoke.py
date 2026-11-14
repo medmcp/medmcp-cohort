@@ -9,6 +9,7 @@ EXPECTED_TOOLS = {
     "index_dataset",
     "summarize_dataset",
     "select_series",
+    "query_index",
     "review_selection",
     "confirm_selection",
     "check_dataset",

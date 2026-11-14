@@ -18,6 +18,7 @@ from medmcp_cohort.tools.dataset import (
     check_dataset,
     identify_body_regions,
     index_dataset,
+    query_index,
     select_series,
     summarize_dataset,
 )
@@ -43,6 +44,7 @@ _DATASET_TOOL = ToolAnnotations(destructiveHint=False, idempotentHint=True, open
 mcp.add_tool(index_dataset, annotations=_DATASET_TOOL)
 mcp.add_tool(summarize_dataset, annotations=_DATASET_TOOL)
 mcp.add_tool(select_series, annotations=_DATASET_TOOL)
+mcp.add_tool(query_index, annotations=_DATASET_TOOL)
 mcp.add_tool(review_selection, annotations=_DATASET_TOOL)
 # Writes the roll-out manifest and its provenance record (with a timestamp).
 mcp.add_tool(confirm_selection)

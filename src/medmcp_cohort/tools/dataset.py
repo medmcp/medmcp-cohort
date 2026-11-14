@@ -571,6 +571,17 @@ def summarize_dataset(
             if facts["collections_note"]
             else ""
         )
+        + (
+            "ANSWER PER COLLECTION, never with the totals alone: "
+            + "; ".join(
+                f"{name}: {counts['n_subjects']} subjects, {counts['n_sessions']} sessions"
+                for name, counts in facts["collections"].items()
+            )
+            + ". If the question names one collection (e.g. 'the cross-sectional dataset'), "
+            "answer with that collection's line only.\n"
+            if facts["collections"] and not facts["collection"]
+            else ""
+        )
         + f"DATES — say this with any statement about dates or intervals: {dates_note}\n"
         "Report n_subjects, n_sessions and sessions_per_subject. Quote statistics exactly "
         "as returned, in days: interval_days_first_to_second (first to second session) "
@@ -720,7 +731,8 @@ class SelectSeriesResult(TypedDict):
             excluded by default.
         n_masks_held_back: Masks and non-image objects that match the criteria
             but are excluded by default.
-        flow: One entry per criterion: series/sessions/subjects left, how many it
+        flow: One entry per criterion: series/sessions/subjects left, the ids of
+            the subjects it removed (``subjects_removed_ids``), how many it
             removed and how many of those were dropped as unknown.
         dropped_as_unknown: Series dropped because a value was unknown, per field.
         n_sessions_if_unknown_contrast_counted: Sessions that would satisfy
@@ -928,6 +940,9 @@ def select_series(
             "value is unknown, not because it is known to differ. Offer to re-run with "
             "unknown_policy {'<field>': 'include'} if the user wants them.\n"
             "Mention n_low_confidence_selected when it is not 0.\n"
+            "NAME WHO DROPPED OUT: for each flow step that removed subjects, name them "
+            "(subjects_removed_ids) and the criterion that removed them, not only the "
+            "count.\n"
             + (
                 "VISIT REQUIREMENTS — the sentence above already gives subjects per item and "
                 "for all items together; these are subject counts, not series counts.\n"
@@ -945,6 +960,126 @@ def select_series(
             "per session (e.g. T1 + T1+contrast + FLAIR), call review_selection("
             "manifest_path=<selection_path>, roles=[...]) first, then confirm_selection; "
             "never roll out a multi-input pipeline from this manifest directly."
+        ),
+    )
+
+
+class QueryIndexResult(TypedDict):
+    """Counts from the series index for a filter, optionally per group.
+
+    Attributes:
+        summary: One sentence with the totals, to be repeated to the user.
+        index_path: The index that was queried.
+        where: The filter as applied.
+        group_by: The group fields.
+        n_series: Matching series.
+        n_sessions: Sessions with a matching series.
+        n_subjects: Subjects with a matching series.
+        n_groups: Groups (combinations of group_by values).
+        groups_table_markdown: Series, sessions and subjects per group (largest
+            first, truncated), ready to show.
+        groups_path: CSV with every group.
+        _render: Mandatory display instructions for this result.
+    """
+
+    summary: str
+    index_path: str
+    where: dict[str, list[str]]
+    group_by: list[str]
+    n_series: int
+    n_sessions: int
+    n_subjects: int
+    n_groups: int
+    groups_table_markdown: str
+    groups_path: str | None
+    _render: str
+
+
+def query_index(
+    index_path: Path,
+    where: dict[str, str | list[str]] | None = None,
+    group_by: list[str] | None = None,
+    collection: str | None = None,
+    output_dir: Path | None = None,
+) -> QueryIndexResult:
+    """Use this to count series, sessions or subjects by any index column, without a script.
+
+    Examples: "how many series are called 'tumor seg', per study description",
+    "subjects per scanner model", "how many sessions hold a sagittal STIR", "which
+    series descriptions exist for FLAIR". Filters the series index by
+    ``where`` and counts matching series, sessions and subjects, per
+    combination of the ``group_by`` fields. Never grep or awk
+    ``series_index.csv`` for these questions.
+
+    Args:
+        index_path: The indexed dataset folder or its ``series_index.csv``.
+        where: ``{field: value or [alternatives]}``, all fields must hold.
+            ``series_description``, ``study_description``, ``path`` and
+            ``image_type`` match a case-insensitive substring or ``re:<regex>``;
+            other fields (``sequence``, ``contrast``, ``plane``, ``modality``,
+            ``manufacturer``, ``model``, ``field_strength_t``, ``is_derived``,
+            ``session_id``, ``subject_id`` ...) match exactly, ignoring case.
+        group_by: Optional; up to three fields, e.g. ``["study_description"]``
+            or ``["sequence", "plane"]``.
+        collection: Optional; restrict to one collection.
+        output_dir: Optional; folder for the groups CSV (default next to the index).
+
+    Returns:
+        A :class:`QueryIndexResult`.
+
+    Raises:
+        ValueError: On an unknown field or an invalid pattern.
+    """
+    from medmcp_cohort.engine.dataset_query import (
+        filter_collection,
+        load_index,
+        markdown_table,
+        resolve_index_path,
+    )
+    from medmcp_cohort.engine.dataset_query import query_index as run_query
+
+    source = resolve_index_path(index_path)
+    frame = filter_collection(load_index(source), collection)
+    result = run_query(frame, dict(where or {}), list(group_by or []))
+    groups_path: Path | None = None
+    if result.group_by:
+        out_dir = _writable_dir(
+            Path(output_dir) if output_dir is not None else source.parent,
+            "Pass output_dir=<a writable workspace folder> to query_index.",
+        )
+        groups_path = _save_csv(result.groups, out_dir / "query_groups.csv")
+    filters = "; ".join(f"{key} = {' or '.join(values)}" for key, values in result.where.items())
+    sentence = (
+        f"{result.n_series} series in {result.n_sessions} sessions of {result.n_subjects} "
+        f"subjects match{' ' + filters if filters else ' (no filter)'}"
+        + (
+            f", in {len(result.groups)} groups by {', '.join(result.group_by)}"
+            if result.group_by
+            else ""
+        )
+        + "."
+    )
+    return QueryIndexResult(
+        summary=sentence,
+        index_path=str(source.resolve()),
+        where=result.where,
+        group_by=result.group_by,
+        n_series=result.n_series,
+        n_sessions=result.n_sessions,
+        n_subjects=result.n_subjects,
+        n_groups=len(result.groups),
+        groups_table_markdown=(
+            markdown_table(result.groups, _MAX_TABLE_ROWS) if result.group_by else ""
+        ),
+        groups_path=None if groups_path is None else str(groups_path.resolve()),
+        _render=(
+            "DISPLAY RULES — follow exactly. Do not open the CSV, use the shell or write a "
+            "script.\n"
+            f"SAY THIS SENTENCE: {sentence}\n"
+            "Show groups_table_markdown as it is when there is one and give groups_path. "
+            "These are counts of index rows (series), their sessions and subjects; name "
+            "query_index as their source. For a narrower question, call query_index again "
+            "with a narrower where."
         ),
     )
 
@@ -979,6 +1114,12 @@ class CheckDatasetResult(TypedDict):
         findings_table_markdown: The most severe findings as a table, ready to show.
         discrepancies_path: CSV with every finding: severity, kind, subject,
             session, series, path, what disagrees, both values, suggested action.
+        stored_twice: Sessions holding acquisitions stored more than once (same
+            SeriesNumber and AcquisitionTime under several SeriesInstanceUIDs, or
+            files sharing one UID): subject, session, the number of acquisitions
+            and examples. Every such session, not truncated.
+        repeated_acquisitions: Sessions with repeated acquisitions (same protocol
+            and position, other series number or time): a repeat, not a copy.
         _render: Mandatory display instructions for this result.
     """
 
@@ -992,6 +1133,8 @@ class CheckDatasetResult(TypedDict):
     protocol_notes: list[str]
     findings_table_markdown: str
     discrepancies_path: str
+    stored_twice: list[dict[str, str | int]]
+    repeated_acquisitions: list[dict[str, str | int]]
     _render: str
 
 
@@ -1117,7 +1260,37 @@ def check_dataset(
         if len(findings)
         else f"Checked {result.n_series_checked} series: no discrepancies found."
     )
+
+    def per_session(kind: str, severity: str | None = None) -> list[dict[str, str | int]]:
+        grouped: dict[tuple[str, str], list[str]] = {}
+        for record in cast("list[dict[str, object]]", findings.to_dict("records")):
+            if record["kind"] != kind or (severity is not None and record["severity"] != severity):
+                continue
+            unit = (str(record["subject_id"]), str(record["session_id"]))
+            grouped.setdefault(unit, []).append(str(record["series"]))
+        return [
+            {
+                "subject_id": subject,
+                "session_id": session,
+                "n_acquisitions": len(names),
+                "examples": "; ".join(names[:3]),
+            }
+            for (subject, session), names in sorted(grouped.items())
+        ]
+
+    stored_twice = per_session("duplicate_series", "warning")
+    repeated = per_session("repeated_series")
+    stored_sentence = (
+        f"{len(stored_twice)} session(s) hold {sum(int(i['n_acquisitions']) for i in stored_twice)}"
+        " acquisition(s) stored more than once: "
+        + ", ".join(f"{i['subject_id']} {i['session_id']}" for i in stored_twice)
+        + "."
+        if stored_twice
+        else ""
+    )
     return CheckDatasetResult(
+        stored_twice=stored_twice,
+        repeated_acquisitions=repeated,
         summary=sentence,
         index_path=str(source.resolve()),
         collection=collection or None,
@@ -1135,7 +1308,19 @@ def check_dataset(
             "Then show findings_table_markdown as it is (errors first) and give "
             "discrepancies_path for the full list with a suggested action per finding. "
             "Mention up to three protocol_notes if there are any.\n"
-            "These are findings, not verdicts: say that a person should look at the "
+            + (
+                f"STORED TWICE — say this: {stored_sentence} Copies of one acquisition count "
+                "once (not as extra sessions or series). "
+                if stored_twice
+                else ""
+            )
+            + (
+                f"{len(repeated)} session(s) have repeated acquisitions (repeated_acquisitions):"
+                " those are repeats or rescans, not stored copies; keep the two apart.\n"
+                if repeated
+                else ("\n" if stored_twice else "")
+            )
+            + "These are findings, not verdicts: say that a person should look at the "
             "series, and do not rename, relabel, move or delete anything.\n"
             "NEXT ACTION: ask whether the user wants to exclude flagged series "
             "(select_series) or go through the errors one by one."

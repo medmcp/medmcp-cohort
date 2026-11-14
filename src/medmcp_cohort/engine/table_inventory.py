@@ -266,6 +266,61 @@ def inventory_tables(paths: Sequence[Path], root: Path) -> list[TableInfo]:
     return [describe_table(path, root) for path in ordered[:MAX_TABLES]]
 
 
+#: An age column that says how old a person is, not when a visit took place.
+_PLAIN_AGE = re.compile(
+    r"^(?:age|alter|patient[ _-]?age)(?:[ _-]?(?:years?|yrs?|y|jahre|\(years?\)|in years))?$",
+    re.IGNORECASE,
+)
+#: Session date columns the index already reads from BIDS ``*_sessions.tsv``.
+_CONSUMED_SESSION_DATES: Final = frozenset({"acq_time", "acq_date", "acquisition_time"})
+
+
+def is_plain_age(column: str) -> bool:
+    """True for ``age`` / ``age_years``; False for ``age_at_scan`` or ``age_ses-2``."""
+    return _PLAIN_AGE.match(column.strip()) is not None
+
+
+def is_bids_visit_table(path: Path) -> bool:
+    """``participants.tsv`` or a ``*_sessions.tsv``: read by the index, may hold intervals."""
+    name = path.name.lower()
+    return name == "participants.tsv" or name.endswith("_sessions.tsv")
+
+
+def describe_visit_table(path: Path, root: Path) -> TableInfo | None:
+    """Describe a BIDS participants / sessions table when it may hold visit times.
+
+    The index reads these tables for age, sex and session dates, so they are not
+    in the inventory as such. Columns such as ``months_time1_time2``,
+    ``days_since_baseline``, ``scan_interval`` or ``age_at_ses-2`` (ds000220
+    keeps its intervals there) and dates in ``participants.tsv`` are what a
+    question about time between visits needs, so such a table is listed with
+    only those columns.
+
+    Returns:
+        The description, or None when the table holds no such column.
+    """
+    info = describe_table(path, root)
+    sessions_table = path.name.lower().endswith("_sessions.tsv")
+    info.time_columns = [c for c in info.time_columns if not is_plain_age(c)]
+    info.date_columns = [
+        c
+        for c in info.date_columns
+        if not (sessions_table and c.strip().lower() in _CONSUMED_SESSION_DATES)
+    ]
+    if not info.time_columns and not info.date_columns:
+        return None
+    info.note = "; ".join(
+        part
+        for part in (
+            info.note,
+            "BIDS table read by the index for age, sex and session dates; its interval and "
+            "date columns are listed",
+        )
+        if part
+    )
+    return info
+
+
 #: Per-subject ``key: value`` / ``key=value`` metadata files (ACDC ``Info.cfg``,
 #: CAMUS ``Info_2CH.cfg``).
 KEY_VALUE_SUFFIXES: Final = (".cfg",)

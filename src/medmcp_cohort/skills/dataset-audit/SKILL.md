@@ -33,7 +33,10 @@ compatibility: Requires the medmcp-cohort MCP server (console script medmcp-coho
    slow on large datasets, and finds bad gzip CRCs and NaN voxels.
 
 Never look for discrepancies by shell, by reading sidecars or by script: the
-check compares every series deterministically and records both values.
+check compares every series deterministically and records both values. Do not
+`head` / `grep` `discrepancies.csv` either: the result already lists the
+sessions per kind that questions ask about (`stored_twice`,
+`repeated_acquisitions`, `by_kind`).
 
 ## Reporting
 
@@ -50,6 +53,14 @@ check compares every series deterministically and records both values.
   files, symlink loops); **info** = often legitimate (protocol outliers,
   placeholder dates, empty contrast tag, missing sidecars, empty folders, text
   encoding, raw DICOM without preamble, symlinks not followed).
+- **Stored twice vs repeated.** `duplicate_series` (warning) is one
+  acquisition stored more than once: same SeriesNumber and AcquisitionTime
+  under several SeriesInstanceUIDs, often in parallel studies and sometimes
+  renamed (`QS - Sag T2` vs `Sag T2>`). `stored_twice` lists every such
+  session with the number of acquisitions; name them all, and say the copies
+  count once (not as extra sessions). `repeated_series` (info) is a different
+  acquisition with the same protocol and position (a repeat or rescan), listed
+  in `repeated_acquisitions`; do not call those copies.
 - `shared_patient_id`: the index split one PatientID into `<id>-p1`, `<id>-p2`
   because the series carry different names or birth dates. Ask whether they
   are different people; the subject counts depend on it.

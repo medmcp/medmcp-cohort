@@ -204,7 +204,12 @@ _ACTIONS: Final[dict[str, str]] = {
     "irregular_slice_spacing": (
         "Check for gaps or several stacks; resampling will interpolate across them."
     ),
-    "duplicate_series": "Decide which copy to keep; nothing was removed.",
+    "duplicate_series": "Count the acquisition once and decide which copy to keep; nothing "
+    "was removed.",
+    "repeated_series": (
+        "Choose which acquisition to use (review_selection picks by its rules); nothing was "
+        "removed."
+    ),
     "nifti_vs_sidecar": (
         "The NIfTI and its sidecar disagree; re-convert from DICOM or correct the sidecar."
     ),
@@ -1066,7 +1071,22 @@ def _check_series_integrity(images: pd.DataFrame, out: _Collector) -> None:
                 out.add(severity, issue_kinds[head], detail, row=row, value_a=head, value_b=detail)
 
 
-def _check_duplicates(images: pd.DataFrame, out: _Collector) -> None:
+def _check_duplicates(frame: pd.DataFrame, images: pd.DataFrame, out: _Collector) -> None:
+    """Series stored twice (one acquisition, several UIDs) and repeated acquisitions.
+
+    Three kinds of finding:
+
+    - ``duplicate_series``: one acquisition stored more than once. Files sharing a
+      SeriesInstanceUID (NIfTI copies), and DICOM series of one session with the
+      same SeriesNumber and AcquisitionTime (and plane and matrix) under different
+      SeriesInstanceUIDs, often in parallel studies and sometimes renamed. One
+      finding per acquisition, localizers included.
+    - ``repeated_series``: different acquisitions (other SeriesNumber or
+      AcquisitionTime) with the same sequence, plane, position and geometry in one
+      session: a repeat or rescan, not a copy.
+    - ``duplicate_series`` (info): such a group where series number or acquisition
+      time is not recorded, so a copy and a repeat cannot be told apart.
+    """
     with_uid = rows(
         images, (col(images, "series_uid") != "") & (col(images, "input_kind") != "dicom")
     )
@@ -1079,7 +1099,7 @@ def _check_duplicates(images: pd.DataFrame, out: _Collector) -> None:
         out.add(
             "warning",
             "duplicate_series",
-            f"{len(group)} files carry the same SeriesInstanceUID: "
+            f"stored {len(group)} times: {len(group)} files carry the same SeriesInstanceUID: "
             + ", ".join(Path(str(p)).name for p in group["path"]),
             subject=first["subject_id"],
             session=first["session_id"],
@@ -1087,6 +1107,50 @@ def _check_duplicates(images: pd.DataFrame, out: _Collector) -> None:
             path=" ; ".join(map(str, group["path"])),
             value_a=len(group),
             value_b=uid,
+        )
+    # One acquisition per (subject, session, series number, acquisition time, plane, matrix).
+    timed = rows(
+        frame,
+        (col(frame, "object_kind") == "image")
+        & col(frame, "series_number").notna()
+        & (col(frame, "acquisition_time").astype(str) != "")
+        & ~col(frame, "path").astype(str).isin(seen_paths),
+    ).copy()
+    acquisition: dict[object, str] = {}
+    copy_keys = ["subject_id", "session_id", "series_number", "acquisition_time", "plane", "matrix"]
+    for key, group in timed.groupby(copy_keys, dropna=False):
+        label = "|".join(str(part) for part in cast("tuple[object, ...]", key))
+        for position in group.index:
+            acquisition[position] = label
+        if len(group) < 2 or col(group, "series_uid").nunique() < 2:
+            continue
+        slices = cast("pd.Series", pd.to_numeric(col(group, "n_slices"), errors="coerce"))
+        if slices.notna().all() and float(slices.max()) > 1.05 * float(slices.min()) + 1:
+            continue
+        first = group.iloc[0]
+        names = [
+            str(d) or Path(str(p)).name
+            for d, p in zip(group["series_description"], group["path"], strict=True)
+        ]
+        studies = col(group, "study_uid").astype(str)
+        n_studies = len({uid for uid in studies if uid})
+        renamed = len(set(names)) > 1
+        out.add(
+            "warning",
+            "duplicate_series",
+            f"stored {len(group)} times: series #{float(first['series_number']):g} acquired "
+            f"{first['acquisition_time']} appears under {len(group)} SeriesInstanceUIDs"
+            + (f" in {n_studies} studies (StudyInstanceUID)" if n_studies > 1 else "")
+            + ": "
+            + ", ".join(names)
+            + ("; the copies carry different descriptions" if renamed else "")
+            + ". One acquisition: count it once.",
+            subject=first["subject_id"],
+            session=first["session_id"],
+            series=first["series_description"] or Path(str(first["path"])).name,
+            path=" ; ".join(map(str, group["path"])),
+            value_a=len(group),
+            value_b=f"#{float(first['series_number']):g} {first['acquisition_time']}",
         )
     keyed = rows(images, ~col(images, "path").astype(str).isin(seen_paths)).copy()
     for column in ("voxel_x_mm", "voxel_y_mm", "voxel_z_mm"):
@@ -1119,6 +1183,32 @@ def _check_duplicates(images: pd.DataFrame, out: _Collector) -> None:
         if float((points.max() - points.min()).abs().max()) > DUPLICATE_CENTER_MM:
             continue
         first = group.iloc[0]
+        labels = [acquisition.get(position) for position in group.index]
+        listed = ", ".join(
+            str(d) or Path(str(p)).name
+            for d, p in zip(group["series_description"], group["path"], strict=True)
+        )
+        if all(labels):
+            if len(set(labels)) < 2:
+                continue  # copies of one acquisition, reported above
+            numbers = ", ".join(
+                f"#{float(n):g} at {t}"
+                for n, t in zip(group["series_number"], group["acquisition_time"], strict=True)
+            )
+            out.add(
+                "info",
+                "repeated_series",
+                f"{len(set(labels))} acquisitions with the same sequence, plane, position and "
+                f"geometry in one session ({numbers}): a repeat or rescan, not a stored copy: "
+                + listed,
+                subject=first["subject_id"],
+                session=first["session_id"],
+                series=first["series_description"] or Path(str(first["path"])).name,
+                path=" ; ".join(map(str, group["path"])),
+                value_a=len(set(labels)),
+                value_b=f"{first['sequence']} {first['plane']}",
+            )
+            continue
         same_name = col(group, "series_description").nunique() == 1
         studies = col(group, "study_uid")
         in_studies = bool((studies != "").all()) and studies.nunique() == len(group)
@@ -1134,11 +1224,8 @@ def _check_duplicates(images: pd.DataFrame, out: _Collector) -> None:
                 else ""
             )
             + ("" if same_name else " (different descriptions: possibly a repeat)")
-            + ": "
-            + ", ".join(
-                str(d) or Path(str(p)).name
-                for d, p in zip(group["series_description"], group["path"], strict=True)
-            ),
+            + "; series number or acquisition time is not recorded, so a stored copy and a "
+            "repeat cannot be told apart: " + listed,
             subject=first["subject_id"],
             session=first["session_id"],
             series=first["series_description"] or Path(str(first["path"])).name,
@@ -1285,7 +1372,7 @@ def check_index(
     _check_protocol(images, out, notes)
     _check_missing_sequences(images, out)
     _check_series_integrity(images, out)
-    _check_duplicates(images, out)
+    _check_duplicates(frame, images, out)
     _check_files(frame, problems, out)
     _check_row_notes(frame, out)
     if deep_check:

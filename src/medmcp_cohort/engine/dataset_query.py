@@ -7,6 +7,7 @@ only chooses which rows and columns go into them.
 
 from __future__ import annotations
 
+import json
 import re
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
@@ -19,15 +20,20 @@ from medmcp_cohort.engine.dataset_index import (
     INDEX_COLUMNS,
     INDEX_DIRNAME,
     INDEX_FILENAME,
+    INDEX_SCHEMA_VERSION,
     LABEL_UNIT_DAYS,
     OPTIONAL_COLUMNS,
+    SUMMARY_FILENAME,
     TABLES_FILENAME,
     col,
     collection_breakdown,
+    natural_key,
     natural_rank,
     rows,
 )
+from medmcp_cohort.engine.index_freshness import index_staleness
 from medmcp_cohort.engine.series_rules import SEQUENCE_LABELS
+from medmcp_cohort.engine.table_inventory import is_plain_age
 
 PLANES: Final = ("axial", "coronal", "sagittal", "oblique", "mixed")
 CONTRAST_VALUES: Final = ("yes", "no")
@@ -137,6 +143,35 @@ def resolve_index_path(index_path: str | Path) -> Path:
     )
 
 
+class StaleIndexError(ValueError):
+    """The index was written by other indexing rules or before the folder changed."""
+
+
+def check_fresh(index_csv: Path) -> None:
+    """Refuse an index that no longer matches this stack's rules or its folder.
+
+    Raises:
+        StaleIndexError: Naming what changed and the ``index_dataset`` call that
+            rebuilds the index.
+    """
+    reason = index_staleness(index_csv, SUMMARY_FILENAME, INDEX_SCHEMA_VERSION)
+    if not reason:
+        return
+    dataset_dir = index_csv.parent
+    try:
+        summary = json.loads(index_csv.with_name(SUMMARY_FILENAME).read_text(encoding="utf-8"))
+        dataset_dir = Path(str(summary.get("dataset_dir") or dataset_dir))
+    except (OSError, ValueError):
+        pass
+    default_dir = dataset_dir / INDEX_DIRNAME
+    output = "" if index_csv.parent == default_dir else f", output_dir='{index_csv.parent}'"
+    raise StaleIndexError(
+        f"the index {index_csv} is stale: {reason}. Nothing was computed from it. Re-run "
+        f"index_dataset(dataset_dir='{dataset_dir}'{output}), then repeat this call with the "
+        "new index_path. Say so to the user instead of answering from the old index."
+    )
+
+
 def load_index(index_path: str | Path) -> pd.DataFrame:
     """Read a series index with typed numeric and boolean columns.
 
@@ -151,9 +186,12 @@ def load_index(index_path: str | Path) -> pd.DataFrame:
 
     Raises:
         FileNotFoundError: If no index exists there.
+        StaleIndexError: If the index is older than the indexing rules or the folder.
         ValueError: If the file is not a series index.
     """
     path = resolve_index_path(index_path)
+    if path.name == INDEX_FILENAME:
+        check_fresh(path)
     frame = pd.read_csv(path, dtype=str, keep_default_na=False)
     for column in OPTIONAL_COLUMNS:
         if column not in frame.columns:
@@ -211,6 +249,8 @@ def parse_requirement(text: str) -> tuple[str, str | None]:
     return label, contrast
 
 
+#: Contrast state of a bare sequence read as the unenhanced one: 'no' or unknown.
+_NOT_ENHANCED: Final = "not-yes"
 #: One requirement: any of these (sequence, contrast) pairs satisfies it.
 Requirement = list[tuple[str, str | None]]
 _ALTERNATIVES = re.compile(r"\s*\|\s*|\s+or\s+", re.IGNORECASE)
@@ -250,8 +290,47 @@ def parse_requirement_group(item: object) -> Requirement:
     return [parse_requirement(part) for part in parts]
 
 
+def resolve_bare_contrast(requirements: list[Requirement]) -> tuple[list[Requirement], list[str]]:
+    """Read a bare sequence next to the same sequence with a contrast state as the other state.
+
+    ``["T1", "T1+contrast", "T2", "FLAIR"]`` asks for an unenhanced T1 and an
+    enhanced one; counting the bare ``T1`` as "any T1" let the enhanced series
+    fill both (LUMIERE: 637 sessions "with T1" where 617 have an unenhanced T1,
+    603 "with all four" instead of 599). ``review_selection`` reads roles the
+    same way.
+
+    Returns:
+        The requirements, and a note per requirement that was reread.
+    """
+    explicit: dict[str, set[str]] = {}
+    for group in requirements:
+        for sequence, contrast in group:
+            if contrast is not None:
+                explicit.setdefault(sequence, set()).add(contrast)
+    out: list[Requirement] = []
+    notes: list[str] = []
+    for group in requirements:
+        if len(group) == 1 and group[0][1] is None and len(explicit.get(group[0][0], ())) == 1:
+            sequence = group[0][0]
+            # Not enhanced: 'no', or unknown (NIfTI without tags), as review_selection reads it.
+            other = _NOT_ENHANCED if next(iter(explicit[sequence])) == "yes" else "yes"
+            out.append([(sequence, other)])
+            notes.append(
+                f"'{sequence}' read as {_requirement_label(sequence, other)} because "
+                f"{_requirement_label(sequence, 'yes' if other != 'yes' else 'no')} is also "
+                "required"
+                + (" (series with unknown contrast count as unenhanced)" if other != "yes" else "")
+            )
+        else:
+            out.append(group)
+    return out, notes
+
+
 def _requirement_label(sequence: str, contrast: str | None) -> str:
-    return sequence + {"yes": "+contrast", "no": "-contrast", None: ""}[contrast]
+    return (
+        sequence
+        + {"yes": "+contrast", "no": "-contrast", _NOT_ENHANCED: "-contrast", None: ""}[contrast]
+    )
 
 
 def requirement_text(group: Requirement) -> str:
@@ -272,7 +351,9 @@ def _requirement_mask(
     mask = pd.Series(False, index=frame.index)
     for sequence, contrast in group:
         match = col(frame, "sequence") == sequence
-        if contrast is not None:
+        if contrast == _NOT_ENHANCED:
+            match &= col(frame, "contrast") != "yes"
+        elif contrast is not None:
             allowed = [contrast, "unknown"] if count_unknown else [contrast]
             match &= col(frame, "contrast").isin(allowed)
         mask |= match
@@ -493,7 +574,7 @@ def load_tables(index_path: str | Path) -> pd.DataFrame | None:
 
 
 def _has_more_than_age(names: object) -> bool:
-    return any("age" not in name.lower() for name in str(names).split("; ") if name)
+    return any(not is_plain_age(name) for name in str(names).split("; ") if name)
 
 
 def _tables_hint(tables: pd.DataFrame | None, collection: str | None) -> tuple[str, list[str]]:
@@ -524,7 +605,8 @@ def _tables_hint(tables: pd.DataFrame | None, collection: str | None) -> tuple[s
     )
     hint = (
         f"These tables in the folder may hold dates or intervals: {'; '.join(parts)}{more}. "
-        "Use medmcp-stats describe_table on that column, or ask the user which column holds "
+        "Use medmcp-stats describe_table on that column (compare_groups or describe_table "
+        "with where=... to split patients and controls), or ask the user which column holds "
         "the visit dates. Nothing was computed from these tables."
     )
     return hint, [str(path) for path in useful["path"]]
@@ -613,7 +695,9 @@ def summarize_index(
         ValueError: If a requirement names an unknown sequence or ``group_by``
             an unknown field.
     """
-    requirements = [parse_requirement_group(item) for item in require]
+    requirements, reread = resolve_bare_contrast(
+        [parse_requirement_group(item) for item in require]
+    )
     if group_by is not None and group_by not in GROUP_BY_FIELDS:
         raise ValueError(
             f"invalid group_by {group_by!r}. Valid values: {', '.join(GROUP_BY_FIELDS)}."
@@ -918,9 +1002,12 @@ def summarize_index(
         facts["n_subjects_with_all_required_in_one_session"] = len(subjects_complete)
         facts["n_subjects_without_a_complete_session"] = len(all_subjects - subjects_complete)
         facts["sessions_with_each_required"] = {label: len(present[label]) for label in labels}
-        facts["requirement_note"] = (
-            "'+contrast' counts only series whose contrast is 'yes'; series with unknown "
-            "contrast are not counted as enhanced."
+        facts["requirement_note"] = " ".join(
+            [
+                *(f"{note}." for note in reread),
+                "'+contrast' counts only series whose contrast is 'yes'; series with unknown "
+                "contrast are not counted as enhanced.",
+            ]
         )
     missing = pd.DataFrame(
         missing_rows, columns=pd.Index(["subject_id", "session_id", "session_index", "missing"])
@@ -1164,6 +1251,10 @@ def match_subjects(subject_ids: pd.Series, wanted: Sequence[str]) -> tuple[pd.Se
     return mask, missing
 
 
+#: Subject ids listed per flow step (the counts are always complete).
+_MAX_REMOVED_IDS: Final = 30
+
+
 @dataclass
 class _Run:
     """What one pass of the selection produced."""
@@ -1197,6 +1288,12 @@ def _run_selection(frame: pd.DataFrame, criteria: dict[str, Any]) -> _Run:
                     col(current, "subject_id").nunique() - col(kept, "subject_id").nunique()
                 ),
                 "series_dropped_as_unknown": unknown,
+                # Who this step lost, so an answer can name them, not only count them.
+                "subjects_removed_ids": sorted(
+                    set(col(current, "subject_id").astype(str))
+                    - set(col(kept, "subject_id").astype(str)),
+                    key=natural_key,
+                )[:_MAX_REMOVED_IDS],
             }
         )
 
@@ -1312,7 +1409,9 @@ def _run_selection(frame: pd.DataFrame, criteria: dict[str, Any]) -> _Run:
     lenient_sessions: int | None = None
     if criteria.get("require_in_session"):
         count_unknown = policy.get("contrast", "exclude") == "include"
-        requirements = [parse_requirement_group(item) for item in criteria["require_in_session"]]
+        requirements, _ = resolve_bare_contrast(
+            [parse_requirement_group(item) for item in criteria["require_in_session"]]
+        )
         pool_keys = _session_keys(pool)
 
         def complete(*, lenient: bool) -> set[str]:
@@ -1414,4 +1513,123 @@ def select_from_index(frame: pd.DataFrame, criteria: Mapping[str, object]) -> Se
         subjects_not_found=not_found,
         visit_requirements=run.visit_requirements,
         n_subjects_meeting_all_visit_requirements=run.n_subjects_meeting_all,
+    )
+
+
+#: Index columns ``query_index`` filters and groups by. Text columns match as a
+#: case-insensitive substring or ``re:`` pattern; the others match exactly.
+QUERY_TEXT_FIELDS: Final = ("series_description", "study_description", "path", "image_type")
+QUERY_FIELDS: Final = (
+    "collection",
+    "subject_id",
+    "session_id",
+    "session_index",
+    "study_uid",
+    "modality",
+    "body_part",
+    "sequence",
+    "contrast",
+    "plane",
+    "is_3d",
+    "is_derived",
+    "is_localizer",
+    "object_kind",
+    "input_kind",
+    "manufacturer",
+    "model",
+    "field_strength_t",
+    "sex",
+    *QUERY_TEXT_FIELDS,
+)
+
+
+@dataclass
+class IndexQuery:
+    """Counts of series, sessions and subjects matching a filter, per group."""
+
+    n_series: int
+    n_sessions: int
+    n_subjects: int
+    groups: pd.DataFrame
+    where: dict[str, list[str]]
+    group_by: list[str]
+
+
+def _query_field(name: object, what: str) -> str:
+    field_name = str(name).strip()
+    if field_name not in QUERY_FIELDS:
+        raise ValueError(f"unknown {what} field {field_name!r}. Valid: {', '.join(QUERY_FIELDS)}")
+    return field_name
+
+
+def query_index(
+    frame: pd.DataFrame,
+    where: Mapping[str, object] | None = None,
+    group_by: Sequence[str] | None = None,
+) -> IndexQuery:
+    """Count series, sessions and subjects of the index that match *where*, per group.
+
+    Answers counting questions over the index columns without a script: "how many
+    series called 'tumor seg' per study description", "subjects per scanner
+    model", "sessions with a sagittal STIR". Counts come from pandas
+    ``groupby`` / ``nunique``; nothing else is computed.
+
+    Args:
+        frame: The index from :func:`load_index`.
+        where: ``{field: value or [values]}``; several values are alternatives,
+            several fields must all hold. ``series_description``,
+            ``study_description``, ``path`` and ``image_type`` match as a
+            case-insensitive substring or ``re:<regex>``; other fields match the
+            value exactly, ignoring case (``"True"`` / ``"False"`` for flags).
+        group_by: Up to three fields to count per combination of values.
+
+    Returns:
+        An :class:`IndexQuery`.
+
+    Raises:
+        ValueError: On an unknown field, an empty value list or more than three
+            group fields.
+    """
+    clean: dict[str, list[str]] = {}
+    mask = pd.Series(True, index=frame.index)
+    for key, value in (where or {}).items():
+        field_name = _query_field(key, "where")
+        if field_name in QUERY_TEXT_FIELDS:
+            patterns = parse_text_patterns(value, field_name)
+            mask &= text_mask(col(frame, field_name).astype(str), patterns)
+            clean[field_name] = patterns
+            continue
+        wanted = [str(item).strip() for item in _as_list(value, field_name) if str(item).strip()]
+        if not wanted:
+            raise ValueError(f"where[{field_name!r}] needs at least one value")
+        values = col(frame, field_name).astype(str).str.strip().str.lower()
+        mask &= values.isin([item.lower() for item in wanted])
+        clean[field_name] = wanted
+    groups = [_query_field(name, "group_by") for name in (group_by or [])]
+    if len(groups) > 3:
+        raise ValueError("group_by takes at most three fields")
+    hits = rows(frame, mask).copy()
+    hits["_session"] = _session_keys(hits)
+    if groups:
+        keyed = hits.assign(**{name: col(hits, name).astype(str) for name in groups})
+        table = (
+            keyed.groupby(groups, dropna=False)
+            .agg(
+                n_series=("path", "size"),
+                n_sessions=("_session", "nunique"),
+                n_subjects=("subject_id", "nunique"),
+            )
+            .reset_index()
+            .sort_values(["n_subjects", "n_series"], ascending=False, kind="stable")
+            .reset_index(drop=True)
+        )
+    else:
+        table = pd.DataFrame(columns=pd.Index(["n_series", "n_sessions", "n_subjects"]))
+    return IndexQuery(
+        n_series=len(hits),
+        n_sessions=int(hits["_session"].nunique()),
+        n_subjects=int(col(hits, "subject_id").nunique()),
+        groups=table,
+        where=clean,
+        group_by=groups,
     )
