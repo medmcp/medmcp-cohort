@@ -54,6 +54,7 @@ INDEX_COLUMNS: Final[tuple[str, ...]] = (
     "session_date",
     "session_index",
     "days_since_first_session",
+    "days_basis",
     "study_uid",
     "study_description",
     "series_uid",
@@ -115,10 +116,11 @@ OPTIONAL_COLUMNS: Final[tuple[str, ...]] = (
     "extent_mm",
     "study_description",
     "n_frames",
+    "days_basis",
 )
 
 #: Version of the index layout; bump when columns or their meaning change.
-INDEX_SCHEMA_VERSION: Final = 5
+INDEX_SCHEMA_VERSION: Final = 6
 #: Folder inside a dataset that holds the index and the tables derived from it.
 INDEX_DIRNAME: Final = ".medmcp"
 INDEX_FILENAME: Final = "series_index.csv"
@@ -189,6 +191,91 @@ _LABEL_DATE = re.compile(
     r"^(?:(?:ses|session|visit|scan|date)[-_]?)?((?:19|20)\d{2})(-?)(\d{2})\2(\d{2})$",
     re.IGNORECASE,
 )
+#: A session label holding a time offset with a unit: ``week-012``, ``week-000-2``
+#: (LUMIERE: a second scan in week 0), ``day-30``, ``month-06``, ``M06``, ``12months``.
+_LABEL_OFFSET = re.compile(
+    r"^(?:(?:ses|session|visit|tp|timepoint)[-_ ]?)?"
+    r"(?:(?P<unit>days?|weeks?|wks?|months?|mo|m|years?|yrs?)[-_ ]?(?P<n>\d{1,4})"
+    r"|(?P<n2>\d{1,4})[-_ ]?(?P<unit2>days?|weeks?|wks?|months?|mo|years?|yrs?))"
+    r"(?:[-_](?P<repeat>\d{1,2}))?$",
+    re.IGNORECASE,
+)
+#: A session label naming an order without a unit: ``baseline``, ``followup1``, ``fu-2``.
+_LABEL_ORDER = re.compile(
+    r"^(?:(?:ses|session|visit|tp|timepoint)[-_ ]?)?"
+    r"(?:(?P<baseline>baseline|bl)|(?:follow[-_ ]?up|fu)[-_ ]?(?P<n>\d{1,3}))$",
+    re.IGNORECASE,
+)
+#: Days per unit of a session label: a week is 7 days, a month 30.44 (365.25 / 12)
+#: and a year 365.25. Month and year offsets are therefore approximate.
+LABEL_UNIT_DAYS: Final[dict[str, float]] = {
+    "day": 1.0,
+    "week": 7.0,
+    "month": 30.44,
+    "year": 365.25,
+}
+_UNIT_NAMES: Final[dict[str, str]] = {
+    "d": "day",
+    "w": "week",
+    "wk": "week",
+    "m": "month",
+    "mo": "month",
+    "y": "year",
+    "yr": "year",
+}
+
+
+@dataclass(frozen=True)
+class LabelTime:
+    """When a session happened according to its label alone (no calendar date).
+
+    Attributes:
+        unit: ``day``, ``week``, ``month`` or ``year``; empty for an order-only
+            label (``followup1``) and for ``baseline`` (time zero in any unit).
+        amount: The offset in *unit* (``week-012``: 12), 0 for baseline, or
+            None for an order-only label.
+        order: Sort position among the subject's sessions (the follow-up number
+            for order-only labels, the offset otherwise).
+        repeat: The repeat number of a second scan at one offset (``week-000-2``: 2).
+    """
+
+    unit: str
+    amount: float | None
+    order: float
+    repeat: int = 0
+
+
+def session_label_time(label: str) -> LabelTime | None:
+    """Read a time offset or an order from a session label without a date.
+
+    ``week-012`` is 12 weeks, ``week-000-2`` the second scan of week 0,
+    ``day-30`` 30 days, ``month-06`` / ``M06`` / ``6months`` 6 months, ``year-1``
+    one year; ``baseline`` / ``bl`` is time zero and ``followup2`` / ``fu-2`` the
+    second follow-up (an order, no time). Anything else is None.
+
+    Args:
+        label: The session label or folder name.
+
+    Returns:
+        The :class:`LabelTime`, or None when the label names no time.
+    """
+    text = label.strip()
+    match = _LABEL_OFFSET.match(text)
+    if match is not None:
+        raw_unit = (match.group("unit") or match.group("unit2")).lower()
+        stem = raw_unit.rstrip("s")
+        unit = _UNIT_NAMES.get(stem, stem)
+        amount = float(match.group("n") or match.group("n2"))
+        repeat = int(match.group("repeat") or 0)
+        return LabelTime(unit, amount, amount * LABEL_UNIT_DAYS[unit], repeat)
+    match = _LABEL_ORDER.match(text)
+    if match is not None:
+        if match.group("baseline"):
+            return LabelTime("", 0.0, 0.0)
+        return LabelTime("", None, float(match.group("n")))
+    return None
+
+
 #: Folder words (after :func:`_words`) that mark the output of a processing
 #: pipeline below a subject or session folder: skull-stripped, registered or
 #: segmented copies (LUMIERE's ``HD-GLIO-AUTO-segmentation/registered``).
@@ -1573,13 +1660,66 @@ def _split_same_date_studies(frame: pd.DataFrame) -> None:
             )
 
 
+def _label_timeline(sessions: pd.DataFrame) -> pd.DataFrame:
+    """Order and day offsets read from session labels, for subjects without any date.
+
+    A subject qualifies when none of its sessions has a date and every label
+    names a time (:func:`session_label_time`). Its sessions are ordered by that
+    time; ``days_since_first_session`` is filled only when the labels give a
+    unit (weeks x 7, months x 30.44, years x 365.25 days, rounded to whole
+    days), and ``days_basis`` says it comes from the label (``label_weeks`` ...).
+
+    Returns:
+        ``_label_order``, ``_label_days`` and ``_label_basis`` per session row of
+        *sessions* (NaN / empty where the labels are not used).
+    """
+    times = [session_label_time(str(label)) for label in col(sessions, "session_id")]
+    out = pd.DataFrame(
+        {
+            "_label_order": [t.order if t else np.nan for t in times],
+            "_label_repeat": [t.repeat if t else 0 for t in times],
+            "_label_amount": [t.amount if t and t.amount is not None else np.nan for t in times],
+            "_label_unit": [t.unit if t else "" for t in times],
+            "_parsed": [t is not None for t in times],
+        },
+        index=sessions.index,
+    )
+    out["_label_days"] = np.nan
+    out["_label_basis"] = ""
+    for _, members in sessions.groupby("subject_id", sort=False).groups.items():
+        index = pd.Index(members)
+        part = out.loc[index]
+        no_dates = bool(sessions.loc[index, "session_when"].isna().all())
+        if not no_dates or not bool(part["_parsed"].all()):
+            out.loc[index, ["_label_order", "_label_repeat"]] = [np.nan, 0]
+            continue
+        units = {str(unit) for unit in part["_label_unit"] if unit}
+        timed = bool(part["_label_amount"].notna().all())
+        if timed and units:
+            # Offsets with units: order and days by the offset in days.
+            days = part["_label_amount"] * part["_label_unit"].map(LABEL_UNIT_DAYS).fillna(0.0)
+            days = days - days.min()
+            out.loc[index, "_label_order"] = days
+            out.loc[index, "_label_days"] = days.round()
+            basis = f"label_{next(iter(units))}s" if len(units) == 1 else "label_mixed_units"
+            out.loc[index, "_label_basis"] = basis
+        elif units:
+            # Units mixed with order-only labels: no common scale, keep label order.
+            out.loc[index, ["_label_order", "_label_repeat"]] = [np.nan, 0]
+    return out
+
+
 def _assign_sessions(frame: pd.DataFrame) -> None:
-    """Fill session_date, session_index and days_since_first_session in place.
+    """Fill session_date, session_index, days_since_first_session and days_basis in place.
 
     A session is a distinct study date (fallback: StudyInstanceUID) per subject
     for DICOM, and the session label for BIDS and plain folders. Sessions are
-    numbered by date when every session of the subject has one, otherwise by
-    label order. Day differences are computed by pandas.
+    numbered by date when every session of the subject has one. A subject
+    without any date whose labels name a time (``week-012``, ``month-06``,
+    ``baseline`` / ``followup1``) is numbered by that time, and given day
+    offsets when the labels carry a unit (``days_basis`` ``label_weeks`` ...;
+    see :func:`_label_timeline`). Otherwise sessions follow label order. Day
+    differences are computed by pandas.
     """
     labelled = frame.groupby("subject_id")["session_id"].transform(_any_label)
     frame.loc[~labelled, "session_id"] = "1"
@@ -1603,8 +1743,13 @@ def _assign_sessions(frame: pd.DataFrame) -> None:
     if sessions.empty:
         return
     all_dated = sessions.groupby("subject_id")["session_when"].transform(_all_dated)
+    sessions = sessions.join(_label_timeline(sessions))
     sessions["_label_key"] = natural_rank(col(sessions, "session_id"))
-    by_label = sessions.sort_values("_label_key", kind="stable")
+    # Label times first (NaN for subjects not timed by label sorts last within a
+    # subject, but such a subject has no label times at all), then label order.
+    by_label = sessions.sort_values(
+        ["_label_order", "_label_repeat", "_label_key"], kind="stable", na_position="last"
+    )
     # Sessions on one date (kept-apart studies) follow their scan times.
     by_date = by_label.sort_values(["session_when", "_first_time"], kind="stable")
     ordered = pd.concat(
@@ -1615,7 +1760,12 @@ def _assign_sessions(frame: pd.DataFrame) -> None:
     )
     ordered["session_index"] = ordered.groupby("subject_id").cumcount() + 1
     first = ordered.groupby("subject_id")["session_when"].transform("min")
-    ordered["days_since_first_session"] = (col(ordered, "session_when") - first).dt.days
+    from_dates = (col(ordered, "session_when") - first).dt.days
+    ordered["days_since_first_session"] = from_dates.fillna(col(ordered, "_label_days"))
+    ordered["days_basis"] = np.where(
+        from_dates.notna(), "date", col(ordered, "_label_basis").astype(str)
+    )
+    ordered.loc[col(ordered, "days_since_first_session").isna(), "days_basis"] = ""
     ordered["session_date"] = col(ordered, "session_when").dt.strftime("%Y-%m-%d")
 
     merged = frame[["subject_id", "session_id"]].merge(
@@ -1626,6 +1776,7 @@ def _assign_sessions(frame: pd.DataFrame) -> None:
                 "session_date",
                 "session_index",
                 "days_since_first_session",
+                "days_basis",
                 "n_dates",
             ]
         ],
@@ -1636,6 +1787,7 @@ def _assign_sessions(frame: pd.DataFrame) -> None:
     frame["session_date"] = col(merged, "session_date").fillna("")
     frame["session_index"] = col(merged, "session_index").astype("Int64")
     frame["days_since_first_session"] = col(merged, "days_since_first_session").astype("Int64")
+    frame["days_basis"] = col(merged, "days_basis").fillna("")
     spread = col(merged, "n_dates").fillna(0) > 1
     _add_note(frame, spread, "session holds several dates; the earliest is used")
 

@@ -326,6 +326,21 @@ class SummarizeDatasetResult(TypedDict):
             between each subject's first and second session (pandas ``describe``).
         interval_days_all_consecutive: The same over all pairs of consecutive sessions.
         interval_days_by_session_pair: The same per pair ("session 1 -> 2").
+        interval_days_excluding_zero: All consecutive pairs except those 0 days
+            apart (same-day studies, repeat scans within one label week).
+        n_zero_intervals: Consecutive pairs 0 days apart.
+        followup_days_first_to_last: Per subject with 2+ timed sessions, days
+            from the first to the last session.
+        interval_basis: Intervals per basis: ``date`` (calendar dates) or
+            ``label_weeks`` / ``label_days`` / ``label_months`` / ``label_years``
+            (derived from session labels such as ``week-012``, not from dates).
+        interval_label_unit: ``week``, ``day``, ``month`` or ``year`` when every
+            interval comes from labels of that unit, else None.
+        interval_in_label_unit_all_consecutive: interval_days_all_consecutive in
+            that unit (e.g. weeks), or None.
+        interval_in_label_unit_excluding_zero: interval_days_excluding_zero in
+            that unit, or None.
+        followup_in_label_unit: followup_days_first_to_last in that unit, or None.
         intervals_table_markdown: The per-subject interval table, ready to show.
         availability_table_markdown: Subject x session x sequence, ready to show.
         sequences: Series per sequence (``+contrast`` marks enhanced series).
@@ -367,6 +382,14 @@ class SummarizeDatasetResult(TypedDict):
     interval_days_first_to_second: dict[str, int | float] | None
     interval_days_all_consecutive: dict[str, int | float] | None
     interval_days_by_session_pair: dict[str, dict[str, int | float]] | None
+    interval_days_excluding_zero: dict[str, int | float] | None
+    n_zero_intervals: int | None
+    followup_days_first_to_last: dict[str, int | float] | None
+    interval_basis: dict[str, int]
+    interval_label_unit: str | None
+    interval_in_label_unit_all_consecutive: dict[str, int | float] | None
+    interval_in_label_unit_excluding_zero: dict[str, int | float] | None
+    followup_in_label_unit: dict[str, int | float] | None
     intervals_table_markdown: str
     availability_table_markdown: str
     sequences: dict[str, int]
@@ -477,6 +500,8 @@ def summarize_dataset(
         "to_date",
         "interval_days",
     ]
+    if set(facts["interval_basis"]) - {"date"}:
+        interval_columns.append("interval_basis")
     facts["intervals_table_markdown"] = (
         markdown_table(cast("pd.DataFrame", summary.intervals[interval_columns]), _MAX_TABLE_ROWS)
         if len(summary.intervals)
@@ -505,7 +530,17 @@ def summarize_dataset(
         "as returned, in days: interval_days_first_to_second (first to second session) "
         "and interval_days_all_consecutive (all pairs of consecutive sessions); name which "
         "one you quote. Do NOT compute, average or convert anything yourself.\n"
-        "If a table is asked for, paste intervals_table_markdown (or "
+        + (
+            "LABEL-DERIVED INTERVALS — interval_basis shows intervals derived from session "
+            "labels (such as week-012), not from dates: say so with every such interval, "
+            "e.g. 'derived from the week labels, not from scan dates'. When "
+            "interval_label_unit is set, quote interval_in_label_unit_all_consecutive "
+            "(and interval_in_label_unit_excluding_zero, followup_in_label_unit) in that "
+            "unit as returned.\n"
+            if set(facts["interval_basis"]) - {"date"}
+            else ""
+        )
+        + "If a table is asked for, paste intervals_table_markdown (or "
         "availability_table_markdown) exactly as it is and give the CSV path "
         "(intervals_path / availability_path) for the rest.\n"
         "If intervals_available is false, say that the time between sessions cannot be "

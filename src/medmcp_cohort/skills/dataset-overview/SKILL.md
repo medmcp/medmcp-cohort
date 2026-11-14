@@ -74,6 +74,11 @@ Report `interval_days_first_to_second` (first to second session) and
 `interval_days_all_consecutive` exactly as returned, say which is which, paste
 `intervals_table_markdown` as the table and give `intervals_path` for the file.
 Always add the `dates.note` sentence (sessions without a date are left out).
+When `interval_basis` shows `label_weeks` (or days, months, years), the
+intervals come from session labels such as LUMIERE's `week-012`, not from scan
+dates: say so ("derived from the week labels, not from dates") and quote
+`interval_in_label_unit_all_consecutive`, `interval_in_label_unit_excluding_zero`
+(repeat scans in one week left out) and `followup_in_label_unit` in that unit.
 
 "Select only the coronal series."
 
@@ -119,7 +124,10 @@ review_selection(manifest_path="<selection_path>", roles=["T1", "T1+contrast", "
 - Select broadly (the sequences of all roles, no `contrast` criterion): the
   roles narrow per session. `roles` use the `require_in_session` notation;
   `@plane` narrows one role (`"T2@sagittal"`). A bare `T1` next to
-  `T1+contrast` means the unenhanced T1 (`T1-contrast`).
+  `T1+contrast` means the unenhanced T1 (`T1-contrast`). Alternatives fill
+  one role: `"T2|STIR"`, `"T2 or STIR"` or `["T2", "STIR"]` picks one series per
+  session among both by the same rules; the role is then called `T2|STIR`
+  (use that name in overrides and when assigning pipeline inputs).
 - Show `review_table_markdown` and give `review_html_path`. Statuses:
   `ok`; `only_derived` (only a reformat or processed copy exists, e.g. UPenn-GBM
   CaPTk copies: say so and ask whether that is acceptable); `needs_decision` (a
@@ -225,7 +233,10 @@ flow_diagram(sources=[{"kind": "selection", "path": "<criteria_path of select_se
 ## Gotchas
 
 - Sessions are study dates for DICOM and `ses-*` labels (or timepoint folders)
-  for BIDS/NIfTI. De-identified dates are usually shifted but consistent, so
+  for BIDS/NIfTI. A subject without any date whose labels name a time
+  (`week-012`, `day-30`, `month-06` / `M06`, `baseline` / `followup1`) is
+  ordered by it; units give day offsets (week = 7, month = 30.44, year = 365.25
+  days; `days_basis` says `label_weeks` ...), order-only labels give none. De-identified dates are usually shifted but consistent, so
   intervals are valid even when the calendar dates are not.
 - Placeholder dates (year 1925 or earlier, e.g. `1900-01-01`) are ignored.
 - `oblique` means the slice normal is more than 30° from every anatomical axis.

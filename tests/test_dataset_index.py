@@ -599,7 +599,7 @@ def test_index_dataset_writes_into_dot_medmcp_by_default(tmp_path: Path) -> None
         "tables_path",
     ):
         assert key in summary
-    assert summary["schema_version"] == 5
+    assert summary["schema_version"] == 6
     assert summary["object_kinds"] == {"image": 8, "mask": 1}
     assert (summary["collections"], summary["n_tables"]) == ({}, 0)
     assert summary["n_subjects"] == first["n_subjects"] == 3
@@ -637,6 +637,7 @@ def test_summarize_dataset_intervals_and_requirements(tmp_path: Path) -> None:
         "sessions_total": 5,
         "sessions_with_date": 3,
         "sessions_without_date": 2,
+        "sessions_timed_by_label": 0,
         "subjects_total": 3,
         "subjects_with_interval": 1,
         "n_intervals": 1,
@@ -667,6 +668,7 @@ def test_summarize_dataset_intervals_and_requirements(tmp_path: Path) -> None:
             "from_date": "2025-09-01",
             "to_date": "2025-12-10",
             "interval_days": 100,
+            "interval_basis": "date",
         }
     ]
     assert result.get("required") == ["FLAIR", "T1+contrast"]
