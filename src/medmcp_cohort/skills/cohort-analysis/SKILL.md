@@ -45,6 +45,11 @@ The `.h5ad` is for this stack only; medmcp-stats reads the exported CSV.
    `filters=[{"variable": "Age", "op": "between", "value": [40, 50]},
    {"variable": "Sex", "op": "==", "value": "F"}]`. Ops:
    `==, !=, >, >=, <, <=, in, between` (`in`/`between` take a list value).
+   `define_cohort` also writes `flow_path`. For the paper's participant flow
+   diagram — offer it once the cohort is final, before the analysis — call
+   `flow_diagram` with the `select_series` flow first (if the images were
+   selected), then exclusion lists (failed QC, failed segmentation) and this
+   `flow_path`, in the order they happened. Counts come from the files only.
 4. **Hand off to medmcp-stats** for every statistic, table and figure: call
    `export_cohort` without `scans_dir` and pass the returned `clinical_path` as
    `table_path`. The CSV holds every clinical and merged column of the cohort's

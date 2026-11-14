@@ -32,6 +32,8 @@ class DefineCohortResult(TypedDict):
         n_out: Observations after filtering.
         flow: Inclusion/exclusion flow — surviving count after each criterion.
         flow_figure_path: Absolute path to the CONSORT-style flow PNG.
+        flow_path: JSON with each criterion's count and the ids it excluded, the
+            input ``flow_diagram`` reads.
         _render: Mandatory display instructions for this result.
     """
 
@@ -40,6 +42,7 @@ class DefineCohortResult(TypedDict):
     n_out: int
     flow: list[str]
     flow_figure_path: str
+    flow_path: str
     _render: str
 
 
@@ -70,7 +73,10 @@ def define_cohort(
     """
     # Imported here, not at module scope: this pulls in anndata/pandas, and
     # importing it eagerly makes every stack-discovery handshake pay the full cost.
+    import json
+
     from medmcp_cohort.engine import (
+        cohort_flow_record,
         filter_cohort,
         load_anndata,
         render_cohort_flow,
@@ -83,12 +89,15 @@ def define_cohort(
     flow = [f"{step.description}: {step.n_remaining}" for step in steps]
     figure = Path(output_dir) / f"{name}_flow.png"
     render_cohort_flow([(step.description, step.n_remaining) for step in steps], figure)
+    flow_path = Path(output_dir) / f"{name}_flow.json"
+    flow_path.write_text(json.dumps(cohort_flow_record(adata, steps), indent=1) + "\n", "utf-8")
     return DefineCohortResult(
         anndata_path=str(dest),
         n_in=int(adata.n_obs),
         n_out=int(filtered.n_obs),
         flow=flow,
         flow_figure_path=str(figure),
+        flow_path=str(flow_path.resolve()),
         _render=(
             "DISPLAY RULES — follow exactly:\n"
             "Show the inclusion/exclusion flow (each line: criterion -> remaining count) "

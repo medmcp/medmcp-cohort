@@ -6,7 +6,8 @@ description: >
   dates, how far apart the sessions are, which sequences (T1, T2, FLAIR, DWI, CT
   ...), with or without contrast, in which orientation (axial, coronal,
   sagittal), which scans are missing — and select / filter series ("only the
-  coronal ones", "T1 with contrast and FLAIR in one session"). Works on DICOM,
+  coronal ones", "T1 with contrast and FLAIR in one session"), then draw the
+  participant flow diagram (CONSORT / STARD) of that selection. Works on DICOM,
   NIfTI and BIDS folders through one table with a row per series.
 license: GPL-3.0-or-later
 compatibility: Requires the medmcp-cohort MCP server (console script medmcp-cohort).
@@ -45,6 +46,7 @@ shown. If the tools cannot answer, say so and ask — do not fall back to a scri
 | "Only the coronal ones" / "only FLAIR" / "only the first session" | `select_series` |
 | "Who has T1 with contrast and FLAIR in one session?" | `select_series` with `require_in_session` |
 | "Is anything wrong / inconsistent?" / "Are the labels right?" | `check_dataset` (skill `dataset-audit`) |
+| "Flow diagram" / "CONSORT / STARD figure" / "how many were excluded and why?" | `flow_diagram` (see below) |
 
 `summarize_dataset` and `select_series` accept the dataset folder in place of
 `index_path` once the folder has been indexed. If `<dataset_dir>/.medmcp/dataset_summary.json`
@@ -132,6 +134,34 @@ protocol differences, missing scans) — want me to?". End your answer with it
 **once per dataset**, not after every call. Run `check_dataset` only when the
 user agrees; never run it unasked on a large dataset. See the `dataset-audit`
 skill for how to report its findings.
+
+## Offer the flow diagram
+
+Papers need a participant flow diagram (CONSORT, STARD, STROBE, CLAIM), and in
+imaging studies most exclusions happen here. Once the selection is final, and
+before any analysis, offer it once: "Want a participant flow diagram of this
+selection for the paper?" On yes:
+
+```
+flow_diagram(sources=[{"kind": "selection", "path": "<criteria_path of select_series>"},
+                      {"kind": "exclusions", "path": "/work/qc_failed.csv"}],
+             output_dir="/work/figures", title="...")
+```
+
+- The `select_series` flow comes first. Then, in the order they happened:
+  exclusion lists the user has (a CSV with `subject_id` and `reason`, optionally
+  `session_id` and `series_uid` or `path`: failed QC, failed segmentation),
+  `check_dataset` findings the user chose to exclude (`{"kind": "findings",
+  "path": "<discrepancies_path>", "kinds": [...]}`), and a `define_cohort` flow
+  (`{"kind": "cohort", "path": "<flow_path>"}`).
+- Never type counts or write an exclusion CSV from memory: every count comes
+  from the files. If the user names exclusions without a file, ask for the file
+  (or for the subject / session ids and the reason, written to a CSV in the
+  workspace, never into the dataset folder).
+- An exclusion of one series leaves the rest of its session in the flow; for
+  "session unusable" list the session (no series column).
+- Show `counts_table_markdown` and give `png_path`; the SVG and PDF are the same
+  figure for the manuscript.
 
 ## Gotchas
 

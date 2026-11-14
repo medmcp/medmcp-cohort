@@ -33,6 +33,7 @@ if TYPE_CHECKING:
     from medmcp_cohort.engine.batch import plan_batch as plan_batch
     from medmcp_cohort.engine.batch import plan_to_frame as plan_to_frame
     from medmcp_cohort.engine.cohort import FilterStep as FilterStep
+    from medmcp_cohort.engine.cohort import cohort_flow_record as cohort_flow_record
     from medmcp_cohort.engine.cohort import filter_cohort as filter_cohort
     from medmcp_cohort.engine.compare import ComparisonResult as ComparisonResult
     from medmcp_cohort.engine.compare import compare_groups as compare_groups
@@ -68,6 +69,7 @@ _EXPORTS: dict[str, str] = {
     "CorrelationResult": "stats",
     "ExportReport": "export",
     "FilterStep": "cohort",
+    "cohort_flow_record": "cohort",
     "IdMatch": "identifiers",
     "MergeReport": "merge",
     "build_series_index": "dataset_index",
@@ -131,6 +133,7 @@ __all__ = [
     "build_series_index",
     "classify_contrast",
     "classify_sequence",
+    "cohort_flow_record",
     "compare_groups",
     "correlate_variables",
     "dataframe_to_anndata",

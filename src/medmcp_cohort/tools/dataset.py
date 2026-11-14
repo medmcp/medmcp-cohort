@@ -575,7 +575,8 @@ class SelectSeriesResult(TypedDict):
     Attributes:
         summary: One sentence with the counts, to be repeated to the user.
         selection_path: CSV manifest of the selected series (index rows, with paths).
-        criteria_path: JSON file with the criteria as applied, for reproducibility.
+        criteria_path: JSON file with the criteria as applied and the flow, for
+            reproducibility and ``flow_diagram``.
         index_path: The index the selection was made from.
         n_selected_series: Selected series.
         n_selected_sessions: Sessions with at least one selected series.
@@ -682,7 +683,15 @@ def select_series(
     manifest = _save_csv(selected, out_dir / f"{stem}_series.csv")
     criteria_path = out_dir / f"{stem}_criteria.json"
     criteria_path.write_text(
-        json.dumps({"index_path": str(source.resolve()), "criteria": selection.criteria}, indent=1)
+        json.dumps(
+            {
+                "index_path": str(source.resolve()),
+                "criteria": selection.criteria,
+                # The per-criterion counts, read back by flow_diagram.
+                "flow": selection.flow,
+            },
+            indent=1,
+        )
         + "\n",
         encoding="utf-8",
     )
