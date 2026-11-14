@@ -157,8 +157,10 @@ as dates. Order-only labels give an order, no days: `screening` < `baseline` /
 **DICOM subjects and visits.** The subject is the PatientID (else PatientName);
 with neither, nothing links a study to another, so each study is its own
 subject `study-<StudyInstanceUID>`. A PatientID shared by different people is
-split: when its series carry different PatientNames (family and first given
-name, case ignored) or PatientBirthDates, the subject becomes `<id>-p1`,
+split: when its series carry different PatientNames (different family names,
+neither name containing the other: ISPY1's `1033^6657^ISPY1` and `1033^I-Spy1`
+are one person) or, without names, different PatientBirthDates (one name with
+jittered birth dates, as in MIDI-B, stays one person), the subject becomes `<id>-p1`,
 `<id>-p2` ... by that key; for a generic placeholder (`ANONYMOUS`, `0000`,
 `UNKNOWN`) PatientSex and the top patient folder (`Patient_A/`, `Patient_B/`,
 when no study lies in two) are tried too. The rows get a `shared PatientID`
@@ -397,10 +399,11 @@ How the labels are derived:
 - **Sessions and dates** — study date (DICOM) or session label. The values
   anonymisers write instead of a date (1900-01-01, 1899-12-30, 0001-01-01,
   1970-01-01) are ignored and noted. Other dates up to 1925 are kept when the
-  dataset is shifted as a whole (every date in 1930 or before) or the subject
-  has two or more distinct dates, all in 1930 or before and at most 30 years
-  apart (date-shifting anonymisers keep the intervals); a lone early date next
-  to real ones is still treated as a placeholder. When a sidecar or
+  subject has two or more distinct dates, all in 1930 or before and at most 30
+  years apart (date-shifting anonymisers keep the intervals), or when the
+  dataset is shifted as a whole (every date in 1930 or before) and at least one
+  subject shows such a timeline; a lone early date without any timeline is
+  still treated as a placeholder (openneuro-ds003688 stays undated). When a sidecar or
   `scans.tsv` / `sessions.tsv` gives no date, a session label that is a date
   (`ses-20181104`, a folder `15.01.2021` or `2021-01-15 MRT Kopf`; see *Visit
   folders named by dates*) is the session date; a label shaped like a date that
