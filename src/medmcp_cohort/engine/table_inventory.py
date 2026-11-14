@@ -264,3 +264,83 @@ def inventory_tables(paths: Sequence[Path], root: Path) -> list[TableInfo]:
     """
     ordered = sorted(paths, key=lambda path: (len(path.relative_to(root).parts), str(path)))
     return [describe_table(path, root) for path in ordered[:MAX_TABLES]]
+
+
+#: Per-subject ``key: value`` / ``key=value`` metadata files (ACDC ``Info.cfg``,
+#: CAMUS ``Info_2CH.cfg``).
+KEY_VALUE_SUFFIXES: Final = (".cfg",)
+_KEY_VALUE_LINE = re.compile(r"^\s*([A-Za-z][\w .-]{0,60}?)\s*[:=]\s*(.*?)\s*$")
+#: A key-value file larger than this is not per-subject metadata.
+_MAX_KEY_VALUE_BYTES: Final = 64 * 1024
+
+
+def read_key_values(path: Path) -> dict[str, str] | None:
+    """The ``key: value`` pairs of a small metadata file, or None when it is not one.
+
+    Every non-empty, non-comment line must be ``key: value`` or ``key = value``.
+    """
+    try:
+        if path.stat().st_size > _MAX_KEY_VALUE_BYTES:
+            return None
+        text = path.read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        return None
+    pairs: dict[str, str] = {}
+    for line in text.splitlines():
+        if not line.strip() or line.lstrip().startswith(("#", ";", "[")):
+            continue
+        match = _KEY_VALUE_LINE.match(line)
+        if match is None:
+            return None
+        pairs[match.group(1).strip()] = match.group(2)
+    return pairs or None
+
+
+def collect_key_values(paths: Sequence[Path], root: Path) -> dict[str, list[dict[str, str]]]:
+    """Key-value metadata files grouped by file name, one record per file.
+
+    Each record holds ``subject`` (the folder the file lies in), ``path``
+    (relative to *root*) and the file's keys, so all ``Info.cfg`` files of a
+    dataset form one per-subject table.
+    """
+    groups: dict[str, list[dict[str, str]]] = {}
+    for path in sorted(paths):
+        pairs = read_key_values(path)
+        if pairs is None:
+            continue
+        record = {"subject": path.parent.name, "path": str(path.relative_to(root)), **pairs}
+        groups.setdefault(path.name, []).append(record)
+    return groups
+
+
+def describe_key_values(name: str, records: Sequence[dict[str, str]], csv_name: str) -> TableInfo:
+    """A :class:`TableInfo` for one group of key-value files collected into *csv_name*."""
+    columns = list(dict.fromkeys(key for record in records for key in record))
+    info = TableInfo(
+        path=csv_name,
+        n_rows=len(records),
+        columns=columns[:MAX_COLUMNS],
+        delimiter=",",
+        note=(
+            f"collected from {len(records)} '{name}' key-value file(s), one row per folder "
+            "(subject = the folder name)"
+        ),
+    )
+    for column in info.columns:
+        if column == "subject" or _ROLE_PATTERNS["subject"].search(column):
+            info.subject_columns.append(column)
+        elif column == "path":
+            continue
+        elif _ROLE_PATTERNS["date"].search(column):
+            info.date_columns.append(column)
+        elif _ROLE_PATTERNS["time"].search(column):
+            info.time_columns.append(column)
+        elif _ROLE_PATTERNS["session"].search(column):
+            info.session_columns.append(column)
+    return info
+
+
+def key_value_csv_name(name: str) -> str:
+    """File name of the collected table of the key-value files called *name*."""
+    stem = re.sub(r"[^A-Za-z0-9]+", "_", name.rsplit(".", 1)[0]).strip("_") or "metadata"
+    return f"key_values_{stem}.csv"

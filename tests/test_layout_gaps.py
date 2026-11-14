@@ -27,6 +27,7 @@ from medmcp_cohort.engine.dataset_index import (
     is_date_label,
     rows,
     session_label_date,
+    summarise_index,
 )
 from medmcp_cohort.engine.deep_check import read_nifti_fully
 from medmcp_cohort.tools.dataset import check_dataset, index_dataset
@@ -845,3 +846,102 @@ def test_body_part_examined_is_not_a_date_column(tmp_path: Path) -> None:
     path.write_text("PatientID,BodyPartExamined,ExamDate\nP1,BREAST,2020-01-01\n")
     info = describe_table(path, tmp_path)
     assert info.date_columns == ["ExamDate"]
+
+
+# --------------------------------------------------------------------------- #
+# Third batch: ids, mixed BIDS sessions, suffix vs description, key-value files
+# --------------------------------------------------------------------------- #
+
+
+def test_one_person_under_several_ids_is_reported_not_merged(tmp_path: Path) -> None:
+    """CBIS-DDSM ids carry side and view; same name + birth date under two ids too."""
+    root = tmp_path / "d"
+    for number, patient in enumerate(
+        (
+            "Calc-Training_P_00016_LEFT_CC_2",
+            "Mass-Test_P_00016_RIGHT_MLO",
+            "Calc-Test_P_00020_LEFT_CC",
+        )
+    ):
+        _person(root, patient, patient, f"1.2.{number}", "20200101")
+    _person(
+        root, "a", "A1", "1.3.1", "20200101", PatientName="DOE^JANE", PatientBirthDate="19700101"
+    )
+    _person(
+        root, "b", "B7", "1.3.2", "20210101", PatientName="Doe^Jane", PatientBirthDate="19700101"
+    )
+    frame = build_series_index(root).frame
+    assert frame["subject_id"].nunique() == 5  # nothing merged
+    noted = frame.set_index("subject_id")["problems"]
+    assert (
+        "possibly one person under several PatientIDs" in noted["Calc-Training_P_00016_LEFT_CC_2"]
+    )
+    assert "Mass-Test_P_00016_RIGHT_MLO" in noted["Calc-Training_P_00016_LEFT_CC_2"]
+    assert "several PatientIDs" not in noted["Calc-Test_P_00020_LEFT_CC"]
+    assert "same PatientName and PatientBirthDate): B7" in noted["A1"]
+    assert len(_kind(_findings(root, tmp_path), "split_patient_id")) == 4
+
+
+def test_subject_level_bids_file_is_not_a_visit(tmp_path: Path) -> None:
+    """``sub-01/anat/`` next to ``sub-01/ses-*/pet/`` (ds004869): two visits, not three."""
+    root = tmp_path / "bids"
+    _bids(root)
+    write_nifti(root / "sub-01" / "anat" / "sub-01_T1w.nii.gz")
+    for session in ("ses-baseline", "ses-blocked"):
+        write_nifti(root / "sub-01" / session / "pet" / f"sub-01_{session}_pet.nii.gz")
+    build = build_series_index(root)
+    frame = by_file_name(build.frame)
+    anat = frame.loc["sub-01_T1w.nii.gz"]
+    assert anat["session_id"] == "" and pd.isna(anat["session_index"])
+    assert "subject-level BIDS file" in anat["problems"]
+    summary = summarise_index(build, root, root / "x.csv")
+    assert summary["n_sessions"] == 2
+
+
+def test_description_wins_over_a_contradicting_bids_suffix(tmp_path: Path) -> None:
+    """``acq-FLAIR1_T1w`` whose SeriesDescription names FLAIR is FLAIR, noted and flagged."""
+    root = tmp_path / "bids"
+    _bids(root)
+    anat = root / "sub-01" / "anat"
+    write_nifti(
+        anat / "sub-01_acq-FLAIR1_T1w.nii.gz",
+        sidecar={"SeriesDescription": "cs_3D_Brain_VIEW_FLAIR_SHC"},
+    )
+    write_nifti(anat / "sub-01_T1w.nii.gz", sidecar={"SeriesDescription": "MPRAGE"})
+    frame = by_file_name(build_series_index(root).frame)
+    flair = frame.loc["sub-01_acq-FLAIR1_T1w.nii.gz"]
+    assert (flair["sequence"], flair["sequence_confidence"]) == ("FLAIR", "medium")
+    assert "BIDS suffix _T1w says T1" in flair["problems"]
+    assert frame.loc["sub-01_T1w.nii.gz"]["sequence"] == "T1"  # a vendor term does not override
+    assert len(_kind(_findings(root, tmp_path), "sequence_name_vs_content")) == 1
+
+
+def test_key_value_files_become_one_table(tmp_path: Path) -> None:
+    """ACDC ``Info.cfg`` per patient folder is collected into one per-subject table."""
+    root = tmp_path / "acdc"
+    for patient, group in (("patient001", "DCM"), ("patient002", "NOR")):
+        write_nifti(root / patient / f"{patient}_frame01.nii.gz")
+        (root / patient / "Info.cfg").write_text(f"ED: 1\nES: 12\nGroup: {group}\nHeight: 184.0\n")
+    (root / "notes.cfg").write_text("this is not\na key value file\n")
+    out = tmp_path / "work"
+    result = index_dataset(root, out)
+    table = pd.read_csv(out / "key_values_Info.csv", dtype=str)
+    assert list(table["subject"]) == ["patient001", "patient002"]
+    assert list(table["Group"]) == ["DCM", "NOR"]
+    listed = [t for t in result["tables"] if t["path"] == "key_values_Info.csv"]
+    assert listed and listed[0]["subject_columns"] == ["subject"]
+
+
+def test_mask_series_under_an_image_modality(tmp_path: Path) -> None:
+    """An MG series described as ROI mask images, or with 1-bit pixels, is a mask."""
+    root = tmp_path / "d"
+    _t2(root / "roi", n=1, description="ROI mask images", Modality="MG")
+    _t2(root / "bits", n=1, description="crop", Modality="MG", BitsStored=1)
+    _t2(root / "full", n=1, description="full mammogram images", Modality="MG")
+    frame = by_file_name(build_series_index(root).frame)
+    for name in ("roi", "bits"):
+        assert (frame.loc[name]["object_kind"], frame.loc[name]["sequence"]) == (
+            "mask",
+            "segmentation",
+        )
+    assert frame.loc["full"]["object_kind"] == "image"

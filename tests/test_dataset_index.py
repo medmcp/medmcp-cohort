@@ -449,7 +449,9 @@ def test_bids_index(tmp_path: Path) -> None:
     assert by_name.loc["sub-01_ses-01_FLAIR.nii.gz", "session_date"] == "2025-09-01"
 
     mislabelled = by_name.loc["sub-02_ses-01_T2w.nii.gz"]
-    assert (mislabelled["sequence"], mislabelled["sequence_confidence"]) == ("T2", "low")
+    # The description names FLAIR with a sequence word: it wins over the suffix.
+    assert (mislabelled["sequence"], mislabelled["sequence_confidence"]) == ("FLAIR", "medium")
+    assert "BIDS suffix _T2w says T2" in mislabelled["problems"]
     assert mislabelled["plane"] == "axial"  # from the affine: 5 mm slices
     assert mislabelled["session_date"] == "2024-02-02"
 
@@ -616,8 +618,9 @@ def test_index_dataset_writes_into_dot_medmcp_by_default(tmp_path: Path) -> None
     assert (summary["collections"], summary["n_tables"]) == ({}, 0)
     assert summary["n_subjects"] == first["n_subjects"] == 3
     assert summary["date_coverage"] == "3 sessions with a usable date / 5 sessions"
-    assert summary["sequences"] == {"T1": 4, "FLAIR": 2, "T2": 1, "segmentation": 1, "bold": 1}
-    assert summary["n_low_confidence_sequence"] == 1
+    # The "_T2w" whose SeriesDescription says dark-fluid is labelled FLAIR.
+    assert summary["sequences"] == {"T1": 4, "FLAIR": 3, "segmentation": 1, "bold": 1}
+    assert summary["n_low_confidence_sequence"] == 0
 
     again = index_dataset(root)
     assert again["n_series"] == first["n_series"] == 9
@@ -797,10 +800,8 @@ def test_select_series_require_in_session(tmp_path: Path) -> None:
     assert only_t1["n_selected_series"] == 2
     first = select_series(root, {"session_index": [1], "sequence": ["T1"]})
     assert first["n_selected_subjects"] == 2
-    # sub-02 has a T1 with unknown contrast next to a (low-confidence) T2.
-    t2 = select_series(root, {"require_in_session": ["T1+contrast", "T2"]})
-    assert t2["n_selected_series"] == 0
-    assert t2["n_sessions_if_unknown_contrast_counted"] == 1
+    # sub-02 has a T1 with unknown contrast next to a FLAIR (filed as _T2w).
+    assert both["n_sessions_if_unknown_contrast_counted"] == 3
 
 
 def test_select_series_errors_name_valid_values(tmp_path: Path) -> None:
