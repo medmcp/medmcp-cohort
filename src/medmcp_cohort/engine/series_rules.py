@@ -200,6 +200,15 @@ _NAME_RULES: Final[tuple[_Rule, ...]] = (
     _Rule("bold", _tok(r"bold|f ?mri|rs ?f ?mri|resting state|rest\d*"), "medium"),
     _Rule("fieldmap", _tok(r"field ?map|fmap|b0 ?map|gre field ?mapping"), "high"),
     _Rule("angio", _tok(r"tof|mra|mrv|angio|angiography|venography"), "high"),
+    # Siemens TWIST and the dynamic 3D FLASH sequence (SequenceName "fldyn3d1"): a
+    # dynamic contrast-enhanced (DCE) series, one series per time phase. After
+    # angio, because TWIST is also used for time-resolved angiography.
+    _Rule(
+        "perfusion",
+        _tok(r"twist|fldyn ?3d\d*|dyn|dynamic"),
+        "medium",
+        "dynamic contrast-enhanced (DCE) series",
+    ),
     _Rule("SWI", _tok(r"swi|swan|susceptibility|venobold"), "high"),
     _Rule(
         "T2star",
@@ -551,6 +560,13 @@ def classify_sequence(
             confidence = "low"
         return SequenceLabel(suffix_label, evidence, confidence)
 
+    if named is None and bids_suffix.lower() == "flash":
+        # Deprecated in BIDS 1.5: the weighting depends on the flip angle.
+        return SequenceLabel(
+            "T1",
+            "deprecated BIDS suffix 'FLASH' (spoiled gradient echo, usually T1-weighted)",
+            "low",
+        )
     if named is None:
         if image_type & {"ADC", "EADC", "ADC_UNSPECIFIED", "EADC_UNSPECIFIED"}:
             return SequenceLabel("ADC", "ImageType contains ADC", "medium")

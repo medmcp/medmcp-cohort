@@ -57,6 +57,13 @@ ANNOTATION_DIR: Final = re.compile(
     r"|^(?:observer|rater|annotator|reader)[-_ ]?\w*$",
     re.IGNORECASE,
 )
+#: A file named by a DICOM UID (LUNA16 ``subset0/<SeriesInstanceUID>.mhd``).
+_UID_NAME = re.compile(r"[0-2](?:\.\d+){4,}")
+#: A word in a folder name that says it holds masks (``seg-lungs-LUNA16``).
+_MASK_WORD = re.compile(
+    r"(?<![a-z])(?:seg|segs|segmentations?|masks?|labels?|gt|ground[-_ ]?truth)(?![a-z])",
+    re.IGNORECASE,
+)
 #: A fraction of the files of a folder that must carry a case id.
 _MIN_ID_SHARE: Final = 0.8
 
@@ -91,12 +98,16 @@ class Layout:
         version_dirs: Folders that are a version of a case (``orig``, ``pre``).
         channels: Container folder -> channel names from ``dataset.json``
             (``{0: "T2", 1: "ADC"}`` or ``{0: "MRI"}``).
+        uid_dirs: Folders whose files are named by a DICOM UID, one scan per file.
+        mask_dirs: Such folders whose name says they hold masks.
     """
 
     cases: dict[Path, FileCase] = field(default_factory=lambda: {})
     linked_masks: dict[Path, Path] = field(default_factory=lambda: {})
     version_dirs: set[Path] = field(default_factory=lambda: set())
     channels: dict[Path, dict[int, str]] = field(default_factory=lambda: {})
+    uid_dirs: set[Path] = field(default_factory=lambda: set())
+    mask_dirs: set[Path] = field(default_factory=lambda: set())
 
 
 def _split_of(folder: str) -> str:
@@ -207,12 +218,30 @@ def read_layout(paths: list[Path], strip_suffix: Any) -> Layout:
             layout.cases[path] = FileCase(case, split, channel, rest, folder.name)
         stems[folder] = {strip_suffix(path.name): path for path in files}
 
+    # Files named by a DICOM UID (LUNA16): one scan per file, whatever the folder is
+    # called. The UID is the only key; the patient behind it is not recorded.
+    for folder, files in by_folder.items():
+        if folder in stems:
+            continue
+        uids = [path for path in files if _UID_NAME.fullmatch(strip_suffix(path.name))]
+        if len(uids) < 2 or len(uids) < _MIN_ID_SHARE * len(files):
+            continue
+        layout.uid_dirs.add(folder)
+        if _MASK_WORD.search(folder.name.replace("_", " ")):
+            layout.mask_dirs.add(folder)
+        for path in uids:
+            layout.cases[path] = FileCase(strip_suffix(path.name), "", None, "", folder.name)
+        stems[folder] = {strip_suffix(path.name): path for path in files}
+
     # A label container next to an image container with the same file names.
+    def is_mask_folder(folder: Path) -> bool:
+        return bool(MASK_CONTAINER.fullmatch(folder.name)) or folder in layout.mask_dirs
+
     for folder, names in stems.items():
-        if not MASK_CONTAINER.fullmatch(folder.name):
+        if not is_mask_folder(folder):
             continue
         for sibling, sibling_names in stems.items():
-            if sibling.parent != folder.parent or MASK_CONTAINER.fullmatch(sibling.name):
+            if sibling.parent != folder.parent or is_mask_folder(sibling):
                 continue
             if _split_of(sibling.name) != _split_of(folder.name):
                 continue
