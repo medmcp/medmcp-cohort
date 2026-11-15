@@ -57,10 +57,16 @@ off in your context, call the tool again with a narrower request (`collection=`,
 saved result JSON or the `.medmcp/*.csv` files with `bash`, `jq`, `grep`, `awk`
 or Python.
 
-**A stale index is rebuilt, not used.** If a tool says the index is stale
-(written by an older version of the indexing rules, or the folder changed since),
-run `index_dataset` again as the message says, then repeat the call. Never answer
-from the old numbers.
+**A stale index is rebuilt, not used.** The query tools rebuild an out-of-date
+index themselves (up to 20,000 files) and say so in `notice`: say that sentence
+first, then answer from that result. A larger folder is refused with the exact
+`index_dataset(...)` call: run it, then repeat your call. Either way the old
+index and everything made from it (summaries, checks, selections, reviews,
+confirmations) are moved to `.medmcp/archive/<time>_<what>/`. **Never read, list
+or quote anything in an `archive` folder**, and never answer from an earlier
+run's `.medmcp` files: results come from the tool you call now. When a result's
+`notice` says an earlier selection, review or confirmation of the same name was
+archived, say so; only the new one counts.
 
 ## Which tool for which question
 

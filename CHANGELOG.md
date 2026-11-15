@@ -216,6 +216,36 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `text_encoding`, `raw_dicom`, `unrecognised_file`, `symlink_not_followed`
   (info). `unreadable_*` problems now give the error message, not only its type.
 
+### Changed (stale index)
+
+- A query tool (`summarize_dataset`, `select_series`, `query_index`,
+  `check_dataset`, `identify_body_regions`, `pixel_second_opinion`,
+  `review_selection`, `confirm_selection`) that finds a stale index rebuilds it
+  in the same call when the folder holds at most 20,000 files
+  (`MEDMCP_COHORT_AUTO_REINDEX_MAX_FILES`) and says so in a new `notice` key
+  (said first via `_render`); above that it still refuses with the exact
+  `index_dataset` call. Rehearsal R3/U5: after a refusal the model read the old
+  `.medmcp/dataset_summary.json` and an old `<name>_confirmed.csv` instead.
+- The old index, its summary and side files, the files computed from it and
+  every selection, review and confirmation whose recorded index hash no longer
+  matches are moved to `<index folder>/archive/<UTC time>_<what>/` with an
+  `ARCHIVED.txt`, on a rebuild, on a refusal and on an `index_dataset` call
+  whose rows changed (an unchanged re-index keeps everything). Archived
+  summaries get `stale: true`, an "OUT OF DATE" `note` and description;
+  archived confirmations lose `medmcp_selection_confirmation`, so the core
+  refuses to roll them out.
+- `select_series`, `review_selection` and `confirm_selection` writing a name
+  that exists from an earlier run archive the earlier files (a new manifest
+  supersedes its review and confirmation) and say so, instead of overwriting
+  them or leaving them beside the new ones.
+- `review_selection` and `confirm_selection` refuse a selection made against
+  another version of the index, archive it and name the `select_series` call
+  (with its criteria) that makes it again; `confirm_selection` did not check
+  the index before.
+- A stale `<dataset>/.medmcp` index is rebuilt from `<dataset>` even when the
+  folder was moved or copied since; `index_problems.csv` of an earlier index no
+  longer outlives a re-index without problems.
+
 ### Changed
 
 - `summarize_dataset` lists `participants.tsv` / `*_sessions.tsv` columns such as

@@ -111,7 +111,7 @@ change):
 | `schema_version`, `tool`, `tool_version`, `created` | Index layout version, writer, stack version, UTC timestamp. |
 | `dataset`, `dataset_dir`, `index_path`, `summary_path`, `problems_path` | Name (BIDS `Name` or folder name) and absolute paths (`problems_path` is null without problems). |
 | `newest_mtime`, `n_files_seen` | Newest modification time found in the folder (UTC) and files visited. |
-| `engine`, `fingerprint` | Hash of the indexing code, and `{n_files, newest_mtime}` of the folder (dot folders and the index's own folder skipped). Every tool that reads the index compares both and refuses a stale index (other rules, files added, removed or changed) with the `index_dataset` call that rebuilds it. |
+| `engine`, `fingerprint` | Hash of the indexing code, and `{n_files, newest_mtime}` of the folder (dot folders and the index's own folder skipped). Every tool that reads the index compares both. A stale index (other rules, files added, removed or changed) is rebuilt in the same call when the folder holds at most 20,000 files (`MEDMCP_COHORT_AUTO_REINDEX_MAX_FILES`, 0 turns it off; the result's `notice` says so); a larger one is refused with the `index_dataset` call that rebuilds it. Either way the old index and every summary, check, selection, review and confirmation made against it move to `<index folder>/archive/<UTC time>_<what>/` (with `ARCHIVED.txt`); an archived summary carries `stale: true` and an "OUT OF DATE" `note`, an archived confirmation loses the core's roll-out marker. |
 | `n_subjects`, `n_sessions`, `n_series` | Counts; a session is a subject's study date (DICOM) or session label (BIDS/NIfTI). |
 | `sessions_per_subject` | `{min, median, max}`. |
 | `n_subjects_with_2plus_sessions` | Subjects with follow-up. |
