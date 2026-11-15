@@ -26,22 +26,22 @@ ROOT = Path(__file__).resolve().parents[1]
 # (destructiveHint, idempotentHint); readOnlyHint is False and openWorldHint is
 # False for every tool.
 EXPECTED: dict[str, tuple[bool, bool]] = {
-    "index_dataset": (True, True),
-    "summarize_dataset": (True, True),
+    "index_dataset": (False, True),
+    "summarize_dataset": (False, True),
     "select_series": (False, False),
-    "query_index": (True, True),
+    "query_index": (False, True),
     "review_selection": (False, False),
     "confirm_selection": (False, False),
-    "check_dataset": (True, True),
-    "identify_body_regions": (True, True),
-    "pixel_second_opinion": (True, True),
-    "ingest_table": (True, True),
+    "check_dataset": (False, True),
+    "identify_body_regions": (False, True),
+    "pixel_second_opinion": (False, True),
+    "ingest_table": (False, True),
     "define_cohort": (True, False),
-    "export_cohort": (True, True),
-    "flow_diagram": (True, True),
-    "plan_batch": (True, True),
-    "extract_lesion_volume": (True, True),
-    "merge_biomarkers": (True, True),
+    "export_cohort": (False, True),
+    "flow_diagram": (False, True),
+    "plan_batch": (False, True),
+    "extract_lesion_volume": (False, True),
+    "merge_biomarkers": (False, True),
 }
 
 # A plain identifier, as the core accepts it in requires_user_reply.
@@ -105,3 +105,25 @@ def test_only_tools_with_a_user_reply_argument_are_listed() -> None:
         if "user_reply" in tool.inputSchema.get("properties", {})
     }
     assert takes_reply == set(_label()["requires_user_reply"])
+
+
+def test_define_cohort_default_output_can_overwrite_its_input(tmp_path: Path) -> None:
+    """Why define_cohort stays destructive: by default it replaces the cohort it read."""
+    import pandas as pd
+
+    from medmcp_cohort.tools.cohort import define_cohort
+    from medmcp_cohort.tools.ingest import ingest_table
+
+    table = tmp_path / "cohort.csv"
+    pd.DataFrame(
+        {"subject_id": [f"s{i}" for i in range(6)], "age": [30, 40, 50, 60, 70, 80]}
+    ).to_csv(table, index=False)
+    ingested = ingest_table(table, tmp_path, index_col="subject_id")
+    result = define_cohort(
+        Path(ingested["anndata_path"]),
+        tmp_path,
+        [{"variable": "age", "op": ">", "value": 55}],
+    )
+    assert Path(result["anndata_path"]) == Path(ingested["anndata_path"])
+    assert result["n_in"] == 6
+    assert result["n_out"] == 3
