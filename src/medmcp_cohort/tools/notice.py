@@ -11,9 +11,11 @@ class NoticeField(TypedDict, total=False):
     Attributes:
         notice: Only when the stack rebuilt an out-of-date index or moved earlier
             results to an archive folder in this call: what to tell the user first.
+            ``None`` otherwise. FastMCP turns an absent key into ``None`` when it
+            validates the structured result, so the type must allow it.
     """
 
-    notice: str
+    notice: str | None
 
 
 def announce(result: Any, notice: str) -> None:
