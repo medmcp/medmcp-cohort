@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+
+- Every index-reading tool failed over MCP with "Output validation error: None is not of type 'string'": `notice` now allows null, and a test checks all output schemas for fields that default to None.
+
 ### Added
 
 - Compatibility with the MedMCP core's stack-agnostic contract (medmcp#179):
