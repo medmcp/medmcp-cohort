@@ -15,6 +15,26 @@ Questions about an imaging folder itself — what is in it, sessions and dates,
 sequences, orientation, which series to take — belong to the `dataset-overview`
 skill (`index_dataset`, `summarize_dataset`, `select_series`), not to this one.
 
+## Which tool first
+
+The MedMCP core leaves the choice of tool to this skill: use the tool, not the
+shell. `bash` and `python` in this environment cannot read `.h5ad` or NIfTI, so
+those calls just fail, and a tool call is recorded and replayable.
+
+| The user wants | Call |
+|---|---|
+| An overview of a clinical table (how many patients, age, sex, EDSS, missing values) | medmcp-stats `describe_table` on the file as it is: it reads `;`-separated exports, decimal commas and title rows. Do not `cat` it or parse it with Python first. |
+| To turn a table into a cohort (to filter, merge or model it) | `ingest_table`. **Start here** for cohort work; do not `ls`/`cat`/`python` for an `.h5ad` first. |
+| Lesion volumes from masks | `extract_lesion_volume`, then `merge_biomarkers` |
+| To filter a cohort (sex, age, …) | `define_cohort`, not pandas or `awk` |
+| To find or loop a per-subject imaging file across many subjects | `plan_batch`, not `find` or a bash loop; flagged as ambiguous across timepoint folders → re-run with `session="<timepoint>"`, do not switch to bash |
+| Any test, model, Table 1 or figure on the cohort | `export_cohort` without `scans_dir`, then the medmcp-stats tool on its `clinical_path` |
+| A sub-cohort copied into a folder | `export_cohort` with `scans_dir` |
+| What is in an imaging folder, or which series to take | the `dataset-overview` skill |
+
+Never write a Python script to select, filter or sort a cohort. If the tools
+cannot do what is needed, say so and ask the user.
+
 ## Which stack
 
 - **This stack selects and assembles data**: datasets and series, the clinical

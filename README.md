@@ -50,7 +50,7 @@ survival, imputation, plots — is a tool of
 | `select_series` | Filter the index by sequence, contrast, plane, modality, 3D, slice thickness, session, subjects, collection, series description and study (visit) description text (`description`, `study_description`: case-insensitive substrings or `re:` regular expressions), same-session co-occurrence (`require_in_session`) and per-subject requirements across visits (`require_in_visits`: e.g. a 'tumor seg' in the pre-op study and a 'tumor_residual seg' in the intra-op study, with subjects counted per item and for all together) → manifest CSV + per-criterion counts. Reformats are selected by default; localizers, masks and non-image objects are held back and counted. |
 | `query_index` | Count series, sessions and subjects of the index matching a filter on any index column (`series_description` / `study_description` / `path` / `image_type` by substring or `re:`, the others exactly), per combination of up to three `group_by` fields → markdown + `query_groups.csv`. Answers "how many X per Y" without grepping the index. |
 | `review_selection` | Before a roll-out of a pipeline that reads several series per session: one row per subject × session × role (e.g. `T1`, `T1+contrast`, `FLAIR`) with the series a fixed order of named rules picks and why, the alternatives, and a status — `ok`, `only_derived` (only a reformat / processed copy exists), `needs_decision` (tie, complementary AP/PA or b0 + b-value series, file name vs header conflict, unconfirmable contrast, a pick under 80 % of the widest candidate's coverage, CT kernels to choose, a 3D series in another plane to reslice), `multiple_stations` (C/T/L-spine or body stations: not alternatives) or `missing` → `<name>_review.csv` + `.html` + `.json`. |
-| `confirm_selection` | Only with the user's reply quoted verbatim (`user_reply`; self-written notes such as "User approved" or "Automatic confirmation" and calls seconds after the review are refused). Apply the user's overrides (a series, or `exclude`), refuse while a `needs_decision` / `multiple_stations` row is open, write `<name>_confirmed.csv` (exactly one series per role per subject-session, the layout the core's roll-out binds by role) and `<name>_confirmed.json` (provenance: SHA-256 of the manifest, source selection and index, rule version and order, every decision and override with time, the user's reply, note, counts). |
+| `confirm_selection` | Only with the user's reply quoted verbatim (`user_reply`; self-written notes such as "User approved" or "Automatic confirmation" and calls seconds after the review are refused). Apply the user's overrides (a series, or `exclude`), refuse while a `needs_decision` / `multiple_stations` row is open, write `<name>_confirmed.csv` (exactly one series per role per subject-session, the layout the core's roll-out binds by role) and `<name>_confirmed.json` (the core's confirmation record, `medmcp_selection_confirmation: 1` with `confirmed_csv` and `role_labels`, plus this stack's provenance: SHA-256 of the manifest, source selection and index, rule version and order, every decision and override with time, the user's reply, note, counts). |
 | `check_dataset` | Find discrepancies from the index: names vs image headers, folder subject vs PatientID, session order and dates, sex/age across sessions, protocol outliers and drift, missing scans and sidecars, broken series, series stored twice (same SeriesNumber + AcquisitionTime under other UIDs, listed per session in `stored_twice`) apart from repeated acquisitions, NIfTI header vs sidecar → `discrepancies.csv` with severities. |
 | `ingest_table` | Read a CSV/TSV/XLSX (clinical scores, demographics) into an AnnData cohort; optional `session_col` for longitudinal data. |
 | `define_cohort` | Select a sub-cohort by inclusion/exclusion criteria (e.g. females 40–50) → filtered cohort + a CONSORT-style flow. |
@@ -71,7 +71,7 @@ medmcp-stats as `describe_table`, `table_one`, `regress`, `survival_analysis`
 | File | Content |
 |---|---|
 | `series_index.csv` | One row per DICOM series or NIfTI image. |
-| `dataset_summary.json` | The compact summary the tool returns; read by the MedMCP core. |
+| `dataset_summary.json` | The compact summary the tool returns. The MedMCP core quotes its `description` when a chat names the folder (see `dataset_index` in the image label). |
 | `index_problems.csv` | Unreadable or damaged files (`unreadable_dicom`, `damaged_dicom`, `unreadable_nifti`, `damaged_nifti`), zero-byte or unrecognised files without extension next to DICOM (`empty_file`, `unrecognised_file`), folder symlinks (`symlink_loop`, `symlink_not_followed`; never followed), BIDS folders and files left out (`bids_folder_skipped`, `bidsignored`), empty folders, sidecars without image, session folders without images (only when there are any). |
 | `tables.csv` | Tabular files (CSV/TSV/XLSX) found in the folder: path, rows, column names and which columns look like a subject id, a date, a time span or a visit label. Header rows only; nothing is computed from them. |
 
@@ -124,6 +124,7 @@ change):
 | `collections_note` | Plain sentence to show with the totals when there are collections; empty otherwise. |
 | `n_tables`, `tables`, `tables_path` | Tabular files found; up to 8 of them as `{path, n_rows, n_columns, subject_columns, date_columns, time_columns, session_columns}` (those with date or time columns first); path of `tables.csv` or null. |
 | `n_series_with_problems`, `n_problems`, `problems`, `problem_examples` | Series with a note; dataset-level problems in total, per kind, and up to three example paths per kind. |
+| `description` | One line for the MedMCP core to quote: subjects, sessions and series, the most frequent modalities and sequences, tables and unopened archives; never a folder, file or patient name; header labels that are not plain words count as `other`; at most 400 characters. |
 
 `schema_version` is 7: version 7 added `engine` and `fingerprint` (an index without
 them is stale); version 2 added `collection`, `object_kind` and the plane
@@ -569,6 +570,9 @@ just fix       # ruff --fix + format
 `just docker-build` builds the stack image (`FROM medmcp-base`, a stdio MCP
 server). The core launches it via a `stacks.d/medmcp-cohort.toml` manifest
 (`docker run -i …`). The `org.medmcp.stack` image label drives one-click install.
+Its `dataset_index` entry tells the core where `index_dataset` leaves
+`dataset_summary.json` and which tools build and answer from the index, so the core
+can quote the summary's `description` when a chat names an indexed folder.
 
 ## License
 

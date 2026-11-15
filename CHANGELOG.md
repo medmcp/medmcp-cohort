@@ -9,6 +9,22 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- Compatibility with the MedMCP core's stack-agnostic contract (medmcp#179):
+  the image label declares `dataset_index` (summary
+  `.medmcp/dataset_summary.json`, build `index_dataset`, query
+  `summarize_dataset`, `select_series`, `query_index`, `check_dataset`);
+  `dataset_summary.json` has a one-line `description` the core quotes;
+  `confirm_selection` records carry the core's marker
+  `medmcp_selection_confirmation: 1` and `role_labels` (`kind` and
+  `core_role_labels` are still written for older cores, and older records
+  still read). `tests/test_core_contract.py` reads them back with the core's
+  readers (mirrored from core 2dcf176, or the real core via `MEDMCP_CORE_SRC`).
+- Skills carry the routing the core prompt no longer has: which tool first for
+  tables and cohorts (`ingest_table`, `define_cohort`, `plan_batch`,
+  `extract_lesion_volume`, `export_cohort`), never read the index files, never
+  compute dates, intervals or counts, and how to answer for a folder the core
+  says is already indexed.
+
 - Dataset batch 5 (48 open datasets): a follow-up stored as its own BIDS
   subject (`sub-009fu`) is visit `fu` of the base subject (visit `baseline`)
   and joins its participants row, only when the base subject exists and
