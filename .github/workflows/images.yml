@@ -99,7 +99,7 @@ jobs:
         run: |
           docker inspect --format '{{ index .Config.Labels "org.medmcp.stack" }}' \
             ghcr.io/medmcp/cohort:main-${{ matrix.arch }} | tee /tmp/label.json
-          python -c "import json; d=json.load(open('/tmp/label.json')); assert d['name']=='medmcp-cohort' and d['gpu'] is False, d; assert d['dataset_index']['build']=='index_dataset', d"
+          python -c "import json; d=json.load(open('/tmp/label.json')); assert d['name']=='medmcp-cohort' and d['gpu'] is False, d; assert d['dataset_index']['build']=='index_dataset', d; assert 'confirm_selection' in d['requires_user_reply'], d"
       # Verify the built image really is the architecture we think it is — the core
       # refuses to install a foreign-arch stack image (medmcp#97), so a mislabelled
       # leg would produce a manifest list that is uninstallable on one platform.

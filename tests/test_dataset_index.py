@@ -839,15 +839,14 @@ def test_sequence_literal_matches_engine_vocabulary() -> None:
 
 
 def test_tools_are_registered_with_annotations() -> None:
-    """The three tools are exposed, non-destructive, idempotent and closed-world."""
+    """The three tools are exposed with annotations (values: test_tool_annotations.py)."""
     from medmcp_cohort.server import mcp
 
     tools = {tool.name: tool for tool in mcp._tool_manager.list_tools()}  # pyright: ignore[reportPrivateUsage]  # no public sync accessor
     for name in ("index_dataset", "summarize_dataset", "select_series"):
         annotations = tools[name].annotations
         assert annotations is not None
-        assert annotations.destructiveHint is False
-        assert annotations.idempotentHint is True
+        assert annotations.readOnlyHint is False
         assert annotations.openWorldHint is False
         assert tools[name].description.startswith("Use this when")
     schema = tools["select_series"].parameters

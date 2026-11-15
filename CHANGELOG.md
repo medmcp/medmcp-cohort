@@ -7,6 +7,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- Tool annotations for a stack-agnostic core: every tool declares
+  `readOnlyHint`, `destructiveHint`, `idempotentHint` and `openWorldHint`
+  explicitly (reasons per tool in `server.py`), and the image label lists
+  `"requires_user_reply": ["confirm_selection"]` so a plan's approval never
+  stands in for the user's reply. `tests/test_tool_annotations.py` pins every
+  value as an MCP client lists it; the image workflow checks the label.
+
 ### Fixed
 
 - The selection tools steer the model instead of relying on a plan-first core.
