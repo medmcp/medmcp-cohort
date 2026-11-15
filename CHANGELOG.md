@@ -11,9 +11,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - Tool annotations for a stack-agnostic core: every tool declares
   `readOnlyHint`, `destructiveHint`, `idempotentHint` and `openWorldHint`
-  explicitly (reasons per tool in `server.py`). Only `define_cohort` is
-  `destructiveHint: true` (its default output can overwrite its own input);
-  re-creating a tool's own result files is not destructive, since the core
+  explicitly (reasons per tool in `server.py`). No tool is
+  `destructiveHint: true`: none writes into or deletes from the data it reads,
+  and re-creating a tool's own result files is not destructive, since the core
   asks before overwriting an existing output path. The image label lists
   `"requires_user_reply": ["confirm_selection"]` so a plan's approval never
   stands in for the user's reply. `tests/test_tool_annotations.py` pins every
@@ -21,6 +21,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- `define_cohort` never overwrites its input cohort. The default output name
+  is `<input name>_filtered` (it was `cohort`, which in the input's own folder
+  replaced `cohort.h5ad` with its filtered subset), and a `name` whose `.h5ad`
+  is the input (or a link to it) is refused with the alternative.
 - The selection tools steer the model instead of relying on a plan-first core.
   Every result that is not a confirmation carries `confirmed: false`
   (`confirm_selection`: `true`); `select_series` and `review_selection` end

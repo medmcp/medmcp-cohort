@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import os
 from pathlib import Path
 from typing import Literal, TypedDict
 
@@ -46,11 +47,21 @@ class DefineCohortResult(TypedDict):
     _render: str
 
 
+def _same_file(a: Path, b: Path) -> bool:
+    """Whether *a* and *b* are one file (same resolved path, or links to one)."""
+    if a.resolve() == b.resolve():
+        return True
+    try:
+        return a.exists() and b.exists() and os.path.samefile(a, b)
+    except OSError:
+        return False
+
+
 def define_cohort(
     anndata_path: Path,
     output_dir: Path,
     filters: list[Filter],
-    name: str = "cohort",
+    name: str | None = None,
 ) -> DefineCohortResult:
     """Select a sub-cohort by inclusion/exclusion criteria, written as a new .h5ad.
 
@@ -66,7 +77,9 @@ def define_cohort(
         filters: A list of criteria, e.g.
             ``[{"variable": "Age", "op": "between", "value": [40, 50]},
             {"variable": "Sex", "op": "==", "value": "F"}]``.
-        name: Base name for the output file (default ``"cohort"``).
+        name: Optional; leave it out. Base name of the output files, by default
+            ``<input name>_filtered``, so the input is never overwritten; a name
+            whose ``.h5ad`` would be the input itself is refused.
 
     Returns:
         A :class:`DefineCohortResult` with the filtered cohort and the flow.
@@ -83,9 +96,18 @@ def define_cohort(
         save_anndata,
     )
 
-    adata = load_anndata(anndata_path)
+    source = Path(anndata_path)
+    name = name or f"{source.stem}_filtered"
+    target = Path(output_dir) / f"{name}.h5ad"
+    if _same_file(target, source):
+        raise ValueError(
+            f"refusing to write {target.resolve()}: it is the input cohort, and the "
+            "filtered cohort never overwrites it. Nothing was changed. Leave name out "
+            f"(it writes {source.stem}_filtered.h5ad) or pass another name or output_dir."
+        )
+    adata = load_anndata(source)
     filtered, steps = filter_cohort(adata, [dict(f) for f in filters])
-    dest = save_anndata(filtered, Path(output_dir) / f"{name}.h5ad")
+    dest = save_anndata(filtered, target)
     flow = [f"{step.description}: {step.n_remaining}" for step in steps]
     figure = Path(output_dir) / f"{name}_flow.png"
     render_cohort_flow([(step.description, step.n_remaining) for step in steps], figure)
