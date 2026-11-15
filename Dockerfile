@@ -11,7 +11,11 @@ FROM ${BASE_IMAGE} AS runtime
 # Stack metadata for one-click install/discovery (read via `docker inspect`, never
 # by executing the image). Keep name/skills_path in sync with the package; set
 # "gpu": true for GPU stacks (the core then launches with --device nvidia.com/gpu=all).
-LABEL org.medmcp.stack='{"name": "medmcp-cohort", "gpu": false, "tool_timeout_sec": 1800, "skills_path": "/app/src/medmcp_cohort/skills"}'
+# "dataset_index" tells the core where index_dataset leaves its summary (relative to
+# the indexed folder) and which tools build and answer from it; the core then quotes
+# the summary's "description" when a chat names that folder (medmcp#179,
+# docs/stack-dataset-index.md in the core). tests/test_stack_label.py checks it.
+LABEL org.medmcp.stack='{"name": "medmcp-cohort", "gpu": false, "tool_timeout_sec": 1800, "skills_path": "/app/src/medmcp_cohort/skills", "dataset_index": {"summary": ".medmcp/dataset_summary.json", "build": "index_dataset", "query": ["summarize_dataset", "select_series", "query_index", "check_dataset"]}}'
 
 WORKDIR /app
 

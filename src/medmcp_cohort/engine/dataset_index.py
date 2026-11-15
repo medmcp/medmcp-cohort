@@ -3733,6 +3733,74 @@ def _counts(series: pd.Series) -> dict[str, int]:
     return {str(key): int(value) for key, value in series.value_counts().items()}
 
 
+#: Longest ``description`` written into the summary; the MedMCP core quotes at most
+#: 400 characters of it into the prompt.
+MAX_DESCRIPTION_CHARS: Final = 400
+#: How many modalities and sequences the description names before "+n more".
+_DESCRIPTION_TOP: Final = 6
+#: A label quoted into the description as it is. Modality comes straight from a
+#: header, so anything else (brackets, quotes, control characters, long text) is
+#: counted as "other" instead of being quoted into a prompt.
+_SAFE_LABEL_RE: Final = re.compile(r"[A-Za-z0-9][A-Za-z0-9+_.-]{0,23}")
+
+
+def _label_counts(counts: dict[str, int], top: int) -> str:
+    """``"T1 54, FLAIR 18, +3 more"`` from ``{label: n}`` (most frequent first)."""
+    safe: Counter[str] = Counter()
+    for label, n in counts.items():
+        safe[label if _SAFE_LABEL_RE.fullmatch(label) else "other"] += n
+    ranked = safe.most_common()
+    parts = [f"{label} {n}" for label, n in ranked[:top]]
+    if len(ranked) > top:
+        parts.append(f"+{len(ranked) - top} more")
+    return ", ".join(parts)
+
+
+def summary_description(summary: dict[str, Any]) -> str:
+    """One line saying what an indexed folder holds, built from the summary's counts.
+
+    The MedMCP core quotes it to the assistant when a chat names the folder (the
+    ``dataset_index`` declaration in the image label). It names counts and the
+    index's own labels only, never a folder, file or patient name, and stays on
+    one line within :data:`MAX_DESCRIPTION_CHARS`.
+    """
+
+    def plural(n: int, word: str) -> str:
+        return f"{n} {word}" if n == 1 else f"{n} {word}s"
+
+    n_series = int(summary.get("n_series", 0))
+    tables = int(summary.get("n_tables", 0))
+    archives = int(summary.get("n_archives", 0))
+    extras = [plural(tables, "table")] if tables else []
+    if archives:
+        extras.append(f"{plural(archives, 'archive')} not opened")
+    if not n_series:
+        text = "No image series" + (f"; {', '.join(extras)}" if extras else "")
+        return text[:MAX_DESCRIPTION_CHARS]
+    head = (
+        f"{plural(int(summary.get('n_subjects', 0)), 'subject')}, "
+        f"{plural(int(summary.get('n_sessions', 0)), 'session')}, "
+        f"{n_series} series"
+    )
+    collections = cast("dict[str, Any]", summary.get("collections") or {})
+    if collections:
+        head += f" in {len(collections)} collections"
+    text = head
+    for top in range(_DESCRIPTION_TOP, 0, -1):
+        parts = [head]
+        modalities = _label_counts(cast("dict[str, int]", summary.get("modalities") or {}), top)
+        sequences = _label_counts(cast("dict[str, int]", summary.get("sequences") or {}), top)
+        if modalities:
+            parts.append(f"modalities: {modalities}")
+        if sequences:
+            parts.append(f"sequences: {sequences}")
+        parts.extend(extras)
+        text = "; ".join(parts)
+        if len(text) <= MAX_DESCRIPTION_CHARS:
+            return text
+    return text[:MAX_DESCRIPTION_CHARS]
+
+
 def _no_images_note(build: IndexBuild) -> str:
     """Why a folder gave no series: archives to extract, or tables only; '' otherwise."""
     if len(build.frame):
@@ -3803,7 +3871,7 @@ def summarise_index(
         bucket = examples.setdefault(problem.kind, [])
         if len(bucket) < 3:
             bucket.append(problem.path)
-    return {
+    summary: dict[str, Any] = {
         "schema_version": INDEX_SCHEMA_VERSION,
         "tool": "medmcp-cohort index_dataset",
         "tool_version": stack_version(),
@@ -3865,3 +3933,6 @@ def summarise_index(
         "problems": dict(problem_counts.most_common()),
         "problem_examples": examples,
     }
+    # The one line the MedMCP core quotes when a chat names this folder.
+    summary["description"] = summary_description(summary)
+    return summary
