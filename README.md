@@ -574,6 +574,15 @@ server). The core launches it via a `stacks.d/medmcp-cohort.toml` manifest
 Its `dataset_index` entry tells the core where `index_dataset` leaves
 `dataset_summary.json` and which tools build and answer from the index, so the core
 can quote the summary's `description` when a chat names an indexed folder.
+Its `requires_user_reply` entry names `confirm_selection`: in plan-first mode the
+core never runs it on a plan's approval alone, only with the user's own reply.
+Every tool also declares the standard MCP hints (`readOnlyHint`,
+`destructiveHint`, `idempotentHint`, `openWorldHint`) explicitly; `server.py` says
+why each is set as it is. No tool is read-only (each writes a table, record or
+figure), none uses the network, and every tool that can overwrite or delete an
+existing file is marked destructive. The selection tools (`select_series`,
+`review_selection`, `confirm_selection`) are not: they move earlier files of the
+same name to `archive/` instead.
 
 ## License
 

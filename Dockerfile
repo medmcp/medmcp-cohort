@@ -14,8 +14,11 @@ FROM ${BASE_IMAGE} AS runtime
 # "dataset_index" tells the core where index_dataset leaves its summary (relative to
 # the indexed folder) and which tools build and answer from it; the core then quotes
 # the summary's "description" when a chat names that folder (medmcp#179,
-# docs/stack-dataset-index.md in the core). tests/test_stack_label.py checks it.
-LABEL org.medmcp.stack='{"name": "medmcp-cohort", "gpu": false, "tool_timeout_sec": 1800, "skills_path": "/app/src/medmcp_cohort/skills", "dataset_index": {"summary": ".medmcp/dataset_summary.json", "build": "index_dataset", "query": ["summarize_dataset", "select_series", "query_index", "check_dataset"]}}'
+# docs/stack-dataset-index.md in the core). "requires_user_reply" names the tools
+# that may run only with the user's own reply quoted verbatim (confirm_selection);
+# the core then never runs them on a plan's approval alone (docs/plan-first.md in
+# the core). tests/test_core_contract.py and tests/test_tool_annotations.py check it.
+LABEL org.medmcp.stack='{"name": "medmcp-cohort", "gpu": false, "tool_timeout_sec": 1800, "skills_path": "/app/src/medmcp_cohort/skills", "dataset_index": {"summary": ".medmcp/dataset_summary.json", "build": "index_dataset", "query": ["summarize_dataset", "select_series", "query_index", "check_dataset"]}, "requires_user_reply": ["confirm_selection"]}'
 
 WORKDIR /app
 

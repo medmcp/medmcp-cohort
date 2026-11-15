@@ -605,7 +605,8 @@ async def test_check_dataset_over_mcp(tmp_path: Path) -> None:
     tools = {tool.name: tool for tool in mcp._tool_manager.list_tools()}  # pyright: ignore[reportPrivateUsage]  # no public sync accessor
     tool = tools["check_dataset"]
     assert tool.description.startswith("Use this when asked to check a dataset")
-    assert tool.annotations is not None and tool.annotations.destructiveHint is False
+    # Overwrites discrepancies.csv (tests/test_tool_annotations.py).
+    assert tool.annotations is not None and tool.annotations.destructiveHint is True
     content, structured = cast(
         "tuple[list[object], dict[str, object]]",
         await mcp.call_tool("check_dataset", {"index_path": str(root)}),
