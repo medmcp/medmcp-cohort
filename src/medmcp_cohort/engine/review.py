@@ -40,9 +40,11 @@ import pandas as pd
 
 from medmcp_cohort.engine.dataset_index import natural_key
 from medmcp_cohort.engine.dataset_query import (
+    FILTER_NAMES,
     PLANES,
     load_index,
     parse_requirement,
+    removal_reasons,
     split_alternatives,
 )
 from medmcp_cohort.engine.series_rules import normalise as normalise_text
@@ -1055,6 +1057,10 @@ class ReviewRow:
         tied: Manifest rows of the series the person chooses between
             (``needs_decision``, ``multiple_stations``).
         only_derived: Every usable candidate was derived or reformatted.
+        filtered_out: For a ``missing`` row: the series of this session that
+            would fill the role but that a selection filter removed, each with
+            the filter (``"#7 'T2 COR MPR' (derived/reformatted, coronal, 2D),
+            removed by exclude_derived"``).
     """
 
     unit: Unit
@@ -1067,6 +1073,7 @@ class ReviewRow:
     candidates: list[dict[str, Any]] = field(default_factory=lambda: [])
     tied: list[int] = field(default_factory=lambda: [])
     only_derived: bool = False
+    filtered_out: list[str] = field(default_factory=lambda: [])
 
     def alternatives(self) -> list[dict[str, Any]]:
         """The candidates other than the chosen series."""
@@ -1088,6 +1095,7 @@ class ReviewRow:
             "candidates": self.candidates,
             "tied": self.tied,
             "only_derived": self.only_derived,
+            "filtered_out": self.filtered_out,
         }
 
     @classmethod
@@ -1104,6 +1112,7 @@ class ReviewRow:
             candidates=list(cast("list[dict[str, Any]]", data.get("candidates", []))),
             tied=[int(v) for v in cast("list[int]", data.get("tied", []))],
             only_derived=bool(data.get("only_derived", False)),
+            filtered_out=[str(v) for v in cast("list[str]", data.get("filtered_out", []))],
         )
 
 
@@ -1279,6 +1288,52 @@ def _tie_reason(tied: list[_Candidate]) -> str:
     )
 
 
+def _filtered_out(
+    index_frame: pd.DataFrame | None,
+    roles: Sequence[ReviewRole],
+    manifest: pd.DataFrame,
+    criteria: Mapping[str, Any] | None,
+) -> dict[tuple[Unit, str], list[str]]:
+    """Series that would fill a role but that a selection filter removed, with the filter.
+
+    A session the selection left without a T2 because ``exclude_derived`` removed
+    its only T2 (a reformat) is not a session without a T2: its missing row says
+    which series was removed and by which filter, so the user can decide.
+    """
+    if index_frame is None or index_frame.empty or not criteria:
+        return {}
+    try:
+        removed = removal_reasons(index_frame, criteria)
+    except ValueError:
+        return {}
+    if not removed:
+        return {}
+    in_manifest = set(manifest["path"].astype(str)) if "path" in manifest else set()
+    found: dict[tuple[Unit, str], list[str]] = {}
+    for role in roles:
+        hits = cast("pd.DataFrame", index_frame[_candidate_mask(index_frame, role)])
+        records = cast("list[dict[str, object]]", hits.to_dict("records"))
+        for label, record in zip(hits.index, records, strict=True):
+            key = removed.get(label)
+            if key is None or str(record.get("path", "")) in in_manifest:
+                continue
+            facts = series_facts(record, -1)
+            what = ", ".join(
+                part
+                for part in (
+                    "derived/reformatted" if facts["derived"] else "",
+                    "localizer" if facts["localizer"] else "",
+                    str(facts["plane"] or "plane ?"),
+                    str(facts["dimension"]),
+                )
+                if part
+            )
+            found.setdefault((_unit_of(record), role.label), []).append(
+                f"{series_name(facts)} ({what}), removed by {FILTER_NAMES.get(key, key)}"
+            )
+    return found
+
+
 def _index_other_planes(
     index_frame: pd.DataFrame | None, roles: Sequence[ReviewRole], manifest: pd.DataFrame
 ) -> dict[tuple[Unit, str], list[str]]:
@@ -1419,6 +1474,7 @@ def build_review(
         if role.plane
     }
     index_others = _index_other_planes(index_frame, parsed, frame)
+    filtered = _filtered_out(index_frame, parsed, frame, criteria)
     # Roles that name their contrast are decided first, so a series already taken
     # by "T1+contrast" is no longer offered to the complementary "T1-contrast".
     evaluation = sorted(parsed, key=lambda role: bool(role.note))
@@ -1469,15 +1525,22 @@ def build_review(
                     for sequence, text in (pixel_hints or {}).get(unit, [])
                     if sequence in role.sequences
                 ]
+                removed_here = filtered.get((unit, role.label), [])
+                reason = (
+                    f"no {role.label} series left: only {'; '.join(removed_here[:_MAX_LABELLED])}"
+                    " — include it (select again without that filter) or leave the session out?"
+                    if removed_here
+                    else f"no {role.label} series in this session (selected here: "
+                    f"{', '.join(present) or 'nothing'})"
+                )
                 row = ReviewRow(
                     unit,
                     session_index(unit),
                     role.label,
                     "missing",
                     None,
-                    f"no {role.label} series in this session (selected here: "
-                    f"{', '.join(present) or 'nothing'})"
-                    + "".join(f"; not counted, {text}" for text in hinted),
+                    reason + "".join(f"; not counted, {text}" for text in hinted),
+                    filtered_out=removed_here,
                 )
                 out[(unit, role.label)] = decided[role.label] = row
                 continue
@@ -2404,6 +2467,16 @@ def confirm_review(
                 if how == "excluded by override":
                     problems.append(f"{label} excluded at confirmation")
                     sources.add("override")
+                elif row.filtered_out:
+                    # Grouped by filter (not by series name), so the flow diagram
+                    # keeps one box per reason.
+                    filters = sorted(
+                        {item.rpartition(", removed by ")[2] for item in row.filtered_out}
+                    )
+                    problems.append(
+                        f"no {label} series left: only one removed by {' and '.join(filters)}"
+                    )
+                    sources.add("review")
                 else:
                     problems.append(f"no {label} series")
                     sources.add("review")

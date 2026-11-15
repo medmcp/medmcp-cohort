@@ -30,6 +30,25 @@ orientation, contrast or selection:
    one call each. Each result is complete; do not repeat the call, and do not
    open or reformat the CSV files it wrote.
 
+**Which series per session = select → review → stop.** "Pick one T2 per
+session", "which DWI would you use for each session", "the T1c and FLAIR for
+every visit" are answered by `select_series` and then `review_selection` (its
+`next_step` gives the exact call), never by `query_index` tables or by reading
+the `select_series` manifest. Show the review, ask its `questions`, end your
+turn.
+
+**Nothing is confirmed until `confirm_selection` returns `confirmed_path`.**
+Every other result carries `confirmed: false`. Never write "Confirmed",
+"selection is active" or "ready for roll-out" after `select_series`,
+`query_index` or `review_selection`; when the user says "go ahead and
+confirm", call `confirm_selection` with their words as `user_reply`.
+
+**Relay the tools' questions.** When a result has `questions` (a filter that
+left sessions without a match — a description without the text asked for, only
+a reformat under `exclude_derived`, a series only in another plane — or review
+rows to decide), ask each one with its options and the affected ids, then wait.
+Never pick an answer yourself.
+
 Never answer these by listing folders, reading headers or JSON sidecars, or
 writing a script (`ls`, `find`, `cat`, Python, nibabel, pydicom). The tools read
 every header deterministically; a hand-written loop is how wrong tables get
@@ -84,7 +103,8 @@ archived, say so; only the new one counts.
 | "Series called 'tumor seg'" / "only the pre-op study" | `select_series` with `description` / `study_description` |
 | "Who has a tumour segmentation pre-op AND a residual segmentation intra-op?" | `select_series` with `require_in_visits` |
 | "Pick the T1, T1+contrast and FLAIR for every session" / "run this pipeline on every session" (several inputs) | `select_series` → `review_selection` → user confirms → `confirm_selection` (see below) |
-| "How many series / sessions / subjects per X?" ("per scanner model", "series called 'seg' per study") | `query_index(where=..., group_by=[...])` |
+| "Pick one TOF / T2 / DWI per session" / "which X would you use for each session?" (one input) | `select_series` → `review_selection` → stop and ask; `confirm_selection` after the reply |
+| "How many series / sessions / subjects per X?" ("per scanner model", "series called 'seg' per study", "per session date") | `query_index(where=..., group_by=[...])` — counts only, never a per-session pick |
 | "Is anything wrong / inconsistent?" / "Is a series stored twice?" / "Are the labels right?" | `check_dataset` (skill `dataset-audit`) |
 | "What are these unknown series?" / "Can you look at the images?" (sequence `unknown`, no body part) | `pixel_second_opinion` → hints only ("header: unknown; pixels suggest FLAIR (0.91), unverified"); never relabel, select or count by them |
 | "Flow diagram" / "CONSORT / STARD figure" / "how many were excluded and why?" | `flow_diagram` (see below) |
@@ -241,8 +261,13 @@ confirm_selection(review_path="<review_csv_path>",
   `select_series` manifest), assigning each pipeline input one of `roles`.
   `provenance_path` is the record of what was decided; for the flow diagram add
   `{"kind": "confirmed", "path": <provenance_path>}` after the selection.
-- A pipeline that reads ONE series per run (each station, each series) needs no
-  review: it runs over the `select_series` manifest.
+- A pipeline that runs on EVERY selected series (each station, each series)
+  needs no review: it runs over the `select_series` manifest. "One X per
+  session" is a review, even with one input.
+- A `missing` row whose reason says "removed by exclude_derived" (or another
+  filter) names the series that filter removed: report it as "only a reformat:
+  '<name>'", not as "no T2", and ask whether to include it (select again
+  without that filter) or leave the session out.
 
 ## Reporting
 
