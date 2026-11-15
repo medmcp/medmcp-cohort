@@ -678,8 +678,11 @@ def test_review_refuses_a_manifest_from_an_older_index(tmp_path: Path) -> None:
     pd.DataFrame([series()], columns=pd.Index(INDEX_COLUMNS)).to_csv(index, index=False)
     selected = select_series(index, {}, output_dir=tmp_path / "work", name="sel")
     index.write_text(index.read_text(encoding="utf-8") + "\n", encoding="utf-8")
-    with pytest.raises(ValueError, match="changed since select_series"):
+    with pytest.raises(ValueError, match=r"earlier version of the index.*select_series\("):
         review_selection(Path(selected["selection_path"]), ["T1"])
+    # The out-of-date selection is archived, not left to be read as current.
+    assert not Path(selected["selection_path"]).exists()
+    assert list((tmp_path / "work" / "archive").glob("*_stale-sel/sel_series.csv"))
 
 
 # --------------------------------------------------------------------------- #

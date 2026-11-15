@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 from pathlib import Path
-from typing import TYPE_CHECKING, Literal, NotRequired, TypedDict
+from typing import TYPE_CHECKING, Any, Literal, NotRequired, TypedDict, cast
+
+from medmcp_cohort.tools.notice import NoticeField, announce
 
 if TYPE_CHECKING:
     import pandas as pd
@@ -43,7 +45,7 @@ class ReviewRowBrief(TypedDict):
     options: list[str]
 
 
-class ReviewSelectionResult(TypedDict):
+class ReviewSelectionResult(NoticeField):
     """Result of reviewing a selection per subject, session and role.
 
     Attributes:
@@ -71,6 +73,8 @@ class ReviewSelectionResult(TypedDict):
             must decide (truncated).
         session_note: How the index groups series into sessions.
         review_table_markdown: The first rows of the table (rows to decide first).
+        notice: Only when the stack rebuilt an out-of-date index or archived
+            earlier results in this call: what to tell the user first.
         _render: Mandatory display instructions for this result.
     """
 
@@ -96,6 +100,78 @@ class ReviewSelectionResult(TypedDict):
 
 def _short(text: str, limit: int = _MAX_REASON_CHARS) -> str:
     return text if len(text) <= limit else text[: limit - 1] + "…"
+
+
+def _read_record(path: Path) -> dict[str, Any]:
+    import json
+
+    try:
+        loaded: object = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return {}
+    return cast("dict[str, Any]", loaded) if isinstance(loaded, dict) else {}
+
+
+def _check_selection_index(folder: Path, stem: str, index_path: str, recorded_sha: str) -> str:
+    """Make sure selection *stem* was made against the current index.
+
+    A stale index is rebuilt (or archived) first. A selection made against an
+    earlier version of the index is moved to the archive and refused with the
+    ``select_series`` call that makes it again; it is never reviewed or
+    confirmed as if it were current.
+
+    Returns:
+        A notice for the user when the index was rebuilt (the selection still
+        matches it), else ``""``.
+
+    Raises:
+        StaleIndexError: The index is stale and too large to rebuild here.
+        ValueError: The selection belongs to another version of the index.
+    """
+    import json
+
+    from medmcp_cohort.engine.dataset_query import StaleIndexError
+    from medmcp_cohort.engine.index_upkeep import (
+        archive_files,
+        refresh_if_stale,
+        selection_family,
+        sha256_path,
+    )
+
+    if not index_path or not Path(index_path).is_file():
+        return ""
+    index = Path(index_path).resolve()
+    criteria = _read_record(folder / f"{stem}_criteria.json").get("criteria") or {}
+    again = f"select_series(index_path='{index}', criteria={json.dumps(criteria)}, name='{stem}')"
+    try:
+        refresh = refresh_if_stale(index)
+    except StaleIndexError as exc:
+        raise StaleIndexError(
+            f"{exc} The selection '{stem}' was made from that stale index and was archived "
+            f"with it; after indexing, select again with {again}."
+        ) from exc
+    notice = "" if refresh is None else refresh.notice
+    current = sha256_path(index)
+    if not recorded_sha or current == recorded_sha:
+        return notice
+    archived = archive_files(
+        folder,
+        selection_family(folder, stem),
+        label=f"stale-{stem}",
+        reason="the selection was made against an earlier version of the index",
+        current=f"select again with {again}",
+    )
+    where = (
+        f" Its files were moved to {archived.folder}."
+        if archived is not None
+        else " Its files were moved to the archive folder next to the index."
+    )
+    raise ValueError(
+        f"{notice + ' ' if notice else ''}The selection '{stem}' was made against an earlier "
+        f"version of the index {index}, so it is out of date and was not used.{where} Nothing "
+        f"was reviewed or confirmed. Select again with {again}, then review the new manifest. "
+        "Say so to the user; do not report the old selection, review or confirmation."
+    )
 
 
 def review_selection(
@@ -148,11 +224,27 @@ def review_selection(
     # Imported here, not at module scope: this pulls in pandas, and importing it
     # eagerly would slow every startup handshake.
     from medmcp_cohort.engine.dataset_query import markdown_table
-    from medmcp_cohort.engine.review import SESSION_NOTE, UNRESOLVED, run_review, series_name
-
-    review, files, record = run_review(
-        Path(manifest_path), roles, prefer=list(prefer) if prefer else None, output_dir=output_dir
+    from medmcp_cohort.engine.review import (
+        SESSION_NOTE,
+        UNRESOLVED,
+        run_review,
+        selection_stem,
+        series_name,
     )
+
+    manifest = Path(manifest_path)
+    stem = selection_stem(manifest)
+    saved = _read_record(manifest.with_name(f"{stem}_criteria.json"))
+    notice = _check_selection_index(
+        manifest.parent,
+        stem,
+        str(saved.get("index_path") or ""),
+        str(saved.get("index_sha256") or ""),
+    )
+    review, files, record = run_review(
+        manifest, roles, prefer=list(prefer) if prefer else None, output_dir=output_dir
+    )
+    notice = " ".join(part for part in (notice, files.notice) if part)
     counts = review.counts()
     units = {row.unit for row in review.rows}
     pending = [row for row in review.rows if row.status in UNRESOLVED]
@@ -218,7 +310,7 @@ def review_selection(
         for item in review.set_aside[:_MAX_LISTED]
     ]
     notes = [role.note for role in review.roles if role.note]
-    return ReviewSelectionResult(
+    result = ReviewSelectionResult(
         summary=sentence,
         review_csv_path=str(files.csv.resolve()),
         review_html_path=str(files.html.resolve()),
@@ -273,6 +365,8 @@ def review_selection(
             "never while a needs_decision or multiple_stations row is unresolved."
         ),
     )
+    announce(result, notice)
+    return result
 
 
 class SelectionOverride(TypedDict):
@@ -295,7 +389,7 @@ class SelectionOverride(TypedDict):
     collection: NotRequired[str]
 
 
-class ConfirmSelectionResult(TypedDict):
+class ConfirmSelectionResult(NoticeField):
     """The confirmed roll-out manifest and its provenance record.
 
     Attributes:
@@ -316,6 +410,8 @@ class ConfirmSelectionResult(TypedDict):
         n_overrides: Overrides applied.
         excluded: The left-out subject-sessions with the reason (truncated).
         warnings: Confirmed series whose path also holds other series.
+        notice: Only when the stack rebuilt an out-of-date index or archived
+            earlier results in this call: what to tell the user first.
         _render: Mandatory display instructions for this result.
     """
 
@@ -384,11 +480,23 @@ def confirm_selection(
         confirm_review,
         confirmed_role_labels,
         review_record,
+        review_stem,
+        selection_stem,
     )
 
     reviewed = review_record(Path(review_path))
     reply = check_user_reply(user_reply, reviewed)
     check_review_age(reviewed)
+    folder, stem = review_stem(Path(review_path))
+    index_info = cast("dict[str, Any]", reviewed.get("index") or {})
+    manifest_info = cast("dict[str, Any]", reviewed.get("manifest") or {})
+    manifest = Path(str(manifest_info.get("path") or folder / f"{stem}_series.csv"))
+    notice = _check_selection_index(
+        manifest.parent,
+        selection_stem(manifest),
+        str(index_info.get("path") or ""),
+        str(index_info.get("sha256") or ""),
+    )
     confirmation = confirm_review(
         Path(review_path),
         [dict(item) for item in overrides or []],
@@ -413,7 +521,7 @@ def confirm_selection(
         f"{counts['subject_sessions_excluded']} left out; "
         f"{counts['overrides_applied']} override(s) applied."
     )
-    return ConfirmSelectionResult(
+    result = ConfirmSelectionResult(
         summary=sentence,
         confirmed_path=str(confirmation.csv.resolve()),
         provenance_path=str(confirmation.record_path.resolve()),
@@ -437,3 +545,5 @@ def confirm_selection(
             "after the selection."
         ),
     )
+    announce(result, " ".join(part for part in (notice, confirmation.notice) if part))
+    return result
