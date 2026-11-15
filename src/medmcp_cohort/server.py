@@ -40,17 +40,19 @@ mcp = FastMCP("medmcp-cohort")
 #
 # Every tool declares all four standard MCP hints explicitly; a client that knows
 # no stack or tool names (the MedMCP core in plan-first mode) treats the tool by
-# them. They are deliberately conservative:
+# them:
 #
 # - readOnlyHint: no tool here is read-only. Each one writes a table, record or
 #   figure, and every tool that reads a series index first rebuilds it when it is
 #   out of date (index_upkeep.refresh_if_stale), which writes and archives files.
-# - destructiveHint: True when a call can overwrite or delete a file that is
-#   already there — a fixed output name in a folder the caller chooses
-#   (``cohort.h5ad``, ``clinical.csv``, ``discrepancies.csv`` ...), or an earlier
-#   result of the same tool made with other arguments. False only for the
-#   selection tools, which move every earlier file of the same name into
-#   ``archive/`` (with ARCHIVED.txt) instead of replacing or deleting it.
+# - destructiveHint: True only when a call can overwrite or delete a file this
+#   stack did not create itself (source data, a user's own file). Re-creating a
+#   tool's own fixed-name results in its output folder, cleaning up its own
+#   derived side files, and moving earlier results into ``archive/`` are not
+#   destructive: the core asks before a call whose output path already exists.
+#   No tool writes into or deletes from the data it reads (scans, masks, tables);
+#   the only destructive tool is define_cohort, whose default output can be its
+#   own input (see below).
 # - idempotentHint: True when the same call again, on unchanged inputs, rewrites
 #   the same content and nothing else. False when each call adds something (an
 #   archive folder, a timestamped record) or can change its own input.
@@ -71,23 +73,22 @@ def _hints(*, destructive: bool, idempotent: bool) -> ToolAnnotations:
 
 
 # Dataset tools first: they answer the questions every session starts with (what
-# is in this folder, which series).
+# is in this folder, which series). Each reads scans only by header or pixels and
+# writes into the index folder (<dataset>/.medmcp/ by default) or output_dir.
 #
-# Writes series_index.csv, dataset_summary.json and side tables into .medmcp/ or
-# output_dir. A differing earlier index is archived, but in a folder without one
-# it overwrites those names and deletes key_values_*/json_table_* files and
-# index_problems.csv left there. Same dataset, same files.
-mcp.add_tool(index_dataset, annotations=_hints(destructive=True, idempotent=True))
-# Overwrites sessions.csv, availability.csv, missing_required.csv, groups_by_*.csv
-# ... next to the index (or in output_dir); a call with another require/group_by/
-# collection replaces the earlier tables.
-mcp.add_tool(summarize_dataset, annotations=_hints(destructive=True, idempotent=True))
+# Writes series_index.csv, dataset_summary.json and its side tables; removes its
+# own stale side tables (key_values_*, json_table_*, index_problems.csv); a
+# differing earlier index is moved to archive/. Same dataset, same files.
+mcp.add_tool(index_dataset, annotations=_hints(destructive=False, idempotent=True))
+# Re-creates its own sessions.csv, availability.csv, missing_required.csv,
+# groups_by_*.csv ... next to the index (or in output_dir).
+mcp.add_tool(summarize_dataset, annotations=_hints(destructive=False, idempotent=True))
 # Writes <name>_series.csv and <name>_criteria.json; an earlier selection of that
 # name (with its review and confirmation) is moved to archive/, not overwritten.
 # Not idempotent: each repeat archives the previous copy and records a new time.
 mcp.add_tool(select_series, annotations=_hints(destructive=False, idempotent=False))
-# Overwrites query_groups.csv with each grouped query.
-mcp.add_tool(query_index, annotations=_hints(destructive=True, idempotent=True))
+# Re-creates its own query_groups.csv with each grouped query.
+mcp.add_tool(query_index, annotations=_hints(destructive=False, idempotent=True))
 # Writes <name>_review.csv/.json/.html; the earlier review of that selection is
 # moved to archive/. Each call archives again and timestamps the record.
 mcp.add_tool(review_selection, annotations=_hints(destructive=False, idempotent=False))
@@ -95,29 +96,34 @@ mcp.add_tool(review_selection, annotations=_hints(destructive=False, idempotent=
 # (timestamped); an earlier confirmation is moved to archive/. Runs only with the
 # user's verbatim reply ("requires_user_reply" in the image label).
 mcp.add_tool(confirm_selection, annotations=_hints(destructive=False, idempotent=False))
-# Overwrites discrepancies.csv next to the index (or in output_dir).
-mcp.add_tool(check_dataset, annotations=_hints(destructive=True, idempotent=True))
-# Overwrite their pixel-hint tables next to the index; another collection or
-# max_series replaces the earlier table. The model runs on CPU, deterministically.
-mcp.add_tool(identify_body_regions, annotations=_hints(destructive=True, idempotent=True))
-mcp.add_tool(pixel_second_opinion, annotations=_hints(destructive=True, idempotent=True))
-# Cohort tools: fixed output names in the caller's output_dir.
-# Overwrites <output_dir>/<table stem>.h5ad.
-mcp.add_tool(ingest_table, annotations=_hints(destructive=True, idempotent=True))
-# Overwrites <name>.h5ad, <name>_flow.png and <name>_flow.json. Not idempotent:
-# with the default name the output can be its own input (cohort.h5ad), so a repeat
+# Re-creates its own discrepancies.csv next to the index (or in output_dir);
+# deep_check only reads pixels.
+mcp.add_tool(check_dataset, annotations=_hints(destructive=False, idempotent=True))
+# Re-create their own pixel-hint tables next to the index; the scans are only
+# read. The model runs on CPU, deterministically.
+mcp.add_tool(identify_body_regions, annotations=_hints(destructive=False, idempotent=True))
+mcp.add_tool(pixel_second_opinion, annotations=_hints(destructive=False, idempotent=True))
+# Cohort tools: their own fixed output names in the caller's output_dir; the
+# input tables, cohorts, masks and scan folders are only read.
+# Writes <output_dir>/<table stem>.h5ad (the input is a CSV/TSV/XLSX).
+mcp.add_tool(ingest_table, annotations=_hints(destructive=False, idempotent=True))
+# Writes <name>.h5ad, <name>_flow.png and <name>_flow.json. Destructive: with the
+# default name and the cohort's own folder as output_dir, the output is the input
+# (cohort.h5ad, possibly a cohort the user brought), which is overwritten in
+# place by its filtered subset. Not idempotent for the same reason: a repeat
 # filters the filtered cohort and rewrites the flow with other counts.
 mcp.add_tool(define_cohort, annotations=_hints(destructive=True, idempotent=False))
-# Overwrites <output_dir>/clinical.csv; scan folders that already exist are kept.
-mcp.add_tool(export_cohort, annotations=_hints(destructive=True, idempotent=True))
-# Overwrites <name>.png/.svg/.pdf and <name>_counts.csv.
-mcp.add_tool(flow_diagram, annotations=_hints(destructive=True, idempotent=True))
-# Overwrites <output_dir>/batch_plan.csv.
-mcp.add_tool(plan_batch, annotations=_hints(destructive=True, idempotent=True))
-# Overwrites <output_dir>/lesion_volumes.csv.
-mcp.add_tool(extract_lesion_volume, annotations=_hints(destructive=True, idempotent=True))
-# Overwrites <output_dir>/<cohort stem>_merged.h5ad.
-mcp.add_tool(merge_biomarkers, annotations=_hints(destructive=True, idempotent=True))
+# Writes <output_dir>/clinical.csv; copies or links scan folders, keeping any
+# that already exist; the source scans are only read.
+mcp.add_tool(export_cohort, annotations=_hints(destructive=False, idempotent=True))
+# Writes <name>.png/.svg/.pdf and <name>_counts.csv; the sources are only read.
+mcp.add_tool(flow_diagram, annotations=_hints(destructive=False, idempotent=True))
+# Writes <output_dir>/batch_plan.csv.
+mcp.add_tool(plan_batch, annotations=_hints(destructive=False, idempotent=True))
+# Writes <output_dir>/lesion_volumes.csv; the masks are only read.
+mcp.add_tool(extract_lesion_volume, annotations=_hints(destructive=False, idempotent=True))
+# Writes <output_dir>/<cohort stem>_merged.h5ad (never the input's own name).
+mcp.add_tool(merge_biomarkers, annotations=_hints(destructive=False, idempotent=True))
 
 
 def server_config() -> dict[str, object]:

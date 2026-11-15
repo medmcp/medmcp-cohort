@@ -11,7 +11,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - Tool annotations for a stack-agnostic core: every tool declares
   `readOnlyHint`, `destructiveHint`, `idempotentHint` and `openWorldHint`
-  explicitly (reasons per tool in `server.py`), and the image label lists
+  explicitly (reasons per tool in `server.py`). Only `define_cohort` is
+  `destructiveHint: true` (its default output can overwrite its own input);
+  re-creating a tool's own result files is not destructive, since the core
+  asks before overwriting an existing output path. The image label lists
   `"requires_user_reply": ["confirm_selection"]` so a plan's approval never
   stands in for the user's reply. `tests/test_tool_annotations.py` pins every
   value as an MCP client lists it; the image workflow checks the label.

@@ -579,10 +579,10 @@ core never runs it on a plan's approval alone, only with the user's own reply.
 Every tool also declares the standard MCP hints (`readOnlyHint`,
 `destructiveHint`, `idempotentHint`, `openWorldHint`) explicitly; `server.py` says
 why each is set as it is. No tool is read-only (each writes a table, record or
-figure), none uses the network, and every tool that can overwrite or delete an
-existing file is marked destructive. The selection tools (`select_series`,
-`review_selection`, `confirm_selection`) are not: they move earlier files of the
-same name to `archive/` instead.
+figure) and none uses the network. Only `define_cohort` is destructive: with its
+default name its output can be its own input, overwritten in place. Re-creating
+a tool's own result files is not; the core asks before overwriting an existing
+output path.
 
 ## License
 
