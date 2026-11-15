@@ -5,7 +5,7 @@ from __future__ import annotations
 from pathlib import Path
 from typing import TYPE_CHECKING, Literal, TypedDict, cast
 
-from medmcp_cohort.tools.notice import NoticeField, announce
+from medmcp_cohort.tools.notice import SelectionState, announce
 
 if TYPE_CHECKING:
     import pandas as pd
@@ -53,7 +53,7 @@ UnknownField = Literal[
 ]
 
 
-class IndexDatasetResult(NoticeField):
+class IndexDatasetResult(SelectionState):
     """Compact summary of an indexed dataset (also stored as ``dataset_summary.json``).
 
     Attributes:
@@ -329,13 +329,13 @@ def index_dataset(
             "pixel_second_opinion can ask an image model for a T1/T2/FLAIR hint on brain "
             "MR (unverified, CPU, about half a second per series).\n"
         )
-    result = IndexDatasetResult(**summary, _render=render)  # type: ignore[typeddict-item]
+    result = IndexDatasetResult(**summary, confirmed=False, _render=render)  # type: ignore[typeddict-item]
     if archive_note:
         announce(result, archive_note)
     return result
 
 
-class SummarizeDatasetResult(NoticeField):
+class SummarizeDatasetResult(SelectionState):
     """Dataset description derived from the series index.
 
     Every key is always present; a value that does not apply is None.
@@ -666,7 +666,7 @@ def summarize_dataset(
         f"END your answer with this line unless you already offered it for this dataset: "
         f"{CHECK_OFFER} If the user agrees, call check_dataset(index_path)."
     )
-    result = SummarizeDatasetResult(**facts)  # type: ignore[typeddict-item]
+    result = SummarizeDatasetResult(**facts, confirmed=False)  # type: ignore[typeddict-item]
     announce(result, notice)
     return result
 
@@ -759,11 +759,38 @@ class SeriesCriteria(TypedDict, total=False):
     unknown_policy: dict[UnknownField, Literal["exclude", "include"]]
 
 
-class SelectSeriesResult(NoticeField):
+class SelectionQuestion(TypedDict):
+    """A decision the selection could not make on its own: the user answers it.
+
+    Attributes:
+        filter: The criterion that caused it (``description``, ``exclude_derived``,
+            ``plane`` ...).
+        question: The question to put to the user, as written.
+        options: The answers, each with the call it leads to.
+        n_sessions: Sessions concerned.
+        sessions: ``"<subject> <session>"`` of those sessions (truncated).
+        examples: The series concerned (truncated).
+    """
+
+    filter: str
+    question: str
+    options: list[str]
+    n_sessions: int
+    sessions: list[str]
+    examples: list[str]
+
+
+class SelectSeriesResult(SelectionState):
     """Result of selecting series from the index.
 
     Attributes:
         summary: One sentence with the counts, to be repeated to the user.
+        questions: Sessions a single filter alone left without any match (e.g. an
+            angiogram whose description lacks the 'tof' asked for, or only a
+            reformat under ``exclude_derived``): one question per filter, to ask
+            the user before reviewing. Empty when there is nothing to ask.
+        next_step: The call to make next (``review_selection``) and that nothing
+            is confirmed yet.
         selection_path: CSV manifest of the selected series (index rows, with paths).
         criteria_path: JSON file with the criteria as applied and the flow, for
             reproducibility and ``flow_diagram``.
@@ -803,6 +830,9 @@ class SelectSeriesResult(NoticeField):
     """
 
     summary: str
+    questions: list[SelectionQuestion]
+    next_step: str
+    _render: str
     selection_path: str
     criteria_path: str
     index_path: str
@@ -822,7 +852,50 @@ class SelectSeriesResult(NoticeField):
     selected_table_markdown: str
     visit_requirements: list[dict[str, object]]
     n_subjects_meeting_all_visit_requirements: int | None
-    _render: str
+
+
+def _review_roles(criteria: SeriesCriteria) -> str:
+    """The ``roles`` argument to suggest for reviewing a selection made with *criteria*."""
+    import json
+
+    contrast = {"yes": "+contrast", "no": "-contrast"}.get(str(criteria.get("contrast", "")), "")
+    sequences = [str(name) for name in criteria.get("sequence", []) if str(name) != "unknown"]
+    roles: list[str] = [f"{name}{contrast}" for name in sequences]
+    if not roles:
+        for item in criteria.get("require_in_session", []):
+            roles.append(item if isinstance(item, str) else "|".join(str(v) for v in item))
+    if not roles:
+        return "[<one role per pipeline input, e.g. 'T1', 'FLAIR'>]"
+    return json.dumps(roles) + (
+        " (one role per input; join alternatives that fill one input as 'T2|STIR')"
+        if len(roles) > 1
+        else ""
+    )
+
+
+def _selection_next_step(manifest: str, criteria: SeriesCriteria, n_questions: int) -> str:
+    first = (
+        f"First ask the user the {n_questions} question(s) in `questions` and wait for the "
+        "answer (re-run select_series if they want those sessions). Then: "
+        if n_questions
+        else "Next: "
+    )
+    return (
+        f"{first}review_selection(manifest_path='{manifest}', roles={_review_roles(criteria)}) "
+        "— it picks ONE series per session and role, or asks. Then show the review to the "
+        "user and wait; nothing is confirmed until confirm_selection returns confirmed_path."
+    )
+
+
+def _question_lines(questions: list[SelectionQuestion]) -> str:
+    return "".join(
+        f"- {item['question']} Options: "
+        + " / ".join(f"({n}) {option}" for n, option in enumerate(item["options"], start=1))
+        + f" Sessions: {', '.join(item['sessions'])}"
+        + (" …" if item["n_sessions"] > len(item["sessions"]) else "")
+        + "\n"
+        for item in questions
+    )
 
 
 def select_series(
@@ -978,8 +1051,23 @@ def select_series(
             + "; ".join(f"{item['n_subjects']} have {item['requirement']}" for item in visit_counts)
             + f"; {selection.n_subjects_meeting_all_visit_requirements} have all of these."
         )
+    questions = [
+        SelectionQuestion(
+            filter=str(item["filter"]),
+            question=str(item["question"]),
+            options=[str(option) for option in cast("list[object]", item["options"])],
+            n_sessions=int(cast("int", item["n_sessions"])),
+            sessions=[str(v) for v in cast("list[object]", item["sessions"])],
+            examples=[str(v) for v in cast("list[object]", item["examples"])],
+        )
+        for item in selection.questions
+    ]
+    next_step = _selection_next_step(str(manifest.resolve()), criteria, len(questions))
     result = SelectSeriesResult(
+        confirmed=False,
         summary=sentence,
+        questions=questions,
+        next_step=next_step,
         selection_path=str(manifest.resolve()),
         criteria_path=str(criteria_path.resolve()),
         index_path=str(source.resolve()),
@@ -1004,10 +1092,20 @@ def select_series(
             selection.n_subjects_meeting_all_visit_requirements
         ),
         _render=(
-            "DISPLAY RULES — follow exactly. This one result is complete: do NOT call the "
-            "tool again with the same criteria, open the CSV, use the shell or write a "
-            "script.\n"
+            "DISPLAY RULES — follow exactly. NOT CONFIRMED: this is a selection (all "
+            "matching series), not a pick of one series per session and not a "
+            "confirmation; never say 'confirmed' or 'selection is active' after it.\n"
             f"SAY THIS SENTENCE: {sentence}\n"
+            + (
+                "ASK THE USER these questions, word for word with their options, and wait "
+                "for the answer before reviewing (the tool did not decide them):\n"
+                + _question_lines(questions)
+                if questions
+                else ""
+            )
+            + f"NEXT STEP: {next_step}\n"
+            "This one result is complete: do NOT call the tool again with the same "
+            "criteria, open the CSV, use the shell or write a script.\n"
             "If a list is asked for, paste selected_table_markdown as it is and give "
             "selection_path for the full manifest. selected_subjects answers 'which "
             "subjects'.\n"
@@ -1034,18 +1132,18 @@ def select_series(
                 if selection.subjects_not_found
                 else ""
             )
-            + "NEXT ACTION: for a pipeline that reads ONE series per run, hand "
-            "selection_path to the batch step. For a pipeline that reads SEVERAL series "
-            "per session (e.g. T1 + T1+contrast + FLAIR), call review_selection("
-            "manifest_path=<selection_path>, roles=[...]) first, then confirm_selection; "
-            "never roll out a multi-input pipeline from this manifest directly."
+            + "Only a pipeline that runs on EVERY selected series (each station, each "
+            "series) may take selection_path directly. 'Pick / use one X per session' and "
+            "any pipeline reading several series per session go through review_selection "
+            "and then confirm_selection after the user answered; never roll out from this "
+            "manifest directly."
         ),
     )
     announce(result, notice)
     return result
 
 
-class QueryIndexResult(NoticeField):
+class QueryIndexResult(SelectionState):
     """Counts from the series index for a filter, optionally per group.
 
     Attributes:
@@ -1066,6 +1164,7 @@ class QueryIndexResult(NoticeField):
     """
 
     summary: str
+    _render: str
     index_path: str
     where: dict[str, list[str]]
     group_by: list[str]
@@ -1075,7 +1174,6 @@ class QueryIndexResult(NoticeField):
     n_groups: int
     groups_table_markdown: str
     groups_path: str | None
-    _render: str
 
 
 def query_index(
@@ -1092,7 +1190,9 @@ def query_index(
     series descriptions exist for FLAIR". Filters the series index by
     ``where`` and counts matching series, sessions and subjects, per
     combination of the ``group_by`` fields. Never grep or awk
-    ``series_index.csv`` for these questions.
+    ``series_index.csv`` for these questions. It only counts: for "which series
+    per session / visit", "pick one X per session" or "who has A and B", use
+    ``select_series`` and then ``review_selection`` instead.
 
     Args:
         index_path: The indexed dataset folder or its ``series_index.csv``.
@@ -1101,9 +1201,12 @@ def query_index(
             ``image_type`` match a case-insensitive substring or ``re:<regex>``;
             other fields (``sequence``, ``contrast``, ``plane``, ``modality``,
             ``manufacturer``, ``model``, ``field_strength_t``, ``is_derived``,
-            ``session_id``, ``subject_id`` ...) match exactly, ignoring case.
-        group_by: Optional; up to three fields, e.g. ``["study_description"]``
-            or ``["sequence", "plane"]``.
+            ``session_id``, ``session_date``, ``subject_id`` ...) match exactly,
+            ignoring case.
+        group_by: Optional; up to four fields, e.g. ``["study_description"]``,
+            ``["sequence", "plane"]`` or ``["session_date"]``. Dates and times
+            are ``session_date`` (``acquisition_date`` / ``study_date`` are read
+            as it) and ``acquisition_time``.
         collection: Optional; restrict to one collection.
         output_dir: Optional; folder for the groups CSV (default next to the index).
 
@@ -1142,6 +1245,7 @@ def query_index(
         + "."
     )
     result = QueryIndexResult(
+        confirmed=False,
         summary=sentence,
         index_path=str(source.resolve()),
         where=result.where,
@@ -1161,7 +1265,18 @@ def query_index(
             "Show groups_table_markdown as it is when there is one and give groups_path. "
             "These are counts of index rows (series), their sessions and subjects; name "
             "query_index as their source. For a narrower question, call query_index again "
-            "with a narrower where."
+            "with a narrower where.\n"
+            + (
+                "This lists series per session; it does not pick one. If the question is "
+                "which series to use per session or visit, do not answer from this table or "
+                "query again: call select_series with these filters, then review_selection("
+                "manifest_path=<selection_path>, roles=[...]), show the review and wait.\n"
+                if {"session_id", "session_date"} & set(result.group_by)
+                else ""
+            )
+            + "Counting is all this tool does: for 'which X per session', 'one X per "
+            "session' or 'who has A and B', use select_series (require_in_session / "
+            "require_in_visits) and review_selection instead of more query_index calls."
         ),
     )
     announce(result, notice)
@@ -1182,7 +1297,7 @@ class FindingCount(TypedDict):
     n: int
 
 
-class CheckDatasetResult(NoticeField):
+class CheckDatasetResult(SelectionState):
     """Discrepancies found in an indexed dataset.
 
     Attributes:
@@ -1210,6 +1325,7 @@ class CheckDatasetResult(NoticeField):
     """
 
     summary: str
+    _render: str
     index_path: str
     collection: str | None
     n_series_checked: int
@@ -1221,7 +1337,6 @@ class CheckDatasetResult(NoticeField):
     discrepancies_path: str
     stored_twice: list[dict[str, str | int]]
     repeated_acquisitions: list[dict[str, str | int]]
-    _render: str
 
 
 def check_dataset(
@@ -1379,6 +1494,7 @@ def check_dataset(
         else ""
     )
     result = CheckDatasetResult(
+        confirmed=False,
         stored_twice=stored_twice,
         repeated_acquisitions=repeated,
         summary=sentence,
@@ -1427,10 +1543,11 @@ def check_dataset(
     return result
 
 
-class BodyRegionResult(NoticeField):
+class BodyRegionResult(SelectionState):
     """Body regions recognised from the pixels."""
 
     summary: str
+    _render: str
     n_series: int
     n_confident: int
     n_unsure: int
@@ -1438,7 +1555,6 @@ class BodyRegionResult(NoticeField):
     regions: dict[str, int]
     header_vs_pixels_table: str
     pixel_regions_path: str
-    _render: str
 
 
 def identify_body_regions(
@@ -1505,6 +1621,7 @@ def identify_body_regions(
         f"{int((table['status'] == 'unreadable').sum())} without readable pixels."
     )
     result = BodyRegionResult(
+        confirmed=False,
         summary=summary,
         n_series=n,
         n_confident=len(confident),
@@ -1530,10 +1647,11 @@ def identify_body_regions(
     return result
 
 
-class PixelSecondOpinionResult(NoticeField):
+class PixelSecondOpinionResult(SelectionState):
     """What the pixels suggest where the headers say nothing or are unsure."""
 
     summary: str
+    _render: str
     available: bool
     n_looked_at: int
     n_sequence_hints: int
@@ -1543,7 +1661,6 @@ class PixelSecondOpinionResult(NoticeField):
     hint_threshold: float
     hints_table: str
     pixel_hints_path: str
-    _render: str
 
 
 def _hint_lines(index_csv: Path, frame: pd.DataFrame | None = None) -> list[str]:
@@ -1632,6 +1749,7 @@ def pixel_second_opinion(
     if unavailable is not None:
         sentence = f"No second opinion: {unavailable}. The header labels stand as they are."
         result = PixelSecondOpinionResult(
+            confirmed=False,
             summary=sentence,
             available=False,
             n_looked_at=0,
@@ -1684,6 +1802,7 @@ def pixel_second_opinion(
         + ". All are pixels, unverified; the header labels are unchanged."
     )
     result = PixelSecondOpinionResult(
+        confirmed=False,
         summary=sentence,
         available=True,
         n_looked_at=len(table),

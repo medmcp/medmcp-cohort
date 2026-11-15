@@ -1055,6 +1055,9 @@ class Selection:
             series of the collection.
         n_subjects_meeting_all_visit_requirements: Subjects meeting every item
             (each item may be met in a different visit), or None.
+        questions: One per filter that removed every matching series of some
+            sessions the other criteria keep (see :func:`filter_questions`):
+            the user decides whether to include them.
     """
 
     selected: pd.DataFrame
@@ -1067,6 +1070,7 @@ class Selection:
     subjects_not_found: list[str] = field(default_factory=lambda: [])
     visit_requirements: list[dict[str, object]] = field(default_factory=lambda: [])
     n_subjects_meeting_all_visit_requirements: int | None = None
+    questions: list[dict[str, object]] = field(default_factory=lambda: [])
 
 
 def _as_list(value: object, key: str) -> list[Any]:
@@ -1265,15 +1269,21 @@ class _Run:
     lenient_sessions: int | None
     visit_requirements: list[dict[str, object]]
     n_subjects_meeting_all: int | None
+    #: Per index row the selection removed: the criterion key that removed it.
+    removed_by: dict[object, str] = field(default_factory=lambda: {})
 
 
 def _run_selection(frame: pd.DataFrame, criteria: dict[str, Any]) -> _Run:
     policy: dict[str, str] = criteria.get("unknown_policy", {})
     flow: list[dict[str, object]] = []
     dropped_unknown: dict[str, int] = {}
+    removed_by: dict[object, str] = {}
     current = frame
 
-    def record(name: str, kept: pd.DataFrame, unknown: int = 0) -> None:
+    def record(name: str, kept: pd.DataFrame, unknown: int = 0, key: str = "") -> None:
+        if key:
+            for label in current.index.difference(kept.index):
+                removed_by.setdefault(label, key)
         flow.append(
             {
                 "criterion": name,
@@ -1298,7 +1308,12 @@ def _run_selection(frame: pd.DataFrame, criteria: dict[str, Any]) -> _Run:
         )
 
     def apply(
-        name: str, field_name: str, match: pd.Series, unknown: pd.Series | None = None
+        name: str,
+        field_name: str,
+        match: pd.Series,
+        unknown: pd.Series | None = None,
+        *,
+        key: str,
     ) -> None:
         nonlocal current
         if unknown is None:
@@ -1310,33 +1325,45 @@ def _run_selection(frame: pd.DataFrame, criteria: dict[str, Any]) -> _Run:
             dropped_unknown[field_name] = dropped_unknown.get(field_name, 0) + n_unknown
         kept = rows(current, keep)
         suffix = " (unknown kept)" if include and bool(unknown.any()) else ""
-        record(name + suffix, kept, n_unknown)
+        record(name + suffix, kept, n_unknown, key)
         current = kept
 
     record("all series in the index", current)
     if criteria.get("collection"):
         kept = filter_collection(current, criteria["collection"])
-        record(f"collection {criteria['collection']}", kept)
+        record(f"collection {criteria['collection']}", kept, key="collection")
         current = kept
     # Visit requirements are judged on every series of a subject, masks and
     # localizers included: "a tumour segmentation on the pre-op scan" is a mask.
     base = current
     if not criteria.get("include_localizers", False):
-        apply("exclude localizers and calibration scans", "", ~col(current, "is_localizer"))
+        apply(
+            "exclude localizers and calibration scans",
+            "",
+            ~col(current, "is_localizer"),
+            key="include_localizers",
+        )
     if not criteria.get("include_masks", False):
         apply(
             "exclude masks and non-image objects (segmentations, reports, screenshots)",
             "",
             col(current, "object_kind") == "image",
+            key="include_masks",
         )
     if criteria.get("exclude_derived", False):
-        apply("exclude derived image series (reformats, maps)", "", ~col(current, "is_derived"))
+        apply(
+            "exclude derived image series (reformats, maps)",
+            "",
+            ~col(current, "is_derived"),
+            key="exclude_derived",
+        )
     pool = current
     if "subjects" in criteria:
         apply(
             f"subject in list ({len(criteria['subjects'])})",
             "",
             match_subjects(col(current, "subject_id"), criteria["subjects"])[0],
+            key="subjects",
         )
     if "session_index" in criteria:
         apply(
@@ -1344,6 +1371,7 @@ def _run_selection(frame: pd.DataFrame, criteria: dict[str, Any]) -> _Run:
             "session_index",
             col(current, "session_index").isin(criteria["session_index"]).fillna(False),
             col(current, "session_index").isna(),
+            key="session_index",
         )
     if "modality" in criteria:
         apply(
@@ -1351,18 +1379,21 @@ def _run_selection(frame: pd.DataFrame, criteria: dict[str, Any]) -> _Run:
             "modality",
             col(current, "modality").str.upper().isin(criteria["modality"]),
             col(current, "modality") == "",
+            key="modality",
         )
     if "description" in criteria:
         apply(
             f"series description matches {_patterns_text(criteria['description'])}",
             "",
             text_mask(col(current, "series_description"), criteria["description"]),
+            key="description",
         )
     if "study_description" in criteria:
         apply(
             f"visit (study) described as {_patterns_text(criteria['study_description'])}",
             "",
             text_mask(visit_text(current), criteria["study_description"]),
+            key="study_description",
         )
     if "sequence" in criteria:
         # "unknown" asked for by name is a match, not an unknown value to drop.
@@ -1374,6 +1405,7 @@ def _run_selection(frame: pd.DataFrame, criteria: dict[str, Any]) -> _Run:
             "sequence",
             col(current, "sequence").isin(criteria["sequence"]),
             unknown_sequence,
+            key="sequence",
         )
     if "contrast" in criteria:
         apply(
@@ -1381,6 +1413,7 @@ def _run_selection(frame: pd.DataFrame, criteria: dict[str, Any]) -> _Run:
             "contrast",
             col(current, "contrast") == criteria["contrast"],
             col(current, "contrast") == "unknown",
+            key="contrast",
         )
     if "plane" in criteria:
         apply(
@@ -1388,6 +1421,7 @@ def _run_selection(frame: pd.DataFrame, criteria: dict[str, Any]) -> _Run:
             "plane",
             col(current, "plane").isin(criteria["plane"]),
             col(current, "plane") == "unknown",
+            key="plane",
         )
     if "is_3d" in criteria:
         apply(
@@ -1395,6 +1429,7 @@ def _run_selection(frame: pd.DataFrame, criteria: dict[str, Any]) -> _Run:
             "is_3d",
             (col(current, "is_3d") == criteria["is_3d"]).fillna(False).astype(bool),
             col(current, "is_3d").isna(),
+            key="is_3d",
         )
     if "min_slice_thickness_mm" in criteria or "max_slice_thickness_mm" in criteria:
         low = criteria.get("min_slice_thickness_mm", float("-inf"))
@@ -1404,6 +1439,7 @@ def _run_selection(frame: pd.DataFrame, criteria: dict[str, Any]) -> _Run:
             "slice_thickness_mm",
             col(current, "slice_thickness_mm").between(low, high),
             col(current, "slice_thickness_mm").isna(),
+            key="slice_thickness_mm",
         )
 
     lenient_sessions: int | None = None
@@ -1436,6 +1472,7 @@ def _run_selection(frame: pd.DataFrame, criteria: dict[str, Any]) -> _Run:
             )
             + (" (unknown contrast counted)" if count_unknown else ""),
             kept,
+            key="require_in_session",
         )
         current = kept
 
@@ -1462,9 +1499,190 @@ def _run_selection(frame: pd.DataFrame, criteria: dict[str, Any]) -> _Run:
         for item, have in zip(criteria["require_in_visits"], meeting, strict=True):
             cumulative &= have
             kept = rows(current, col(current, "subject_id").astype(str).isin(sorted(cumulative)))
-            record(f"subject has {visit_item_text(item)}", kept)
+            record(f"subject has {visit_item_text(item)}", kept, key="require_in_visits")
             current = kept
-    return _Run(current, flow, dropped_unknown, lenient_sessions, visit_requirements, n_meeting_all)
+    return _Run(
+        current,
+        flow,
+        dropped_unknown,
+        lenient_sessions,
+        visit_requirements,
+        n_meeting_all,
+        removed_by,
+    )
+
+
+#: Per-series filters that can silently cost a session its only match: when one
+#: removes every series of a session that all other criteria keep, the user is
+#: asked. ``slice_thickness`` stands for both thickness bounds.
+QUESTION_FILTERS: Final = (
+    "description",
+    "study_description",
+    "exclude_derived",
+    "plane",
+    "is_3d",
+    "slice_thickness",
+)
+#: What each criterion key is called in a question or a missing-row reason.
+FILTER_NAMES: Final = {
+    "description": "the series-description filter",
+    "study_description": "the visit (study) description filter",
+    "exclude_derived": "exclude_derived",
+    "plane": "the plane filter",
+    "is_3d": "the is_3d filter",
+    "slice_thickness": "the slice-thickness filter",
+    "slice_thickness_mm": "the slice-thickness filter",
+    "include_localizers": "the localizer exclusion (include_localizers=false)",
+    "include_masks": "the mask exclusion (include_masks=false)",
+    "contrast": "the contrast filter",
+    "sequence": "the sequence filter",
+    "modality": "the modality filter",
+    "session_index": "the session_index filter",
+    "subjects": "the subjects filter",
+    "collection": "the collection filter",
+    "require_in_session": "require_in_session",
+    "require_in_visits": "require_in_visits",
+}
+_MAX_QUESTION_EXAMPLES: Final = 3
+
+
+def _without_filter(criteria: Mapping[str, Any], name: str) -> dict[str, Any] | None:
+    """*criteria* without the filter *name*, or None when it is not applied."""
+    keys = (
+        ("min_slice_thickness_mm", "max_slice_thickness_mm")
+        if name == "slice_thickness"
+        else (name,)
+    )
+    if not any(criteria.get(key) not in (None, False) for key in keys):
+        return None
+    return {key: value for key, value in criteria.items() if key not in keys}
+
+
+def _example_name(record: Mapping[str, object], *, with_geometry: bool) -> str:
+    name = str(record.get("series_description", "") or "").strip()
+    text = f"'{name}'" if name else Path(str(record.get("path", ""))).name
+    if with_geometry:
+        plane = str(record.get("plane", "") or "plane ?")
+        dimension = "3D" if str(record.get("is_3d", "")).lower() in {"true", "1"} else "2D"
+        text += f" ({plane}, {dimension})"
+    return text
+
+
+def _filter_question(
+    name: str, criteria: Mapping[str, Any], n_lost: int, examples: str
+) -> tuple[str, list[str]]:
+    """The question and its options for sessions that filter *name* alone removed."""
+    sessions = f"{n_lost} session{'s' if n_lost != 1 else ''}"
+    leave = "leave them out (keep this selection; they appear as missing in the review)"
+    if name in ("description", "study_description"):
+        what = "series description" if name == "description" else "visit (study) description"
+        patterns = _patterns_text(criteria[name])
+        return (
+            f"{sessions} have a series that meets every other criterion, but its {what} "
+            f"does not contain {patterns} (e.g. {examples}), so {FILTER_NAMES[name]} removed "
+            "them. Include them?",
+            [
+                f"include them: select_series again with these texts added to {name} "
+                f"(or without {name})",
+                leave,
+            ],
+        )
+    if name == "exclude_derived":
+        return (
+            f"{sessions} have only derived series (reformats / processed images) that meet "
+            f"every other criterion (e.g. {examples}); exclude_derived removed them. Use "
+            "the reformat for these sessions?",
+            [
+                "include them: select_series again without exclude_derived; review_selection "
+                "then prefers an original series wherever one exists and flags these sessions "
+                "as only_derived",
+                leave,
+            ],
+        )
+    if name == "plane":
+        return (
+            f"{sessions} have a matching series only in another plane than "
+            f"{_listed(criteria['plane'])} (e.g. {examples}). Include them?",
+            [
+                "include them: select_series again without plane and give the plane in the "
+                "review role instead (e.g. 'T2@axial'): a 3D series in another plane is "
+                "then offered for reslicing",
+                leave,
+            ],
+        )
+    label = FILTER_NAMES[name]
+    return (
+        f"{sessions} have a matching series that {label} alone removed (e.g. {examples}). "
+        "Include them?",
+        [f"include them: select_series again without {label}", leave],
+    )
+
+
+def filter_questions(
+    frame: pd.DataFrame, criteria: Mapping[str, Any], selected: pd.DataFrame
+) -> list[dict[str, object]]:
+    """Questions for sessions that one filter alone left without any match.
+
+    For each per-series filter of :data:`QUESTION_FILTERS` in *criteria*, the
+    selection is run again without it; the sessions that then have a series and
+    now have none were removed by that filter alone (e.g. ``description:
+    ['tof']`` removing a session whose only angiogram is described 'MRV ...').
+    The tool cannot know whether the filter meant to exclude them, so the user
+    is asked. A filter that removes at least as many sessions as it keeps is a
+    deliberate restriction ("pre-op only") and asks nothing.
+
+    Returns:
+        One question per such filter: ``filter``, ``question``, ``options``,
+        ``n_sessions``, ``sessions`` (``"<subject> <session>"``, truncated) and
+        ``examples`` (the removed series).
+    """
+    kept = set(_session_keys(selected))
+    questions: list[dict[str, object]] = []
+    for name in QUESTION_FILTERS:
+        relaxed = _without_filter(criteria, name)
+        if relaxed is None:
+            continue
+        alternative = _run_selection(frame, relaxed).selected
+        keys = _session_keys(alternative)
+        lost_rows = rows(alternative, ~keys.isin(list(kept)))
+        lost = sorted(set(_session_keys(lost_rows)), key=natural_key)
+        if not lost or (kept and len(lost) >= len(kept)):
+            continue
+        records = cast("list[dict[str, object]]", lost_rows.to_dict("records"))
+        examples = list(
+            dict.fromkeys(
+                _example_name(record, with_geometry=name in ("plane", "is_3d"))
+                for record in records
+            )
+        )
+        question, options = _filter_question(
+            name, criteria, len(lost), ", ".join(examples[:_MAX_QUESTION_EXAMPLES])
+        )
+        questions.append(
+            {
+                "filter": name,
+                "question": question,
+                "options": options,
+                "n_sessions": len(lost),
+                "sessions": [key.replace("\x1f", " ") for key in lost[:_MAX_REMOVED_IDS]],
+                "examples": examples[:_MAX_LISTED],
+            }
+        )
+    return questions
+
+
+def removal_reasons(frame: pd.DataFrame, criteria: Mapping[str, Any]) -> dict[object, str]:
+    """For each row of *frame* the selection removes: the criterion key that removed it.
+
+    Args:
+        frame: Index rows (any subset of the index, row labels kept).
+        criteria: The selection criteria as applied (validated or raw).
+
+    Returns:
+        ``{row label: criterion key}`` (``"exclude_derived"``, ``"description"``,
+        ``"include_localizers"`` ...), for removed rows only.
+    """
+    return _run_selection(frame, validate_criteria(criteria)).removed_by
 
 
 def select_from_index(frame: pd.DataFrame, criteria: Mapping[str, object]) -> Selection:
@@ -1513,6 +1731,7 @@ def select_from_index(frame: pd.DataFrame, criteria: Mapping[str, object]) -> Se
         subjects_not_found=not_found,
         visit_requirements=run.visit_requirements,
         n_subjects_meeting_all_visit_requirements=run.n_subjects_meeting_all,
+        questions=filter_questions(frame, clean, selected),
     )
 
 
@@ -1523,8 +1742,13 @@ QUERY_FIELDS: Final = (
     "collection",
     "subject_id",
     "session_id",
+    "session_date",
     "session_index",
+    "days_since_first_session",
     "study_uid",
+    "series_uid",
+    "series_number",
+    "acquisition_time",
     "modality",
     "body_part",
     "sequence",
@@ -1555,10 +1779,39 @@ class IndexQuery:
     group_by: list[str]
 
 
+#: Names a model reaches for that the index calls differently.
+QUERY_FIELD_ALIASES: Final = {
+    "acquisition_date": "session_date",
+    "study_date": "session_date",
+    "series_date": "session_date",
+    "scan_date": "session_date",
+    "date": "session_date",
+    "series_time": "acquisition_time",
+    "study_time": "acquisition_time",
+    "series_description_text": "series_description",
+    "description": "series_description",
+    "subject": "subject_id",
+    "session": "session_id",
+}
+
+#: Said with an unknown field: query_index counts, it does not pick.
+_PER_SESSION_HINT: Final = (
+    "query_index only counts index rows. To choose which series to use per session or "
+    "visit ('one T2 per session', 'which DWI for each session', 'who has A pre-op and B "
+    "intra-op'), call select_series (with require_in_session / require_in_visits as "
+    "needed) and then review_selection(manifest_path=<selection_path>, roles=[...]) "
+    "instead of more query_index calls."
+)
+
+
 def _query_field(name: object, what: str) -> str:
     field_name = str(name).strip()
+    field_name = QUERY_FIELD_ALIASES.get(field_name.lower(), field_name)
     if field_name not in QUERY_FIELDS:
-        raise ValueError(f"unknown {what} field {field_name!r}. Valid: {', '.join(QUERY_FIELDS)}")
+        raise ValueError(
+            f"unknown {what} field {field_name!r}. Valid: {', '.join(QUERY_FIELDS)}. "
+            + _PER_SESSION_HINT
+        )
     return field_name
 
 
@@ -1581,7 +1834,7 @@ def query_index(
             ``study_description``, ``path`` and ``image_type`` match as a
             case-insensitive substring or ``re:<regex>``; other fields match the
             value exactly, ignoring case (``"True"`` / ``"False"`` for flags).
-        group_by: Up to three fields to count per combination of values.
+        group_by: Up to four fields to count per combination of values.
 
     Returns:
         An :class:`IndexQuery`.
@@ -1606,8 +1859,11 @@ def query_index(
         mask &= values.isin([item.lower() for item in wanted])
         clean[field_name] = wanted
     groups = [_query_field(name, "group_by") for name in (group_by or [])]
-    if len(groups) > 3:
-        raise ValueError("group_by takes at most three fields")
+    if len(groups) > 4:
+        raise ValueError(
+            f"group_by takes at most four fields, got {len(groups)}: {', '.join(groups)}. "
+            + _PER_SESSION_HINT
+        )
     hits = rows(frame, mask).copy()
     hits["_session"] = _session_keys(hits)
     if groups:

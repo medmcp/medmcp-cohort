@@ -5,7 +5,7 @@ from __future__ import annotations
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Literal, NotRequired, TypedDict, cast
 
-from medmcp_cohort.tools.notice import NoticeField, announce
+from medmcp_cohort.tools.notice import SelectionState, announce
 
 if TYPE_CHECKING:
     import pandas as pd
@@ -45,11 +45,31 @@ class ReviewRowBrief(TypedDict):
     options: list[str]
 
 
-class ReviewSelectionResult(NoticeField):
+class ReviewQuestion(TypedDict):
+    """A question the review could not decide: the user answers it before confirming.
+
+    Attributes:
+        question: The question, as written for the user.
+        options: The answers to offer (series to pick, ``exclude``, or the call
+            an answer leads to).
+        sessions: ``"<subject> <session>"`` the question is about (truncated).
+    """
+
+    question: str
+    options: list[str]
+    sessions: list[str]
+
+
+class ReviewSelectionResult(SelectionState):
     """Result of reviewing a selection per subject, session and role.
 
     Attributes:
         summary: One sentence with the counts, to be repeated to the user.
+        questions: What the user must answer before ``confirm_selection``: one
+            per row to decide (with its options), one for sessions a selection
+            filter left without a series, one for derived-only picks.
+        next_step: That nothing is confirmed yet, and the call after the
+            user's answer.
         review_csv_path: The review table (one row per subject x session x role).
         review_html_path: The same table as a page with the alternatives listed.
         review_record_path: JSON record of the review (rules, hashes, candidates)
@@ -79,6 +99,9 @@ class ReviewSelectionResult(NoticeField):
     """
 
     summary: str
+    questions: list[ReviewQuestion]
+    next_step: str
+    _render: str
     review_csv_path: str
     review_html_path: str
     review_record_path: str
@@ -95,11 +118,64 @@ class ReviewSelectionResult(NoticeField):
     needs_decision: list[ReviewRowBrief]
     session_note: str
     review_table_markdown: str
-    _render: str
 
 
 def _short(text: str, limit: int = _MAX_REASON_CHARS) -> str:
     return text if len(text) <= limit else text[: limit - 1] + "…"
+
+
+def _unit_label(subject_id: str, session_id: str, collection: str = "") -> str:
+    return " ".join(part for part in (subject_id, session_id) if part) + (
+        f" ({collection})" if collection not in ("", ".") else ""
+    )
+
+
+def _review_questions(
+    briefs: list[ReviewRowBrief], filtered: list[tuple[str, list[str]]], derived: list[str]
+) -> list[ReviewQuestion]:
+    """The concrete questions of a review: rows to decide, filtered-out sessions, reformats."""
+    questions = [
+        ReviewQuestion(
+            question=(
+                f"{_unit_label(item['subject_id'], item['session_id'], item['collection'])}, "
+                f"{item['role']}: {item['reason']} Which series should be used?"
+            ),
+            options=[*item["options"], "exclude this subject-session"],
+            sessions=[_unit_label(item["subject_id"], item["session_id"], item["collection"])],
+        )
+        for item in briefs
+    ]
+    if filtered:
+        sessions = [unit for unit, _ in filtered]
+        examples = "; ".join(f"{unit}: {names[0]}" for unit, names in filtered[:3])
+        questions.append(
+            ReviewQuestion(
+                question=(
+                    f"{len(filtered)} subject-session(s) are missing a role only because a "
+                    f"selection filter removed the series that would fill it ({examples}). "
+                    "Include them?"
+                ),
+                options=[
+                    "include them: select_series again without that filter, then "
+                    "review_selection again",
+                    "leave them out of the roll-out",
+                ],
+                sessions=sessions[:_MAX_LISTED],
+            )
+        )
+    if derived:
+        questions.append(
+            ReviewQuestion(
+                question=(
+                    f"{len(derived)} subject-session(s) have only a derived series "
+                    "(reformat or processed copy) for a role; nothing original exists. Use "
+                    "them?"
+                ),
+                options=["use the derived series", "exclude these subject-sessions"],
+                sessions=derived[:_MAX_LISTED],
+            )
+        )
+    return questions
 
 
 def _read_record(path: Path) -> dict[str, Any]:
@@ -283,6 +359,17 @@ def review_selection(
     shown: pd.DataFrame = table[  # pyright: ignore[reportAssignmentType]
         ["subject_id", "session_id", "role", "status", "chosen", "n_candidates", "reason"]
     ]
+    filtered = [
+        (_unit_label(row.unit[1], row.unit[2], row.unit[0]), row.filtered_out)
+        for row in review.rows
+        if row.status == "missing" and row.filtered_out
+    ]
+    derived = [
+        _unit_label(row.unit[1], row.unit[2], row.unit[0])
+        for row in review.rows
+        if row.status == "only_derived"
+    ]
+    questions = _review_questions(briefs, filtered, derived)
     sentence = (
         f"Reviewed {len(units)} subject-sessions x {len(review.roles)} roles "
         f"({', '.join(r.label for r in review.roles)}): {counts['ok']} ok, "
@@ -303,6 +390,25 @@ def review_selection(
     ]
     if any(aside_parts):
         sentence += " Set aside: " + "; ".join(p for p in aside_parts if p) + "."
+    if filtered:
+        sentence += (
+            f" Of the missing, {len(filtered)} only lack the role because a selection filter "
+            "removed the series that would fill it."
+        )
+    sentence += " Nothing is confirmed yet."
+    review_csv = str(files.csv.resolve())
+    next_step = (
+        "NOT confirmed yet — "
+        + (
+            f"ask the user the {len(questions)} question(s) in `questions` (each with its "
+            "options) and wait for the answers. "
+            if questions
+            else "show the review and ask the user whether to confirm these picks. "
+        )
+        + f"After the user replied, in a later turn: confirm_selection(review_path='{review_csv}', "
+        "user_reply=<their reply, verbatim>, overrides=[...]). Nothing is confirmed until "
+        "confirm_selection returns confirmed_path."
+    )
     aside_lines = [
         f"{item.unit[1]} {item.unit[2]}"
         + (f" ({item.unit[0]})" if item.unit[0] not in ("", ".") else "")
@@ -310,9 +416,18 @@ def review_selection(
         for item in review.set_aside[:_MAX_LISTED]
     ]
     notes = [role.note for role in review.roles if role.note]
+    question_lines = "".join(
+        f"- {item['question']} Options: "
+        + " / ".join(f"({n}) {option}" for n, option in enumerate(item["options"], start=1))
+        + "\n"
+        for item in questions
+    )
     result = ReviewSelectionResult(
+        confirmed=False,
         summary=sentence,
-        review_csv_path=str(files.csv.resolve()),
+        questions=questions,
+        next_step=next_step,
+        review_csv_path=review_csv,
         review_html_path=str(files.html.resolve()),
         review_record_path=str(files.record.resolve()),
         manifest_path=str(Path(manifest_path).resolve()),
@@ -329,9 +444,16 @@ def review_selection(
         session_note=SESSION_NOTE,
         review_table_markdown=markdown_table(shown, _MAX_TABLE_ROWS),
         _render=(
-            "DISPLAY RULES — follow exactly. Do not open the CSV, use the shell or write a "
-            "script.\n"
+            "DISPLAY RULES — follow exactly. NOT CONFIRMED YET: never say 'confirmed' until "
+            "confirm_selection has returned confirmed_path.\n"
             f"SAY THIS SENTENCE: {sentence}\n"
+            + (
+                "ASK THE USER, each with its options, then end your turn:\n" + question_lines
+                if questions
+                else ""
+            )
+            + f"NEXT STEP: {next_step}\n"
+            "Do not open the CSV, use the shell or write a script.\n"
             + (f"Say how the roles were read: {' '.join(notes)}\n" if notes else "")
             + "Show review_table_markdown as it is (rows to decide first) and give "
             "review_html_path for the full table with every alternative. Say session_note "
@@ -356,7 +478,9 @@ def review_selection(
             "sequence; after looking at the series the user may include it (select_series "
             "with unknown_policy {'sequence': 'include'}, then review again).\n"
             "Say that missing rows (no series for a role) leave that subject-session out of "
-            "the roll-out unless the user picks a series for them.\n"
+            "the roll-out unless the user picks a series for them. A missing row whose "
+            "reason names a series 'removed by' a filter is not a session without that "
+            "sequence: say which series and which filter, and ask.\n"
             "STOP HERE: end your turn after showing the table and asking. Do not call "
             "confirm_selection in this turn. NEXT ACTION, after the user replies: call "
             "confirm_selection(review_path=<review_csv_path>, user_reply=<their reply, "
@@ -389,7 +513,7 @@ class SelectionOverride(TypedDict):
     collection: NotRequired[str]
 
 
-class ConfirmSelectionResult(NoticeField):
+class ConfirmSelectionResult(SelectionState):
     """The confirmed roll-out manifest and its provenance record.
 
     Attributes:
@@ -416,6 +540,7 @@ class ConfirmSelectionResult(NoticeField):
     """
 
     summary: str
+    _render: str
     confirmed_path: str
     provenance_path: str
     confirmed_sha256: str
@@ -426,7 +551,6 @@ class ConfirmSelectionResult(NoticeField):
     n_overrides: int
     excluded: list[dict[str, str]]
     warnings: list[str]
-    _render: str
 
 
 def confirm_selection(
@@ -522,6 +646,7 @@ def confirm_selection(
         f"{counts['overrides_applied']} override(s) applied."
     )
     result = ConfirmSelectionResult(
+        confirmed=True,
         summary=sentence,
         confirmed_path=str(confirmation.csv.resolve()),
         provenance_path=str(confirmation.record_path.resolve()),
