@@ -104,6 +104,8 @@ class IndexDatasetResult(TypedDict):
         n_problems: Dataset-level problems recorded.
         problems: Dataset-level problems per kind.
         problem_examples: Up to three example paths per kind.
+        description: One line saying what the folder holds (counts, modalities,
+            sequences); the MedMCP core quotes it when a chat names the folder.
         _render: Mandatory display instructions for this result.
     """
 
@@ -151,6 +153,7 @@ class IndexDatasetResult(TypedDict):
     n_problems: int
     problems: dict[str, int]
     problem_examples: dict[str, list[str]]
+    description: str
     _render: str
 
 
