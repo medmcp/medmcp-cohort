@@ -9,6 +9,35 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- The selection tools steer the model instead of relying on a plan-first core.
+  Every result that is not a confirmation carries `confirmed: false`
+  (`confirm_selection`: `true`); `select_series` and `review_selection` end
+  with a `next_step` (the exact `review_selection` / `confirm_selection` call
+  and "nothing is confirmed until confirm_selection returns confirmed_path"),
+  and their `_render` says NOT CONFIRMED. Rehearsal answers had said
+  "Confirmed" without calling `confirm_selection`.
+- Questions instead of silent filters: `select_series` returns `questions`
+  when one filter alone (description / visit text, `exclude_derived`, plane,
+  3D, slice thickness) removes every match of sessions the other criteria
+  keep (e.g. an angiogram whose description lacks the text asked for), with
+  the session ids, the removed series and the options. `review_selection`
+  returns `questions` too: one per row to decide with its series and
+  `exclude`, one for sessions a filter left without a series, one for
+  derived-only picks.
+- A `missing` review row names the series a selection filter removed and the
+  filter ("only #201 'T2 COR MPR' (derived/reformatted, coronal, 3D), removed
+  by exclude_derived") instead of "no T2 series"; the `confirm_selection`
+  exclusion reason (and so the flow diagram) says "no T2 series left: only one
+  removed by exclude_derived".
+- `query_index` accepts `session_date`, `days_since_first_session`,
+  `acquisition_time`, `series_number` and `series_uid` (and reads
+  `acquisition_date` / `study_date` as `session_date`), takes up to four
+  `group_by` fields, and an unknown field's error points per-session picks to
+  `select_series` + `review_selection`; a per-session grouping says it is no
+  pick.
+- `notice`, `confirmed`, `summary`, `questions`, `next_step` and `_render`
+  lead every result (text and structured output), so truncated outputs keep
+  them.
 - Every index-reading tool failed over MCP with "Output validation error: None is not of type 'string'": `notice` now allows null, and a test checks all output schemas for fields that default to None.
 
 ### Added
