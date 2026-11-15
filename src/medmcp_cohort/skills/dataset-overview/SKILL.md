@@ -35,6 +35,22 @@ writing a script (`ls`, `find`, `cat`, Python, nibabel, pydicom). The tools read
 every header deterministically; a hand-written loop is how wrong tables get
 shown. If the tools cannot answer, say so and ask — do not fall back to a script.
 
+**A folder that already has a table of its scans.** When the chat context says
+so (the MedMCP core quotes the folder's `dataset_summary.json` description),
+do not index it again: call `summarize_dataset`, `select_series`, `query_index`
+or `check_dataset` with the folder as `index_path`. When it says the folder
+holds scans but has no table yet, call `index_dataset` first.
+
+**Never read the index files.** `.medmcp/series_index.csv`,
+`dataset_summary.json`, `tables.csv` and the other files the tools write are
+read by the tools, not by you (`cat`, `head`, `jq`, `grep`, `awk`, pandas). Ask
+the tool for what you need.
+
+**Never compute dates, intervals or counts yourself.** Time between sessions,
+follow-up, sessions per subject and how many have a scan come from
+`summarize_dataset` (`interval_days_*`, `sessions_path`, `availability_path`);
+other counts from `query_index`. If no tool gives the number, say so.
+
 **A truncated tool result is re-requested, never parsed.** If a result was cut
 off in your context, call the tool again with a narrower request (`collection=`,
 `subjects=`, a `require` list, `group_by`, one `sequence`) — never read the
