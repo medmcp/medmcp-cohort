@@ -36,7 +36,7 @@ EXPECTED: dict[str, tuple[bool, bool]] = {
     "identify_body_regions": (False, True),
     "pixel_second_opinion": (False, True),
     "ingest_table": (False, True),
-    "define_cohort": (True, False),
+    "define_cohort": (False, True),
     "export_cohort": (False, True),
     "flow_diagram": (False, True),
     "plan_batch": (False, True),
@@ -107,23 +107,47 @@ def test_only_tools_with_a_user_reply_argument_are_listed() -> None:
     assert takes_reply == set(_label()["requires_user_reply"])
 
 
-def test_define_cohort_default_output_can_overwrite_its_input(tmp_path: Path) -> None:
-    """Why define_cohort stays destructive: by default it replaces the cohort it read."""
+def _ingested(tmp_path: Path) -> Path:
     import pandas as pd
 
-    from medmcp_cohort.tools.cohort import define_cohort
     from medmcp_cohort.tools.ingest import ingest_table
 
     table = tmp_path / "cohort.csv"
-    pd.DataFrame(
-        {"subject_id": [f"s{i}" for i in range(6)], "age": [30, 40, 50, 60, 70, 80]}
-    ).to_csv(table, index=False)
-    ingested = ingest_table(table, tmp_path, index_col="subject_id")
-    result = define_cohort(
-        Path(ingested["anndata_path"]),
-        tmp_path,
-        [{"variable": "age", "op": ">", "value": 55}],
+    ages = [30, 40, 50, 60, 70, 80]
+    pd.DataFrame({"subject_id": [f"s{i}" for i in range(6)], "age": ages}).to_csv(
+        table, index=False
     )
-    assert Path(result["anndata_path"]) == Path(ingested["anndata_path"])
-    assert result["n_in"] == 6
-    assert result["n_out"] == 3
+    return Path(ingest_table(table, tmp_path, index_col="subject_id")["anndata_path"])
+
+
+_OVER_55 = [{"variable": "age", "op": ">", "value": 55}]
+
+
+def test_define_cohort_default_output_is_never_its_input(tmp_path: Path) -> None:
+    """In the input's own folder the default writes <input>_filtered.h5ad beside it."""
+    from medmcp_cohort.tools.cohort import define_cohort
+
+    source = _ingested(tmp_path)
+    before = source.read_bytes()
+    result = define_cohort(source, tmp_path, _OVER_55)  # type: ignore[list-item]
+    assert Path(result["anndata_path"]) == tmp_path / "cohort_filtered.h5ad"
+    assert (result["n_in"], result["n_out"]) == (6, 3)
+    assert source.read_bytes() == before
+
+
+@pytest.mark.parametrize("via", ["name", "symlink"])
+def test_define_cohort_refuses_an_output_that_is_its_input(tmp_path: Path, via: str) -> None:
+    """A name (or a link) that makes the output the input is refused; nothing changes."""
+    from medmcp_cohort.tools.cohort import define_cohort
+
+    source = _ingested(tmp_path)
+    before = source.read_bytes()
+    out = tmp_path
+    if via == "symlink":
+        out = tmp_path / "linked"
+        out.mkdir()
+        (out / "cohort.h5ad").symlink_to(source)
+    with pytest.raises(ValueError, match="it is the input cohort"):
+        define_cohort(source, out, _OVER_55, name="cohort")  # type: ignore[list-item]
+    assert source.read_bytes() == before
+    assert not (out / "cohort_flow.json").exists()

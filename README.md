@@ -517,7 +517,7 @@ flow_diagram        selection + confirmed ────▶ flow_diagram.png/.svg/
 ingest_table        clinical.csv ─────────────▶ cohort.h5ad
 extract_lesion_volume  masks/    ─────────────▶ lesion_volumes.csv
 merge_biomarkers    cohort + volumes ─────────▶ cohort_merged.h5ad  (shows id mapping)
-define_cohort       cohort_merged + criteria ─▶ cohort.h5ad + CONSORT flow (+ cohort_flow.json)
+define_cohort       cohort_merged + criteria ─▶ cohort_merged_filtered.h5ad + CONSORT flow (+ _flow.json)
 export_cohort       cohort ───────────────────▶ clinical.csv
                     → medmcp-stats: describe_table, table_one, compare_groups,
                       correlate, regress, survival_analysis, make_figure
@@ -579,10 +579,10 @@ core never runs it on a plan's approval alone, only with the user's own reply.
 Every tool also declares the standard MCP hints (`readOnlyHint`,
 `destructiveHint`, `idempotentHint`, `openWorldHint`) explicitly; `server.py` says
 why each is set as it is. No tool is read-only (each writes a table, record or
-figure) and none uses the network. Only `define_cohort` is destructive: with its
-default name its output can be its own input, overwritten in place. Re-creating
-a tool's own result files is not; the core asks before overwriting an existing
-output path.
+figure), none uses the network, and none is destructive: no tool writes into or
+deletes from the data it reads (`define_cohort` refuses an output that is its
+input). Re-creating a tool's own result files is not destructive; the core asks
+before overwriting an existing output path.
 
 ## License
 

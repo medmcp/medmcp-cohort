@@ -50,12 +50,11 @@ mcp = FastMCP("medmcp-cohort")
 #   tool's own fixed-name results in its output folder, cleaning up its own
 #   derived side files, and moving earlier results into ``archive/`` are not
 #   destructive: the core asks before a call whose output path already exists.
-#   No tool writes into or deletes from the data it reads (scans, masks, tables);
-#   the only destructive tool is define_cohort, whose default output can be its
-#   own input (see below).
+#   No tool writes into or deletes from the data it reads (scans, masks,
+#   tables, cohorts), so no tool is destructive.
 # - idempotentHint: True when the same call again, on unchanged inputs, rewrites
 #   the same content and nothing else. False when each call adds something (an
-#   archive folder, a timestamped record) or can change its own input.
+#   archive folder, a timestamped record).
 # - openWorldHint: False everywhere. The image runs without network; BiomedCLIP
 #   is baked in and read offline.
 #
@@ -107,12 +106,10 @@ mcp.add_tool(pixel_second_opinion, annotations=_hints(destructive=False, idempot
 # input tables, cohorts, masks and scan folders are only read.
 # Writes <output_dir>/<table stem>.h5ad (the input is a CSV/TSV/XLSX).
 mcp.add_tool(ingest_table, annotations=_hints(destructive=False, idempotent=True))
-# Writes <name>.h5ad, <name>_flow.png and <name>_flow.json. Destructive: with the
-# default name and the cohort's own folder as output_dir, the output is the input
-# (cohort.h5ad, possibly a cohort the user brought), which is overwritten in
-# place by its filtered subset. Not idempotent for the same reason: a repeat
-# filters the filtered cohort and rewrites the flow with other counts.
-mcp.add_tool(define_cohort, annotations=_hints(destructive=True, idempotent=False))
+# Writes <name>.h5ad, <name>_flow.png and <name>_flow.json; the default name is
+# <input name>_filtered, and a name whose .h5ad is the input is refused, so the
+# input cohort is never overwritten.
+mcp.add_tool(define_cohort, annotations=_hints(destructive=False, idempotent=True))
 # Writes <output_dir>/clinical.csv; copies or links scan folders, keeping any
 # that already exist; the source scans are only read.
 mcp.add_tool(export_cohort, annotations=_hints(destructive=False, idempotent=True))
