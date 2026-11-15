@@ -5,6 +5,8 @@ from __future__ import annotations
 from pathlib import Path
 from typing import TYPE_CHECKING, Literal, TypedDict, cast
 
+from medmcp_cohort.tools.notice import NoticeField, announce
+
 if TYPE_CHECKING:
     import pandas as pd
 
@@ -51,7 +53,7 @@ UnknownField = Literal[
 ]
 
 
-class IndexDatasetResult(TypedDict):
+class IndexDatasetResult(NoticeField):
     """Compact summary of an indexed dataset (also stored as ``dataset_summary.json``).
 
     Attributes:
@@ -109,6 +111,8 @@ class IndexDatasetResult(TypedDict):
             sequences); the MedMCP core quotes it when a chat names the folder.
         pixel_hints_summary: With ``pixel_hints=True``: what the image model
             suggested (see ``pixel_second_opinion``); empty otherwise.
+        notice: Only when the stack rebuilt an out-of-date index or archived
+            earlier results in this call: what to tell the user first.
         _render: Mandatory display instructions for this result.
     """
 
@@ -195,6 +199,24 @@ def _index_dir(root: Path, output_dir: Path | None, dirname: str) -> Path:
     return out
 
 
+def _fresh_index(index_path: Path | str) -> tuple[Path, str]:
+    """Resolve an index and rebuild it first when it is stale and small enough.
+
+    Returns:
+        The index CSV and a notice for the user ("" when it was current).
+
+    Raises:
+        StaleIndexError: When it is stale and too large to rebuild in this call;
+            its old files were moved to an archive folder first.
+    """
+    from medmcp_cohort.engine.dataset_query import resolve_index_path
+    from medmcp_cohort.engine.index_upkeep import refresh_if_stale
+
+    source = resolve_index_path(index_path)
+    refresh = refresh_if_stale(source.resolve())
+    return source, "" if refresh is None else refresh.notice
+
+
 def index_dataset(
     dataset_dir: Path, output_dir: Path | None = None, pixel_hints: bool = False
 ) -> IndexDatasetResult:
@@ -243,51 +265,20 @@ def index_dataset(
     """
     # Imported here, not at module scope: this pulls in pandas, pydicom and
     # nibabel, and importing them eagerly would slow every startup handshake.
-    import json
-
-    import pandas as pd
-
-    from medmcp_cohort.engine.dataset_index import (
-        INDEX_DIRNAME,
-        INDEX_FILENAME,
-        SUMMARY_FILENAME,
-        TABLES_FILENAME,
-        build_series_index,
-        summarise_index,
-    )
+    from medmcp_cohort.engine.dataset_index import INDEX_DIRNAME
+    from medmcp_cohort.engine.index_upkeep import write_index
 
     root = Path(dataset_dir).resolve()
-    build = build_series_index(root)
+    if not root.is_dir():
+        raise NotADirectoryError(f"dataset folder not found: {root}")
     out_dir = _writable_dir(
         _index_dir(root, Path(output_dir) if output_dir is not None else None, INDEX_DIRNAME),
         "Pass output_dir=<a writable workspace folder> to index_dataset.",
     )
-    index_path = _save_csv(build.frame, out_dir / INDEX_FILENAME)
-    summary = summarise_index(build, root, index_path.resolve())
-    problems_path: Path | None = None
-    if build.problems:
-        problems_path = _save_csv(
-            pd.DataFrame(
-                [
-                    {"kind": item.kind, "path": item.path, "detail": item.detail}
-                    for item in build.problems
-                ]
-            ),
-            out_dir / "index_problems.csv",
-        )
-    for csv_name, records in build.key_values.items():
-        # Per-subject key-value files (ACDC Info.cfg) as one table next to the index.
-        _save_csv(pd.DataFrame(records), out_dir / csv_name)
-    tables_path = out_dir / TABLES_FILENAME
-    if build.tables:
-        _save_csv(pd.DataFrame([table.as_record() for table in build.tables]), tables_path)
-    elif tables_path.is_file():
-        tables_path.unlink()  # a stale inventory must not outlive a re-index
-    summary["tables_path"] = str(tables_path.resolve()) if build.tables else None
-    summary_path = out_dir / SUMMARY_FILENAME
-    summary["summary_path"] = str(summary_path.resolve())
-    summary["problems_path"] = None if problems_path is None else str(problems_path.resolve())
-    summary_path.write_text(json.dumps(summary, indent=1) + "\n", encoding="utf-8")
+    written = write_index(root, out_dir)
+    summary = written.summary
+    index_path = written.index_path
+    archive_note = written.archive_note()
 
     if summary["n_series"] == 0:
         render = (
@@ -338,10 +329,13 @@ def index_dataset(
             "pixel_second_opinion can ask an image model for a T1/T2/FLAIR hint on brain "
             "MR (unverified, CPU, about half a second per series).\n"
         )
-    return IndexDatasetResult(**summary, _render=render)  # type: ignore[typeddict-item]
+    result = IndexDatasetResult(**summary, _render=render)  # type: ignore[typeddict-item]
+    if archive_note:
+        announce(result, archive_note)
+    return result
 
 
-class SummarizeDatasetResult(TypedDict):
+class SummarizeDatasetResult(NoticeField):
     """Dataset description derived from the series index.
 
     Every key is always present; a value that does not apply is None.
@@ -420,6 +414,8 @@ class SummarizeDatasetResult(TypedDict):
             was not run).
         pixel_hints: Those hints, one line each: the header value first, then what
             the pixels suggest, "unverified" (truncated).
+        notice: Only when the stack rebuilt an out-of-date index or archived
+            earlier results in this call: what to tell the user first.
         _render: Mandatory display instructions for this result.
     """
 
@@ -540,11 +536,10 @@ def summarize_dataset(
         load_index,
         load_tables,
         markdown_table,
-        resolve_index_path,
         summarize_index,
     )
 
-    source = resolve_index_path(index_path)
+    source, notice = _fresh_index(index_path)
     index_frame = load_index(source)
     summary = summarize_index(
         index_frame,
@@ -671,7 +666,9 @@ def summarize_dataset(
         f"END your answer with this line unless you already offered it for this dataset: "
         f"{CHECK_OFFER} If the user agrees, call check_dataset(index_path)."
     )
-    return SummarizeDatasetResult(**facts)  # type: ignore[typeddict-item]
+    result = SummarizeDatasetResult(**facts)  # type: ignore[typeddict-item]
+    announce(result, notice)
+    return result
 
 
 class VisitRequirement(TypedDict, total=False):
@@ -762,7 +759,7 @@ class SeriesCriteria(TypedDict, total=False):
     unknown_policy: dict[UnknownField, Literal["exclude", "include"]]
 
 
-class SelectSeriesResult(TypedDict):
+class SelectSeriesResult(NoticeField):
     """Result of selecting series from the index.
 
     Attributes:
@@ -800,6 +797,8 @@ class SelectSeriesResult(TypedDict):
             ``n_subjects_without``; empty without that criterion.
         n_subjects_meeting_all_visit_requirements: Subjects meeting every item,
             or None.
+        notice: Only when the stack rebuilt an out-of-date index or archived
+            earlier results in this call: what to tell the user first.
         _render: Mandatory display instructions for this result.
     """
 
@@ -888,13 +887,13 @@ def select_series(
     from medmcp_cohort.engine.dataset_query import (
         load_index,
         markdown_table,
-        resolve_index_path,
         select_from_index,
     )
+    from medmcp_cohort.engine.index_upkeep import SELECTION_SUFFIXES, archive_previous
     from medmcp_cohort.engine.review import sha256_file
     from medmcp_cohort.engine.session_copies import repository_copies, unit_of
 
-    source = resolve_index_path(index_path)
+    source, notice = _fresh_index(index_path)
     index_frame = load_index(source)
     selection = select_from_index(index_frame, dict(criteria))
     out_dir = _writable_dir(
@@ -903,6 +902,22 @@ def select_series(
     )
     stem = re.sub(r"[^A-Za-z0-9_-]+", "_", name).strip("_") or "selection"
     selected = selection.selected
+    # An earlier selection of this name (and its review / confirmation) is moved
+    # away, never silently overwritten or left beside the new one.
+    notice = " ".join(
+        part
+        for part in (
+            notice,
+            archive_previous(
+                out_dir,
+                stem,
+                SELECTION_SUFFIXES,
+                what=f"selection '{stem}'",
+                current=f"{stem}_series.csv next to this archive folder is the current selection",
+            ),
+        )
+        if part
+    )
     manifest = _save_csv(selected, out_dir / f"{stem}_series.csv")
     criteria_path = out_dir / f"{stem}_criteria.json"
     criteria_path.write_text(
@@ -963,7 +978,7 @@ def select_series(
             + "; ".join(f"{item['n_subjects']} have {item['requirement']}" for item in visit_counts)
             + f"; {selection.n_subjects_meeting_all_visit_requirements} have all of these."
         )
-    return SelectSeriesResult(
+    result = SelectSeriesResult(
         summary=sentence,
         selection_path=str(manifest.resolve()),
         criteria_path=str(criteria_path.resolve()),
@@ -1026,9 +1041,11 @@ def select_series(
             "never roll out a multi-input pipeline from this manifest directly."
         ),
     )
+    announce(result, notice)
+    return result
 
 
-class QueryIndexResult(TypedDict):
+class QueryIndexResult(NoticeField):
     """Counts from the series index for a filter, optionally per group.
 
     Attributes:
@@ -1043,6 +1060,8 @@ class QueryIndexResult(TypedDict):
         groups_table_markdown: Series, sessions and subjects per group (largest
             first, truncated), ready to show.
         groups_path: CSV with every group.
+        notice: Only when the stack rebuilt an out-of-date index or archived
+            earlier results in this call: what to tell the user first.
         _render: Mandatory display instructions for this result.
     """
 
@@ -1098,11 +1117,10 @@ def query_index(
         filter_collection,
         load_index,
         markdown_table,
-        resolve_index_path,
     )
     from medmcp_cohort.engine.dataset_query import query_index as run_query
 
-    source = resolve_index_path(index_path)
+    source, notice = _fresh_index(index_path)
     frame = filter_collection(load_index(source), collection)
     result = run_query(frame, dict(where or {}), list(group_by or []))
     groups_path: Path | None = None
@@ -1123,7 +1141,7 @@ def query_index(
         )
         + "."
     )
-    return QueryIndexResult(
+    result = QueryIndexResult(
         summary=sentence,
         index_path=str(source.resolve()),
         where=result.where,
@@ -1146,6 +1164,8 @@ def query_index(
             "with a narrower where."
         ),
     )
+    announce(result, notice)
+    return result
 
 
 class FindingCount(TypedDict):
@@ -1162,7 +1182,7 @@ class FindingCount(TypedDict):
     n: int
 
 
-class CheckDatasetResult(TypedDict):
+class CheckDatasetResult(NoticeField):
     """Discrepancies found in an indexed dataset.
 
     Attributes:
@@ -1184,6 +1204,8 @@ class CheckDatasetResult(TypedDict):
             and examples. Every such session, not truncated.
         repeated_acquisitions: Sessions with repeated acquisitions (same protocol
             and position, other series number or time): a repeat, not a copy.
+        notice: Only when the stack rebuilt an out-of-date index or archived
+            earlier results in this call: what to tell the user first.
         _render: Mandatory display instructions for this result.
     """
 
@@ -1260,10 +1282,9 @@ def check_dataset(
         filter_collection,
         load_index,
         markdown_table,
-        resolve_index_path,
     )
 
-    source = resolve_index_path(index_path)
+    source, notice = _fresh_index(index_path)
     frame = filter_collection(load_index(source), collection)
     problems_file = source.with_name("index_problems.csv")
     problems = (
@@ -1357,7 +1378,7 @@ def check_dataset(
         if stored_twice
         else ""
     )
-    return CheckDatasetResult(
+    result = CheckDatasetResult(
         stored_twice=stored_twice,
         repeated_acquisitions=repeated,
         summary=sentence,
@@ -1402,9 +1423,11 @@ def check_dataset(
             "(select_series) or go through the errors one by one."
         ),
     )
+    announce(result, notice)
+    return result
 
 
-class BodyRegionResult(TypedDict):
+class BodyRegionResult(NoticeField):
     """Body regions recognised from the pixels."""
 
     summary: str
@@ -1445,7 +1468,6 @@ def identify_body_regions(
         filter_collection,
         load_index,
         markdown_table,
-        resolve_index_path,
     )
     from medmcp_cohort.engine.pixels import (
         PIXEL_REGION_COLUMNS,
@@ -1453,7 +1475,7 @@ def identify_body_regions(
         identify_regions,
     )
 
-    source = resolve_index_path(index_path)
+    source, notice = _fresh_index(index_path)
     frame = filter_collection(load_index(source), collection)
     keep = frame[
         (frame["is_localizer"].astype(str).str.lower() != "true")
@@ -1482,7 +1504,7 @@ def identify_body_regions(
         f"{int((table['status'] == 'unsure').sum())} unsure, "
         f"{int((table['status'] == 'unreadable').sum())} without readable pixels."
     )
-    return BodyRegionResult(
+    result = BodyRegionResult(
         summary=summary,
         n_series=n,
         n_confident=len(confident),
@@ -1504,9 +1526,11 @@ def identify_body_regions(
             "and image disagree."
         ),
     )
+    announce(result, notice)
+    return result
 
 
-class PixelSecondOpinionResult(TypedDict):
+class PixelSecondOpinionResult(NoticeField):
     """What the pixels suggest where the headers say nothing or are unsure."""
 
     summary: str
@@ -1590,7 +1614,6 @@ def pixel_second_opinion(
         filter_collection,
         load_index,
         markdown_table,
-        resolve_index_path,
     )
     from medmcp_cohort.engine.pixels import (
         HINT_STATUSES,
@@ -1603,12 +1626,12 @@ def pixel_second_opinion(
         wants_sequence_hint,
     )
 
-    source = resolve_index_path(index_path)
+    source, notice = _fresh_index(index_path)
     out_path = source.with_name(PIXEL_HINTS_FILENAME)
     unavailable = pixels_unavailable()
     if unavailable is not None:
         sentence = f"No second opinion: {unavailable}. The header labels stand as they are."
-        return PixelSecondOpinionResult(
+        result = PixelSecondOpinionResult(
             summary=sentence,
             available=False,
             n_looked_at=0,
@@ -1621,6 +1644,8 @@ def pixel_second_opinion(
             pixel_hints_path="",
             _render=f"SAY THIS SENTENCE: {sentence}\nDo not try to install anything.",
         )
+        announce(result, notice)
+        return result
     from medmcp_cohort.engine.dataset_check import stated_region
 
     frame = filter_collection(load_index(source), collection)
@@ -1658,7 +1683,7 @@ def pixel_second_opinion(
         + (f"; {n_skipped} more not looked at (max_series)" if n_skipped else "")
         + ". All are pixels, unverified; the header labels are unchanged."
     )
-    return PixelSecondOpinionResult(
+    result = PixelSecondOpinionResult(
         summary=sentence,
         available=True,
         n_looked_at=len(table),
@@ -1689,3 +1714,5 @@ def pixel_second_opinion(
             "these hints; offer check_dataset."
         ),
     )
+    announce(result, notice)
+    return result

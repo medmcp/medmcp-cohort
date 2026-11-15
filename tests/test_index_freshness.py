@@ -40,23 +40,47 @@ def test_fresh_index_loads_and_records_engine_and_fingerprint(tmp_path: Path) ->
     assert summarize_dataset(root)["n_subjects"] == 2
 
 
-def test_index_from_older_rules_is_refused_by_every_tool(tmp_path: Path) -> None:
-    """An index written by another version of the rules is refused with the re-index call."""
+def test_index_from_older_rules_is_refused_by_every_tool(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Above the rebuild budget an index from other rules is refused with the re-index call."""
+    monkeypatch.setenv("MEDMCP_COHORT_AUTO_REINDEX_MAX_FILES", "0")
     root = _bids(tmp_path / "bids")
-    index_dataset(root)
-    summary_path = root / ".medmcp" / "dataset_summary.json"
-    summary = _summary(root / ".medmcp")
-    summary["engine"] = "0000000000000000"
-    summary_path.write_text(json.dumps(summary), encoding="utf-8")
     for call in (
         lambda: summarize_dataset(root),
         lambda: select_series(root, {"sequence": ["T1"]}, output_dir=tmp_path / "w"),
         lambda: check_dataset(root, output_dir=tmp_path / "w"),
     ):
+        index_dataset(root)
+        summary_path = root / ".medmcp" / "dataset_summary.json"
+        summary = _summary(root / ".medmcp")
+        summary["engine"] = "0000000000000000"
+        summary_path.write_text(json.dumps(summary), encoding="utf-8")
         with pytest.raises(StaleIndexError, match=r"stale.*index_dataset\(dataset_dir="):
             call()
+        # The refused index is archived: nothing stale is left to read.
+        assert not summary_path.exists()
     index_dataset(root)  # re-indexing clears it
     assert summarize_dataset(root)["n_subjects"] == 2
+
+
+def test_index_from_older_rules_is_rebuilt_within_the_budget(tmp_path: Path) -> None:
+    """Below the budget the query tools rebuild an index from other rules and say so."""
+    root = _bids(tmp_path / "bids")
+    summary_path = root / ".medmcp" / "dataset_summary.json"
+    for call in (
+        lambda: summarize_dataset(root),
+        lambda: select_series(root, {"sequence": ["T1"]}, output_dir=tmp_path / "w"),
+        lambda: check_dataset(root, output_dir=tmp_path / "w"),
+    ):
+        index_dataset(root)
+        summary = _summary(root / ".medmcp")
+        summary["engine"] = "0000000000000000"
+        summary_path.write_text(json.dumps(summary), encoding="utf-8")
+        result = call()
+        assert "out of date" in result.get("notice", "")
+        assert "was rebuilt" in result["_render"].split("\n")[0]
+        assert _summary(root / ".medmcp")["engine"] == engine_id()
 
 
 def test_older_schema_and_missing_engine_are_stale(tmp_path: Path) -> None:
@@ -72,8 +96,11 @@ def test_older_schema_and_missing_engine_are_stale(tmp_path: Path) -> None:
         load_index(root)
 
 
-def test_added_or_changed_files_make_the_index_stale(tmp_path: Path) -> None:
+def test_added_or_changed_files_make_the_index_stale(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
     """A file added after indexing, or rewritten, makes the index stale."""
+    monkeypatch.setenv("MEDMCP_COHORT_AUTO_REINDEX_MAX_FILES", "0")
     root = _bids(tmp_path / "bids")
     index_dataset(root)
     write_nifti(root / "sub-03" / "anat" / "sub-03_T1w.nii.gz")
@@ -86,6 +113,10 @@ def test_added_or_changed_files_make_the_index_stale(tmp_path: Path) -> None:
     os.utime(target, (later, later))
     with pytest.raises(StaleIndexError, match="changed after it was indexed"):
         load_index(root)
+    monkeypatch.delenv("MEDMCP_COHORT_AUTO_REINDEX_MAX_FILES")
+    rebuilt = summarize_dataset(root)
+    assert rebuilt["n_subjects"] == 3
+    assert "changed after it was indexed" in rebuilt.get("notice", "")
 
 
 def test_outputs_in_dot_folders_and_the_index_folder_do_not_count(tmp_path: Path) -> None:

@@ -1773,6 +1773,8 @@ class ReviewFiles:
     html: Path
     record: Path
     frame: pd.DataFrame
+    #: What happened to an earlier review of the same name, for the user.
+    notice: str = ""
 
 
 def run_review(
@@ -1830,6 +1832,17 @@ def run_review(
         )
     out_dir = Path(output_dir) if output_dir is not None else manifest.parent
     out_dir.mkdir(parents=True, exist_ok=True)
+    from medmcp_cohort.engine.index_upkeep import REVIEW_SUFFIXES, archive_previous
+
+    # An earlier review of this name, and the confirmation made from it, go to the
+    # archive instead of lying next to the new review as if they belonged to it.
+    notice = archive_previous(
+        out_dir,
+        stem,
+        REVIEW_SUFFIXES,
+        what=f"review of selection '{stem}'",
+        current=f"{stem}_review.csv next to this archive folder is the current review",
+    )
     table = review_frame(review)
     csv_path = out_dir / f"{stem}_review.csv"
     table.to_csv(csv_path, index=False)
@@ -1864,7 +1877,7 @@ def run_review(
     record_path.write_text(json.dumps(record, indent=1, default=str) + "\n", encoding="utf-8")
     html_path = out_dir / f"{stem}_review.html"
     html_path.write_text(render_html(review, record), encoding="utf-8")
-    return review, ReviewFiles(csv_path, html_path, record_path, table), record
+    return review, ReviewFiles(csv_path, html_path, record_path, table, notice), record
 
 
 # --------------------------------------------------------------------------- #
@@ -2049,6 +2062,8 @@ class Confirmation:
     record_path: Path
     record: dict[str, Any]
     confirmed: pd.DataFrame
+    #: What happened to an earlier confirmation of the same name, for the user.
+    notice: str = ""
 
 
 class UnresolvedRowsError(ValueError):
@@ -2428,6 +2443,15 @@ def confirm_review(
     warnings = _shared_path_warnings(
         confirmed, cast("dict[str, Any]", record.get("index") or {}), frame_raw
     )
+    from medmcp_cohort.engine.index_upkeep import CONFIRMED_SUFFIXES, archive_previous
+
+    notice = archive_previous(
+        folder,
+        stem,
+        CONFIRMED_SUFFIXES,
+        what=f"confirmation of selection '{stem}'",
+        current=f"{stem}_confirmed.csv next to this archive folder is the current confirmation",
+    )
     confirmed_path = folder / f"{stem}_confirmed.csv"
     confirmed.to_csv(confirmed_path, index=False)
 
@@ -2480,7 +2504,7 @@ def confirm_review(
     provenance_path.write_text(
         json.dumps(provenance, indent=1, default=str) + "\n", encoding="utf-8"
     )
-    return Confirmation(confirmed_path, provenance_path, provenance, confirmed)
+    return Confirmation(confirmed_path, provenance_path, provenance, confirmed, notice)
 
 
 def _split_label(label: str) -> tuple[str, str | None, str]:
