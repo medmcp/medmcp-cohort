@@ -50,6 +50,29 @@ from medmcp_cohort.engine.series_rules import normalise as normalise_text
 #: Bump when a rule's meaning changes; recorded in every review and confirmation.
 RULE_VERSION: Final = "3"
 
+#: The MedMCP core's confirmation-record format (medmcp#179, ``docs/rollout.md``):
+#: a record carrying ``CONFIRMATION_MARKER: CONFIRMATION_VERSION`` with
+#: ``confirmed_csv.sha256`` is what the core binds a confirmed roll-out to.
+CONFIRMATION_MARKER: Final = "medmcp_selection_confirmation"
+CONFIRMATION_VERSION: Final = 1
+#: This stack's own name for its records (``kind``); cores before 0.8 read it.
+CONFIRMATION_KIND: Final = "medmcp-cohort confirm_selection"
+
+
+def is_confirmation_record(record: Mapping[str, Any]) -> bool:
+    """Whether *record* is a confirmation record: the core's marker, or an older cohort one."""
+    return (
+        record.get(CONFIRMATION_MARKER) == CONFIRMATION_VERSION
+        or record.get("kind") == CONFIRMATION_KIND
+    )
+
+
+def confirmed_role_labels(record: Mapping[str, Any]) -> list[str]:
+    """The role labels of a confirmation record (``core_role_labels`` in older records)."""
+    labels = record.get("role_labels", record.get("core_role_labels")) or []
+    return [str(label) for label in cast("list[object]", labels)]
+
+
 #: The rules, in their default order, with what each one does. The first two
 #: narrow; identical_copies collapses; complementary_series and same_station stop
 #: with a status for the person; the rest are quality preferences.
@@ -2242,8 +2265,10 @@ def confirm_review(
 
     counts_at_review = {s: sum(r.status == s for r in rows) for s in STATUSES}
     n_units = len(by_unit)
+    labels = [role.label for role in roles]
     provenance: dict[str, Any] = {
-        "kind": "medmcp-cohort confirm_selection",
+        CONFIRMATION_MARKER: CONFIRMATION_VERSION,
+        "kind": CONFIRMATION_KIND,
         "confirmed_at": now,
         "user_reply": user_reply,
         "note": note,
@@ -2263,7 +2288,9 @@ def confirm_review(
         "rule_order": record.get("rule_order"),
         "rules": record.get("rules"),
         "roles": record["roles"],
-        "core_role_labels": [role.label for role in roles],
+        "role_labels": labels,
+        # The same labels under their pre-0.8 name, for cores that still read it.
+        "core_role_labels": labels,
         "decisions": decision_log,
         "overrides": applied,
         "excluded": excluded,

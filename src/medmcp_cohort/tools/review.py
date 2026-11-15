@@ -342,6 +342,7 @@ def confirm_selection(
         check_review_age,
         check_user_reply,
         confirm_review,
+        confirmed_role_labels,
         review_record,
     )
 
@@ -356,7 +357,7 @@ def confirm_selection(
     )
     record = confirmation.record
     counts = record["counts"]
-    roles = list(record["core_role_labels"])
+    roles = confirmed_role_labels(record)
     excluded = [
         {
             "subject_id": str(item["subject_id"]),

@@ -373,8 +373,10 @@ def _confirmed_steps(
 
     First in the list, the selection it was made from is chained in front.
     """
+    from medmcp_cohort.engine.review import confirmed_role_labels, is_confirmation_record
+
     record = cast("dict[str, Any]", json.loads(path.read_text(encoding="utf-8")))
-    if record.get("kind") != "medmcp-cohort confirm_selection":
+    if not is_confirmation_record(record):
         raise ValueError(f"{path} is not a confirm_selection record (<name>_confirmed.json)")
     steps: list[FlowStep] = []
     if previous is None:
@@ -411,7 +413,7 @@ def _confirmed_steps(
     not_chosen = _difference(_count(kept, UNITS), _count(after, UNITS))
     if not_chosen.any():
         reasons.append(Reason("other series of the session, not chosen for a role", not_chosen))
-    roles = ", ".join(str(label) for label in record.get("core_role_labels", []))
+    roles = ", ".join(confirmed_role_labels(record))
     steps.append(
         FlowStep(
             f"one series per role confirmed ({roles})",
