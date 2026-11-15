@@ -78,7 +78,7 @@ def test_index_from_older_rules_is_rebuilt_within_the_budget(tmp_path: Path) -> 
         summary["engine"] = "0000000000000000"
         summary_path.write_text(json.dumps(summary), encoding="utf-8")
         result = call()
-        assert "out of date" in result.get("notice", "")
+        assert "out of date" in (result.get("notice") or "")
         assert "was rebuilt" in result["_render"].split("\n")[0]
         assert _summary(root / ".medmcp")["engine"] == engine_id()
 
@@ -116,7 +116,7 @@ def test_added_or_changed_files_make_the_index_stale(
     monkeypatch.delenv("MEDMCP_COHORT_AUTO_REINDEX_MAX_FILES")
     rebuilt = summarize_dataset(root)
     assert rebuilt["n_subjects"] == 3
-    assert "changed after it was indexed" in rebuilt.get("notice", "")
+    assert "changed after it was indexed" in (rebuilt.get("notice") or "")
 
 
 def test_outputs_in_dot_folders_and_the_index_folder_do_not_count(tmp_path: Path) -> None:

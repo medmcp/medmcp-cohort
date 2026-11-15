@@ -92,7 +92,7 @@ def test_r3_schema_6_index_is_rebuilt_and_the_old_summary_archived(tmp_path: Pat
     result = summarize_dataset(root)
 
     assert result["n_subjects"] == 2
-    notice = result.get("notice", "")
+    notice = result.get("notice") or ""
     assert "index schema 6" in notice and "rebuilt" in notice
     assert result["_render"].startswith("SAY THIS FIRST")
     current = _read(index_dir / "dataset_summary.json")
@@ -116,14 +116,14 @@ def test_rebuild_with_changed_rows_archives_the_old_index_and_its_results(
     result = query_index(root, group_by=["sequence"])
 
     assert result["n_subjects"] == 3
-    assert "held 4 files when it was indexed and holds 6" in result.get("notice", "")
+    assert "held 4 files when it was indexed and holds 6" in (result.get("notice") or "")
     [archive] = _archives(index_dir)
     assert archive.name.endswith("_stale-index")
     moved = {p.name for p in archive.iterdir()}
     assert {"series_index.csv", "dataset_summary.json", "sessions.csv", "discrepancies.csv"} <= (
         moved
     )
-    assert str(archive) in result.get("notice", "")
+    assert str(archive) in (result.get("notice") or "")
     old = _read(archive / "dataset_summary.json")
     assert old["stale"] is True
     assert old["note"].startswith("OUT OF DATE")
@@ -186,7 +186,9 @@ def test_u5_confirmed_selection_from_an_older_index_is_archived_on_rebuild(
     result = select_series(root, {"sequence": ["T1"]}, name="other")
 
     assert result["n_selected_subjects"] == 3
-    assert "tof_angio" in result.get("notice", "") or "selections" in result.get("notice", "")
+    assert "tof_angio" in (result.get("notice") or "") or "selections" in (
+        result.get("notice") or ""
+    )
     for key in ("confirmed_path", "provenance_path", "review_csv_path", "selection_path"):
         assert not Path(old[key]).exists(), key
     archived = [p for a in _archives(index_dir) for p in a.iterdir()]
@@ -208,7 +210,7 @@ def test_explicit_reindex_archives_selections_of_the_old_index(
 
     result = index_dataset(root)
 
-    assert "moved out of the way" in result.get("notice", "")
+    assert "moved out of the way" in (result.get("notice") or "")
     assert not Path(old["confirmed_path"]).exists()
 
 
@@ -243,9 +245,9 @@ def test_rebuild_with_identical_rows_keeps_a_valid_selection(
 
     reviewed = review_selection(Path(selected["selection_path"]), ["T1"])
 
-    assert "was rebuilt" in reviewed.get("notice", "")
+    assert "was rebuilt" in (reviewed.get("notice") or "")
     kept = "still match the rebuilt index and were kept: 'sel' (selected"
-    assert kept in reviewed.get("notice", "")
+    assert kept in (reviewed.get("notice") or "")
     assert reviewed["counts"]["ok"] == 2
 
 
@@ -294,7 +296,7 @@ def test_reusing_a_selection_name_archives_the_earlier_one(
 
     again = select_series(root, {"sequence": ["T1"], "subjects": ["01"]}, name="tof_angio")
 
-    notice = again.get("notice", "")
+    notice = again.get("notice") or ""
     assert "earlier selection 'tof_angio'" in notice
     assert again["_render"].startswith("SAY THIS FIRST")
     assert Path(again["selection_path"]).is_file()
@@ -327,7 +329,7 @@ def test_reviewing_again_archives_the_earlier_review_and_confirmation(
 
     again = review_selection(Path(old["selection_path"]), ["T1"])
 
-    assert "earlier review of selection 'sel'" in again.get("notice", "")
+    assert "earlier review of selection 'sel'" in (again.get("notice") or "")
     assert Path(again["review_csv_path"]).is_file()
     assert Path(old["selection_path"]).is_file()  # the manifest itself stays
     assert not Path(old["confirmed_path"]).exists()
@@ -347,7 +349,7 @@ def test_confirming_again_archives_the_earlier_confirmation(
         overrides=[{"subject_id": "sub-02", "role": "T1", "series": "exclude"}],
     )
 
-    assert "earlier confirmation of selection 'sel'" in again.get("notice", "")
+    assert "earlier confirmation of selection 'sel'" in (again.get("notice") or "")
     assert again["n_subject_sessions_excluded"] == 1
     summary = core_contract.check_confirmation(
         Path(again["confirmed_path"]), Path(again["confirmed_path"]).read_bytes()
