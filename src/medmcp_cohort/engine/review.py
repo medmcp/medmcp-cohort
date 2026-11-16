@@ -7,18 +7,27 @@ where a role is absent or present twice. This module closes that gap with a
 table a person reads and confirms:
 
 1. :func:`build_review` takes the manifest and the roles and, per subject x
-   session x role, picks one series by a fixed, named order of rules, or marks
-   the row ``needs_decision`` (a tie, complementary series, a label conflict,
-   a pick whose contrast cannot be confirmed), ``multiple_stations`` (series of
-   different body stations, which are not alternatives), ``only_derived`` (the
-   pick is a reformat or processed copy, because nothing else exists) or
-   ``missing``. Every rule that decided is written out in words.
-2. :func:`confirm_review` applies the person's overrides (a series, or
-   ``exclude``), refuses while a ``needs_decision`` or ``multiple_stations`` row
-   is unresolved, and writes
-   a manifest with exactly one row per role per subject-session, in the shape
-   the core's ``runs_from_selection`` reads, plus a provenance record with the
-   hashes of every file the decision rests on.
+   session x role, **describes** the candidates (slices, thickness, plane,
+   coverage along the slice normal, 3D overlap and time gap to each sibling,
+   kernel, derived flag, study and series). It decides alone only where nothing
+   can be lost: localizers and masks, derived or reformatted copies next to an
+   original, the plane or CT kernel the request names, and identical copies of
+   one acquisition. Every other row with several candidates is
+   ``needs_decision`` (with a *suggestion* from the quality preferences and its
+   reason), or ``multiple_stations`` when the candidates cover different parts
+   of the body (slabs, stations: their coverage boxes overlap little, in any
+   orientation). Quality preferences (``most_slices``, ``full_coverage``,
+   ``prefer_3d`` ...) decide only when the caller passes them as ``prefer``.
+   Same-day studies of one subject that the index keeps as separate sessions
+   are flagged, so a partial study is compared with the full one.
+2. The review is written as a DRAFT (``<name>_review_DRAFT.csv/.json/.html``).
+   :func:`confirm_review` applies the person's overrides (a series,
+   ``suggested`` or ``exclude``), refuses while a ``needs_decision`` or
+   ``multiple_stations`` row is unresolved, and writes the final list: a
+   manifest with exactly one row per role per subject-session, in the shape the
+   core's ``runs_from_selection`` reads, plus a confirmation record with the
+   hashes of every file the decision rests on. Only that list is final; the
+   cohort tools refuse a draft (:mod:`medmcp_cohort.engine.drafts`).
 
 Nothing here reads an image: everything comes from the series index columns.
 """
@@ -47,6 +56,7 @@ from medmcp_cohort.engine.dataset_query import (
     removal_reasons,
     split_alternatives,
 )
+from medmcp_cohort.engine.drafts import DRAFT_SUFFIXES, LEGACY_REVIEW_SUFFIXES, REVIEW_KIND
 from medmcp_cohort.engine.series_rules import normalise as normalise_text
 from medmcp_cohort.engine.session_copies import (
     PROJECTION_SEQUENCE,
@@ -56,7 +66,7 @@ from medmcp_cohort.engine.session_copies import (
 )
 
 #: Bump when a rule's meaning changes; recorded in every review and confirmation.
-RULE_VERSION: Final = "3"
+RULE_VERSION: Final = "4"
 
 #: The MedMCP core's confirmation-record format (medmcp#179, ``docs/rollout.md``):
 #: a record carrying ``CONFIRMATION_MARKER: CONFIRMATION_VERSION`` with
@@ -81,13 +91,11 @@ def confirmed_role_labels(record: Mapping[str, Any]) -> list[str]:
     return [str(label) for label in cast("list[object]", labels)]
 
 
-#: The rules, in their default order, with what each one does. The first two
-#: narrow; identical_copies collapses; complementary_series and same_station stop
-#: with a status for the person; the rest are quality preferences.
-RULES: Final[dict[str, str]] = {
+#: Rules that always run, in this order: they decide only where nothing is lost.
+AUTO_RULES: Final[dict[str, str]] = {
     "drop_localizers_derived": (
-        "drop localizers and masks; drop derived or reformatted series unless every "
-        "remaining candidate is one (then the row is only_derived)"
+        "drop localizers and masks; drop derived or reformatted series when an original "
+        "exists (when every candidate is derived the row is only_derived)"
     ),
     "requested_plane": (
         "keep the plane the selection criteria asked for (the first listed plane that "
@@ -102,20 +110,29 @@ RULES: Final[dict[str, str]] = {
         "the same acquisition stored more than once (same series number, acquisition "
         "time and geometry, other series UID or description) counts once"
     ),
+}
+#: Rules that always run after them and stop with a status for the person.
+STOP_RULES: Final[dict[str, str]] = {
     "complementary_series": (
         "stop when candidates differ only in a phase-encoding direction (AP/PA/RL/LR) or "
         "b-value (a b0 series next to its b1500 series): they belong together, they are not "
         "alternatives"
     ),
     "same_station": (
-        "stop when the candidates cover different stations along the body (z-extents "
-        "overlap less than 80 % of the smaller one, e.g. C-, T- and L-spine): "
-        "multiple_stations"
+        "stop when the candidates cover different parts of the body (slabs or stations, in "
+        "any orientation: their coverage boxes overlap less than 80 % of the shorter span on "
+        "some axis, e.g. C-, T- and L-spine, left and right breast slabs): multiple_stations"
     ),
+}
+#: Quality preferences: they decide only when passed as ``prefer`` (in that order);
+#: otherwise :data:`SUGGESTION_ORDER` only makes a suggestion, shown with its reason.
+PREFERENCES: Final[dict[str, str]] = {
     "full_coverage": (
-        "drop candidates covering less than 50 % of the largest through-plane extent "
-        "(add-on, partial or needle-check series); a pick under 80 % of it needs a decision"
+        "drop candidates covering less than 50 % of the largest extent along the slice "
+        "normal (add-on, partial or needle-check series); a pick under 80 % of it still "
+        "needs a decision"
     ),
+    "most_slices": "prefer the series with the most images (slices)",
     "prefer_3d": "prefer 3D acquisitions (MRAcquisitionType, else isotropic spacing) over 2D",
     "thinnest_slices": "prefer the thinnest slices",
     "highest_inplane_resolution": "prefer the smallest in-plane voxel area",
@@ -123,8 +140,23 @@ RULES: Final[dict[str, str]] = {
         "prefer the latest series of the session (highest series number, else latest "
         "acquisition time)"
     ),
+    "earliest_series": (
+        "prefer the earliest series of the session (lowest series number, else earliest "
+        "acquisition time)"
+    ),
 }
-DEFAULT_RULE_ORDER: Final[tuple[str, ...]] = tuple(RULES)
+#: The preferences behind a suggestion, in order.
+SUGGESTION_ORDER: Final[tuple[str, ...]] = (
+    "full_coverage",
+    "prefer_3d",
+    "thinnest_slices",
+    "highest_inplane_resolution",
+    "latest_series",
+)
+#: Every rule with what it does.
+RULES: Final[dict[str, str]] = {**AUTO_RULES, **STOP_RULES, **PREFERENCES}
+#: The rules every review applies, in order (preferences only when passed).
+DEFAULT_RULE_ORDER: Final[tuple[str, ...]] = (*AUTO_RULES, *STOP_RULES)
 
 Status = Literal["ok", "only_derived", "needs_decision", "multiple_stations", "missing"]
 STATUSES: Final[tuple[Status, ...]] = (
@@ -139,7 +171,8 @@ UNRESOLVED: Final[frozenset[str]] = frozenset({"needs_decision", "multiple_stati
 
 #: Without z-extents, centres further apart than this are different regions.
 REGION_DISTANCE_MM: Final = 50.0
-#: Two series are one station when their z-extents overlap this share of the smaller.
+#: Two series cover one part of the body when, on every axis, this share of the
+#: shorter of their two spans lies within the other.
 STATION_OVERLAP: Final = 0.8
 #: A candidate below this share of the largest through-plane extent is partial.
 COVERAGE_SHARE: Final = 0.5
@@ -195,7 +228,11 @@ _SHARP_KERNEL_NAMES: Final = frozenset({"lung", "bone", "boneplus", "bone plus",
 _VENOUS = re.compile(r"(?<![a-z])(?:mrv|venogra\w*|venous|tof ?v|pc ?v)(?![a-z])")
 _ARTERIAL = re.compile(r"(?<![a-z0-9])(?:\d?d?tof|mra|cow|arterial)(?![a-z])")
 
+#: First column of every review CSV row: the file is a draft until confirmed.
+DRAFT_STATUS: Final = "DRAFT - not confirmed; confirm_selection writes the final list"
+
 REVIEW_COLUMNS: Final = (
+    "draft_status",
     "collection",
     "subject_id",
     "session_id",
@@ -209,6 +246,9 @@ REVIEW_COLUMNS: Final = (
     "chosen_series_uid",
     "n_candidates",
     "reason",
+    "suggested_series_number",
+    "suggestion",
+    "candidates",
     "alternatives",
 )
 
@@ -563,6 +603,9 @@ def series_facts(row: Mapping[str, object], manifest_row: int) -> dict[str, Any]
         "n_slices": _series_number({"series_number": row.get("n_slices")}),
         "coverage_mm": _through_extent(row),
         "label_conflict": label_conflict(row),
+        "kernel": kernel_class(row),
+        "study_uid": str(row.get("study_uid", "")),
+        "session_date": str(row.get("session_date", "")),
     }
 
 
@@ -574,22 +617,35 @@ def series_name(facts: Mapping[str, Any]) -> str:
 
 
 def describe_series(facts: Mapping[str, Any]) -> str:
-    """One line with every criterion the rules look at."""
+    """One line with every fact a reader compares candidates by."""
     dimension = facts["dimension"] + (
         f" ({facts['dimension_source']})" if facts.get("dimension_source") else ""
     )
     parts = [
         series_name(facts),
+        f"{facts['n_slices']} slices" if facts.get("n_slices") else "slices ?",
+        f"{_fmt(facts.get('slice_thickness_mm'), ' mm')} thick",
         facts.get("plane") or "plane ?",
-        f"{_fmt(facts.get('slice_thickness_mm'), ' mm')} slices",
+        f"covers {facts['coverage_mm']:.0f} mm along the slice normal"
+        if facts.get("coverage_mm")
+        else "coverage ?",
         dimension,
         f"in-plane {facts['inplane_mm']} mm" if facts.get("inplane_mm") else "in-plane ?",
-        f"{facts['n_slices']} slices" if facts.get("n_slices") else "slices ?",
-        f"covers {facts['coverage_mm']:.0f} mm" if facts.get("coverage_mm") else "coverage ?",
         "derived/reformatted" if facts.get("derived") else "original",
         f"contrast {facts.get('contrast') or '?'}",
         f"acquired {facts['acquisition_time']}" if facts.get("acquisition_time") else "time ?",
     ]
+    if facts.get("kernel"):
+        parts.append(f"kernel {facts['kernel']}")
+    for sibling in cast("list[dict[str, Any]]", facts.get("siblings") or []):
+        relation = [
+            f"overlap {sibling['overlap']:.0%}" if sibling.get("overlap") is not None else "",
+            f"{sibling['time_gap_min']:+g} min" if sibling.get("time_gap_min") is not None else "",
+        ]
+        if any(relation):
+            parts.append(f"vs {sibling['series']}: " + ", ".join(r for r in relation if r))
+    if facts.get("study_uid"):
+        parts.append(f"study {facts['study_uid']}")
     if facts.get("localizer"):
         parts.insert(1, "localizer")
     return ", ".join(str(part) for part in parts)
@@ -664,28 +720,107 @@ def _through_extent(row: Mapping[str, object]) -> float | None:
     return slices * spacing
 
 
-def _z_range(row: Mapping[str, object]) -> tuple[float, float] | None:
-    """The patient z-interval a DICOM series covers, from its centre and size.
+#: Patient axis (DICOM LPS / NIfTI RAS: x left-right, y front-back, z head-foot)
+#: that the slice normal of each plane runs along.
+_NORMAL_AXIS: Final = {"sagittal": 0, "coronal": 1, "axial": 2}
 
-    Axial: slices x spacing around the centre. Sagittal / coronal: the image
-    rows (which run along z) x the row spacing. NIfTI and oblique series give
-    None (their matrix does not say which axis is z).
+
+def _box(row: Mapping[str, object]) -> tuple[np.ndarray, np.ndarray] | None:
+    """The patient-space box a series covers, as ``(low, high)`` corners in LPS mm.
+
+    Built from the index alone: the centre of the slice positions, the coverage
+    along the slice normal (:func:`_through_extent`) on the axis of the plane
+    (``plane_nearest`` for oblique slices), and the field of view (matrix x
+    pixel spacing) in the image plane. DICOM rows run along the vertical image
+    axis (z for sagittal and coronal, y for axial), columns along the other. For
+    NIfTI, whose matrix order does not say which in-plane axis is which, both
+    in-plane spans take the larger field of view, and RAS is turned into LPS.
+    None when the centre, the plane or a size is unknown.
     """
     centre = _centre(row)
-    if centre is None or str(row.get("input_kind", "")) != "dicom":
-        return None
     plane = str(row.get("plane", ""))
-    if plane == "axial":
-        extent = _through_extent(row)
-    elif plane in {"sagittal", "coronal"}:
-        rows_px = _number(str(row.get("matrix", "")).partition("x")[0])
-        spacing = _number(row.get("voxel_y_mm"))
-        extent = None if rows_px is None or spacing is None else rows_px * spacing
-    else:
-        extent = None
-    if extent is None or extent <= 0:
+    if plane not in _NORMAL_AXIS:
+        plane = str(row.get("plane_nearest", ""))
+    normal = _through_extent(row)
+    rows_text, _, columns_text = str(row.get("matrix", "")).partition("x")
+    rows_px, columns_px = _number(rows_text), _number(columns_text)
+    row_mm, column_mm = _number(row.get("voxel_y_mm")), _number(row.get("voxel_x_mm"))
+    if (
+        centre is None
+        or plane not in _NORMAL_AXIS
+        or normal is None
+        or None in (rows_px, columns_px, row_mm, column_mm)
+    ):
         return None
-    return centre[2] - extent / 2, centre[2] + extent / 2
+    height = cast("float", rows_px) * cast("float", row_mm)
+    width = cast("float", columns_px) * cast("float", column_mm)
+    size = np.zeros(3)
+    axis = _NORMAL_AXIS[plane]
+    size[axis] = normal
+    point = np.asarray(centre, dtype=float)
+    if str(row.get("input_kind", "")) == "dicom":
+        vertical, horizontal = {0: (2, 1), 1: (2, 0), 2: (1, 0)}[axis]
+        size[vertical], size[horizontal] = height, width
+    else:
+        for other in {0, 1, 2} - {axis}:
+            size[other] = max(height, width)
+        point[:2] = -point[:2]
+    if not bool(np.all(size > 0)):
+        return None
+    return point - size / 2, point + size / 2
+
+
+def overlap_share(a: Mapping[str, object], b: Mapping[str, object]) -> float | None:
+    """How far two series cover the same part of the body, from 0 to 1.
+
+    On each patient axis, the share of the shorter of the two spans that lies
+    within the other; the smallest of the three. 1 means one box lies within
+    the other on every axis (a repeat, a partial series inside the full one, an
+    axial and a sagittal series of one region); 0 means they do not touch on
+    some axis (left and right breast slabs, C- and L-spine). None without boxes.
+    """
+    first, second = _box(a), _box(b)
+    if first is None or second is None:
+        return None
+    (a_low, a_high), (b_low, b_high) = first, second
+    overlap = np.clip(np.minimum(a_high, b_high) - np.maximum(a_low, b_low), 0.0, None)
+    shorter = np.minimum(a_high - a_low, b_high - b_low)
+    return round(float(np.min(overlap / shorter)), 2)
+
+
+def _seconds(row: Mapping[str, object]) -> float | None:
+    """The acquisition time of day in seconds, or None."""
+    match = re.fullmatch(r"(\d{1,2}):(\d{2}):(\d{2})", str(row.get("acquisition_time", "")))
+    if match is None:
+        return None
+    hours, minutes, seconds = (int(part) for part in match.groups())
+    return float(hours * 3600 + minutes * 60 + seconds)
+
+
+def _relate(candidates: Sequence[_Candidate]) -> None:
+    """Add each candidate's overlap and time gap to every other candidate (``siblings``)."""
+    if len(candidates) < 2:
+        return
+    for candidate in candidates:
+        own = _seconds(candidate.row)
+        same_day = str(candidate.row.get("session_date", ""))
+        siblings: list[dict[str, Any]] = []
+        for other in candidates:
+            if other is candidate:
+                continue
+            theirs = _seconds(other.row)
+            comparable = same_day == str(other.row.get("session_date", ""))
+            siblings.append(
+                {
+                    "series": series_name(other.facts),
+                    "manifest_row": other.facts["manifest_row"],
+                    "overlap": overlap_share(candidate.row, other.row),
+                    "time_gap_min": None
+                    if own is None or theirs is None or not comparable
+                    else round((own - theirs) / 60.0, 1),
+                }
+            )
+        candidate.facts["siblings"] = siblings
 
 
 def label_conflict(row: Mapping[str, object]) -> str:
@@ -737,20 +872,19 @@ def _same_place(a: Mapping[str, object], b: Mapping[str, object]) -> bool:
 
 
 def _stations(candidates: list[_Candidate]) -> list[list[_Candidate]]:
-    """Candidates grouped by station: z-extents overlapping enough are one station.
+    """Candidates grouped by the part of the body they cover, in 3D and any orientation.
 
-    Uses the z-intervals when every candidate has one, else the centre distance.
+    Two candidates are one part when their coverage boxes overlap at least
+    :data:`STATION_OVERLAP` (:func:`overlap_share`); without boxes for all of
+    them, when their centres lie within :data:`REGION_DISTANCE_MM`.
     """
-    ranges = [_z_range(c.row) for c in candidates]
+    boxes = [_box(c.row) for c in candidates]
     centres = [_centre(c.row) for c in candidates]
-    if all(r is not None for r in ranges):
-        intervals = cast("list[tuple[float, float]]", ranges)
+    if all(box is not None for box in boxes):
 
         def together(i: int, j: int) -> bool:
-            (a0, a1), (b0, b1) = intervals[i], intervals[j]
-            overlap = min(a1, b1) - max(a0, b0)
-            smaller = min(a1 - a0, b1 - b0)
-            return smaller > 0 and overlap / smaller >= STATION_OVERLAP
+            share = overlap_share(candidates[i].row, candidates[j].row)
+            return share is not None and share >= STATION_OVERLAP
 
     elif all(c is not None for c in centres):
         points = cast("list[tuple[float, float, float]]", centres)
@@ -936,10 +1070,10 @@ def _apply_rule(rule: str, candidates: list[_Candidate], context: _RuleContext) 
         listed = "; ".join(_names(group) for group in stations)
         return _RuleOutcome(
             candidates,
-            f"{rule}: the candidates cover {len(stations)} different stations along the body "
-            f"(z-extents overlap less than {STATION_OVERLAP:.0%}): {listed}. They are not "
-            "alternatives: pick the station the pipeline needs, or run a one-input pipeline "
-            "over every station from the select_series manifest",
+            f"{rule}: the candidates cover {len(stations)} different parts of the body "
+            f"(slabs or stations; their coverage boxes overlap less than {STATION_OVERLAP:.0%}): "
+            f"{listed}. They are not alternatives: pick the part the pipeline needs, or run a "
+            "one-input pipeline over every part from the select_series manifest",
             stop="multiple_stations",
         )
     if rule == "full_coverage":
@@ -989,49 +1123,74 @@ def _apply_rule(rule: str, candidates: list[_Candidate], context: _RuleContext) 
                 what="in-plane voxel area",
             )
         )
+    if rule == "most_slices":
+        return _RuleOutcome(
+            *_best_by(
+                rule,
+                candidates,
+                lambda row: _number(row.get("n_slices")),
+                digits=0,
+                smaller=False,
+                unit="",
+                what="images",
+            )
+        )
+    if rule == "earliest_series":
+        return _RuleOutcome(*_by_series_order(rule, candidates, latest=False))
     if rule == "latest_series":
-        numbers = [_number(c.row.get("series_number")) for c in candidates]
-        if all(n is not None for n in numbers) and len(set(numbers)) > 1:
-            return _RuleOutcome(
-                *_best_by(
-                    rule,
-                    candidates,
-                    _series_number_value,
-                    digits=0,
-                    smaller=False,
-                    unit="",
-                    what="series number",
-                )
-            )
-        times = [str(c.row.get("acquisition_time", "")) for c in candidates]
-        if all(times) and len(set(times)) > 1:
-            latest = max(times)
-            kept = [c for c in candidates if str(c.row.get("acquisition_time", "")) == latest]
-            return _RuleOutcome(
-                *_narrow(
-                    rule, candidates, kept, f"acquired {latest}", "acquired earlier in the session"
-                )
-            )
-        return _RuleOutcome(candidates)
+        return _RuleOutcome(*_by_series_order(rule, candidates, latest=True))
     raise ValueError(f"unknown rule {rule!r}")  # validated before; kept for safety
 
 
+def _by_series_order(
+    rule: str, candidates: list[_Candidate], *, latest: bool
+) -> tuple[list[_Candidate], str]:
+    """Keep the latest (or earliest) series: by series number, else acquisition time."""
+    numbers = [_number(c.row.get("series_number")) for c in candidates]
+    if all(n is not None for n in numbers) and len(set(numbers)) > 1:
+        return _best_by(
+            rule,
+            candidates,
+            _series_number_value,
+            digits=0,
+            smaller=not latest,
+            unit="",
+            what="series number",
+        )
+    times = [str(c.row.get("acquisition_time", "")) for c in candidates]
+    if all(times) and len(set(times)) > 1:
+        wanted = max(times) if latest else min(times)
+        kept = [c for c in candidates if str(c.row.get("acquisition_time", "")) == wanted]
+        return _narrow(
+            rule,
+            candidates,
+            kept,
+            f"acquired {wanted}",
+            f"acquired {'earlier' if latest else 'later'} in the session",
+        )
+    return candidates, ""
+
+
 def validate_rule_order(prefer: Sequence[str] | None) -> list[str]:
-    """The rule order to apply: the default, or the given names (validated).
+    """The quality preferences to apply, in the given order (validated).
+
+    The automatic and stopping rules always run; naming them here is allowed and
+    changes nothing. Preferences decide only when listed.
 
     Raises:
-        ValueError: On an unknown or repeated rule name; valid names are listed.
+        ValueError: On an unknown or repeated name; the preferences are listed.
     """
-    if prefer is None or len(prefer) == 0:
-        return list(DEFAULT_RULE_ORDER)
-    order = [str(name).strip() for name in prefer]
+    order = [str(name).strip() for name in prefer or []]
     unknown = [name for name in order if name not in RULES]
     if unknown:
-        raise ValueError(f"unknown rule(s) {unknown}. Valid rules, in the default order: {RULES}")
+        raise ValueError(
+            f"unknown rule(s) {unknown}. Preferences that prefer=[...] can apply, in any "
+            f"order: {PREFERENCES}"
+        )
     repeated = sorted({name for name in order if order.count(name) > 1})
     if repeated:
         raise ValueError(f"rule(s) listed twice: {repeated}")
-    return order
+    return [name for name in order if name in PREFERENCES]
 
 
 # --------------------------------------------------------------------------- #
@@ -1061,6 +1220,12 @@ class ReviewRow:
             would fill the role but that a selection filter removed, each with
             the filter (``"#7 'T2 COR MPR' (derived/reformatted, coronal, 2D),
             removed by exclude_derived"``).
+        suggested: For a ``needs_decision`` row: the candidate the quality
+            preferences (:data:`SUGGESTION_ORDER`) would take. Never applied
+            without the person: an override ``series: "suggested"`` takes it.
+        suggestion: Why that candidate is suggested, in words.
+        same_visit: Other sessions of the subject that may be the same visit
+            (same date, or no date), each with its candidates for this role.
     """
 
     unit: Unit
@@ -1074,6 +1239,9 @@ class ReviewRow:
     tied: list[int] = field(default_factory=lambda: [])
     only_derived: bool = False
     filtered_out: list[str] = field(default_factory=lambda: [])
+    suggested: dict[str, Any] | None = None
+    suggestion: str = ""
+    same_visit: list[str] = field(default_factory=lambda: [])
 
     def alternatives(self) -> list[dict[str, Any]]:
         """The candidates other than the chosen series."""
@@ -1096,6 +1264,9 @@ class ReviewRow:
             "tied": self.tied,
             "only_derived": self.only_derived,
             "filtered_out": self.filtered_out,
+            "suggested": self.suggested,
+            "suggestion": self.suggestion,
+            "same_visit": self.same_visit,
         }
 
     @classmethod
@@ -1113,6 +1284,9 @@ class ReviewRow:
             tied=[int(v) for v in cast("list[int]", data.get("tied", []))],
             only_derived=bool(data.get("only_derived", False)),
             filtered_out=[str(v) for v in cast("list[str]", data.get("filtered_out", []))],
+            suggested=cast("dict[str, Any] | None", data.get("suggested")),
+            suggestion=str(data.get("suggestion", "") or ""),
+            same_visit=[str(v) for v in cast("list[str]", data.get("same_visit") or [])],
         )
 
 
@@ -1155,6 +1329,8 @@ class Review:
     rows: list[ReviewRow]
     criteria_planes: list[str]
     set_aside: list[SetAside] = field(default_factory=lambda: [])
+    #: The quality preferences the caller passed (they decided); empty: none.
+    prefer: list[str] = field(default_factory=lambda: [])
 
     def counts_set_aside(self) -> dict[str, int]:
         """Set-aside subject-sessions per kind."""
@@ -1431,15 +1607,17 @@ def build_review(
     scope: Mapping[Unit, int | None] | None = None,
     index_frame: pd.DataFrame | None = None,
     pixel_hints: Mapping[Unit, list[tuple[str, str]]] | None = None,
+    check_same_visit: bool = True,
 ) -> Review:
-    """Pick one series per subject x session x role, or say why not.
+    """Describe the candidates per subject x session x role; pick only what loses nothing.
 
     Args:
         frame: The ``select_series`` manifest, read with
             :func:`~medmcp_cohort.engine.dataset_query.load_index`.
         roles: The roll-out's inputs, e.g. ``["T1", "T1+contrast", "FLAIR"]``.
-        prefer: Rule names in the order to apply them (default
-            :data:`DEFAULT_RULE_ORDER`); rules left out are not applied.
+        prefer: Quality preferences (:data:`PREFERENCES`) that decide, in this
+            order, among candidates the automatic rules leave; without them such
+            rows are ``needs_decision`` with a suggestion.
         criteria: The selection criteria as applied (for ``requested_plane``).
         scope: Every subject-session the selection looked at, with its session
             index; those without a selected series get ``missing`` rows. None
@@ -1449,6 +1627,9 @@ def build_review(
         pixel_hints: Per subject-session, ``(sequence, text)`` of the
             ``pixel_second_opinion`` hints; a missing row names a hint for its
             role's sequence (as a hint: the row stays missing).
+        check_same_visit: Flag sessions of one subject that may be one visit
+            (same date, or DICOM studies without a date). False once the person
+            said they are separate visits.
 
     Returns:
         The :class:`Review`, one row per subject-session and role.
@@ -1559,13 +1740,12 @@ def build_review(
             only_derived = False
             context = _RuleContext(planes, kernel=role.kernel)
             coverage_pool: list[_Candidate] = []
-            for rule in order:
+            _relate(candidates)
+            for rule in DEFAULT_RULE_ORDER:
                 # The exclusion rule runs even on a single candidate: a lone
                 # localizer is no candidate, a lone reformat is flagged.
                 if not remaining or (len(remaining) == 1 and rule != "drop_localizers_derived"):
                     continue
-                if rule == "full_coverage":
-                    coverage_pool = list(remaining)
                 outcome = _apply_rule(rule, remaining, context)
                 remaining = outcome.kept
                 only_derived = only_derived or outcome.only_derived
@@ -1574,6 +1754,22 @@ def build_review(
                 if outcome.stop is not None:
                     stopped = outcome.stop
                     break
+            suggested: _Candidate | None = None
+            suggestion = ""
+            if stopped is None and len(remaining) > 1:
+                if order:
+                    # The caller's (the user's) preferences decide, in their order.
+                    for rule in order:
+                        if len(remaining) < 2:
+                            break
+                        if rule == "full_coverage":
+                            coverage_pool = list(remaining)
+                        outcome = _apply_rule(rule, remaining, context)
+                        remaining = outcome.kept
+                        if outcome.sentence:
+                            steps.append({"rule": rule, "effect": f"prefer {outcome.sentence}"})
+                else:
+                    suggested, suggestion = _suggest(remaining, context)
             status: Status
             chosen: dict[str, Any] | None = None
             tied: list[int] = []
@@ -1587,14 +1783,21 @@ def build_review(
                 status = stopped
                 tied = [c.facts["manifest_row"] for c in remaining]
                 reason_end = (
-                    "choose one station (or exclude)"
+                    "choose one part (or exclude)"
                     if stopped == "multiple_stations"
                     else "choose one series (or exclude)"
                 )
             elif len(remaining) > 1:
                 status = "needs_decision"
                 tied = [c.facts["manifest_row"] for c in remaining]
-                reason_end = _tie_reason(remaining)
+                reason_end = _tie_reason(remaining) + (
+                    "; the preferences given did not decide"
+                    if order
+                    else "; alternatives of one part of the body, which the review does not "
+                    "choose between by itself"
+                )
+                if suggested is not None:
+                    reason_end += f"; suggestion: {series_name(suggested.facts)} ({suggestion})"
             else:
                 pick = remaining[0]
                 copies = len(pick.facts.get("copies", []))
@@ -1602,6 +1805,7 @@ def build_review(
                     f"only candidate: {series_name(pick.facts)}"
                     if len(candidates) - copies == 1
                     else f"chosen: {series_name(pick.facts)}"
+                    + (f" by prefer={order}" if any(s["rule"] in order for s in steps) else "")
                 )
                 status, chosen = ("only_derived" if only_derived else "ok"), pick.facts
                 extents = [c.facts["coverage_mm"] for c in candidates if c.facts["coverage_mm"]]
@@ -1646,6 +1850,8 @@ def build_review(
                     else:
                         status, chosen = "needs_decision", None
                         tied = [pick.facts["manifest_row"]]
+                        suggested = pick
+                        suggestion = f"the only candidate; check that it is {role.label}"
                         reason_end += (
                             f"; but its contrast is unknown, so it cannot be confirmed as "
                             f"{role.label}"
@@ -1653,7 +1859,7 @@ def build_review(
             if chosen is not None:
                 taken[chosen["manifest_row"]] = role.label
             reason = "; ".join([*(s["effect"] for s in steps), reason_end])
-            if len(candidates) > 1 and chosen is not None:
+            if len(candidates) > 1:
                 reason = f"{len(candidates)} candidates; {reason}"
             row = ReviewRow(
                 unit,
@@ -1666,6 +1872,8 @@ def build_review(
                 facts,
                 tied,
                 only_derived,
+                suggested=None if suggested is None else suggested.facts,
+                suggestion=suggestion,
             )
             out[(unit, role.label)] = decided[role.label] = row
 
@@ -1673,8 +1881,123 @@ def build_review(
         index = session_index(unit)
         return (natural_key(unit[0]), natural_key(unit[1]), index or 0, natural_key(unit[2]))
 
+    if check_same_visit:
+        _flag_same_visit(out, units, records, parsed)
     rows = [out[(unit, role.label)] for unit in sorted(units, key=order_key) for role in parsed]
-    return Review(parsed, order, rows, planes, set_aside)
+    return Review(parsed, [*DEFAULT_RULE_ORDER, *order], rows, planes, set_aside, order)
+
+
+def _suggest(candidates: list[_Candidate], context: _RuleContext) -> tuple[_Candidate | None, str]:
+    """The candidate :data:`SUGGESTION_ORDER` would take, and why; never applied by itself."""
+    remaining = list(candidates)
+    reasons: list[str] = []
+    extents = {id(c): c.facts["coverage_mm"] for c in remaining}
+    if all(extents.values()):
+        widest = max(cast("float", v) for v in extents.values())
+        full = [c for c in remaining if extents[id(c)] >= FULL_COVERAGE_SHARE * widest]
+        short = [c for c in remaining if c not in full]
+        if short:
+            remaining = full
+            reasons.append(
+                f"covers at least {FULL_COVERAGE_SHARE:.0%} of the widest {widest:.0f} mm; "
+                + ", ".join(
+                    f"{series_name(c.facts)} covers {extents[id(c)]:.0f} mm "
+                    f"({extents[id(c)] / widest:.0%})"
+                    for c in short
+                )
+            )
+    for rule in SUGGESTION_ORDER:
+        if len(remaining) < 2:
+            break
+        outcome = _apply_rule(rule, remaining, context)
+        remaining = outcome.kept
+        if outcome.sentence:
+            reasons.append(outcome.sentence)
+    if len(remaining) != 1:
+        return None, ""
+    return remaining[0], "; ".join(reasons)
+
+
+def _unit_dates(
+    units: Mapping[Unit, list[int]], records: Sequence[Mapping[str, object]]
+) -> dict[Unit, str]:
+    """Per subject-session: its date, ``undated-study`` (a DICOM study without one), or ""."""
+    out: dict[Unit, str] = {}
+    for unit, positions in units.items():
+        if not positions:
+            continue
+        first = records[positions[0]]
+        date = str(first.get("session_date", "") or "")
+        keyed_by_study = (
+            str(first.get("input_kind", "")) == "dicom"
+            and bool(str(first.get("study_uid", "")))
+            and unit[2] == str(first.get("study_uid", ""))
+        )
+        out[unit] = date or ("undated-study" if keyed_by_study else "")
+    return out
+
+
+def _flag_same_visit(
+    out: dict[tuple[Unit, str], ReviewRow],
+    units: Mapping[Unit, list[int]],
+    records: Sequence[Mapping[str, object]],
+    roles: Sequence[ReviewRole],
+) -> None:
+    """Rows of sessions that may be one visit: compare them, do not count them twice.
+
+    The index groups DICOM series by patient and study date, so studies of one
+    date are one session, except when it keeps them apart (their descriptions
+    name different timepoints, other scanners) or when there is no date (each
+    StudyInstanceUID is then a session of its own). A partial study next to the
+    full one of the same day would then never be compared with it. Where two
+    or more such sessions of a subject have candidates for a role, each of
+    those rows names the others' candidates and becomes ``needs_decision``:
+    keep one (exclude the other session) or keep both (separate timepoints).
+    A pick becomes the suggestion.
+    """
+    dates = _unit_dates(units, records)
+    groups: dict[tuple[str, str, str], list[Unit]] = {}
+    for unit, date in dates.items():
+        if date:
+            groups.setdefault((unit[0], unit[1], date), []).append(unit)
+    for (_, _, date), members in groups.items():
+        if len(members) < 2:
+            continue
+        for role in roles:
+            rows = {
+                unit: out[(unit, role.label)]
+                for unit in members
+                if (unit, role.label) in out and out[(unit, role.label)].candidates
+            }
+            if len(rows) < 2:
+                continue
+            for unit, row in rows.items():
+                others = [
+                    f"session {other[2]}: "
+                    + "; ".join(describe_series(c) for c in rows[other].candidates[:_MAX_LABELLED])
+                    for other in rows
+                    if other != unit
+                ]
+                why = (
+                    f"the index kept {len(rows)} studies of this subject on {date} as separate "
+                    "sessions"
+                    if date != "undated-study"
+                    else f"{len(rows)} studies of this subject have no date, so the index keeps "
+                    "each as its own session and cannot tell whether they are one visit"
+                )
+                row.same_visit = others
+                note = (
+                    f"same_visit?: {why}; the other session(s) also have {role.label} candidates "
+                    f"({' | '.join(others)}). One visit split into studies (keep the series of one "
+                    "session, exclude the other) or separate timepoints (keep both)?"
+                )
+                if row.status in {"ok", "only_derived"} and row.chosen is not None:
+                    row.suggested = row.chosen
+                    row.suggestion = "the pick of this session, if the sessions are separate visits"
+                    row.tied = [int(row.chosen["manifest_row"])]
+                    row.chosen = None
+                    row.status = "needs_decision"
+                row.reason = f"{row.reason}; {note}"
 
 
 #: Display order: rows needing action first, then the flagged, then the rest.
@@ -1706,8 +2029,10 @@ def review_frame(review: Review) -> pd.DataFrame:
     records: list[dict[str, object]] = []
     for row in action_order(review.rows):
         chosen = row.chosen or {}
+        suggested = row.suggested or {}
         records.append(
             {
+                "draft_status": DRAFT_STATUS,
                 "collection": row.unit[0],
                 "subject_id": row.unit[1],
                 "session_id": row.unit[2],
@@ -1721,6 +2046,11 @@ def review_frame(review: Review) -> pd.DataFrame:
                 "chosen_series_uid": chosen.get("series_uid", ""),
                 "n_candidates": len(row.candidates),
                 "reason": row.reason,
+                "suggested_series_number": suggested.get("series_number", ""),
+                "suggestion": (
+                    f"{series_name(suggested)}: {row.suggestion}" if row.suggested else ""
+                ),
+                "candidates": " | ".join(describe_series(c) for c in row.candidates),
                 "alternatives": " | ".join(describe_series(a) for a in row.alternatives()),
             }
         )
@@ -1758,12 +2088,17 @@ def selection_stem(manifest: Path) -> str:
 
 def review_stem(path: Path) -> tuple[Path, str]:
     """The folder and ``<name>`` of a review, given any of its files."""
-    for suffix in ("_review.csv", "_review.html", "_review.json"):
+    for suffix in (*DRAFT_SUFFIXES.values(), *LEGACY_REVIEW_SUFFIXES):
         if path.name.endswith(suffix):
             return path.parent, path.name.removesuffix(suffix)
     raise ValueError(
-        f"{path} is not a review_selection output: pass the <name>_review.csv it returned"
+        f"{path} is not a review_selection output: pass the <name>_review_DRAFT.csv it returned"
     )
+
+
+def review_paths(folder: Path, stem: str) -> dict[str, Path]:
+    """The draft review files of *stem*: ``csv``, ``html`` and ``json``."""
+    return {kind: folder / f"{stem}{suffix}" for kind, suffix in DRAFT_SUFFIXES.items()}
 
 
 #: Criteria that decide which subject-sessions a selection is about (not which
@@ -1846,14 +2181,17 @@ def run_review(
     *,
     prefer: Sequence[str] | None = None,
     output_dir: Path | None = None,
+    check_same_visit: bool = True,
 ) -> tuple[Review, ReviewFiles, dict[str, Any]]:
-    """Review a ``select_series`` manifest and write the CSV, HTML and record.
+    """Review a ``select_series`` manifest and write the DRAFT CSV, HTML and record.
 
     Args:
         manifest_path: The ``<name>_series.csv`` of ``select_series``.
         roles: The roll-out's inputs.
-        prefer: Rule order (default :data:`DEFAULT_RULE_ORDER`).
+        prefer: Quality preferences that decide, in order (default: none; rows
+            with alternatives stay ``needs_decision`` with a suggestion).
         output_dir: Folder for the files (default: next to the manifest).
+        check_same_visit: Flag sessions of one subject that may be one visit.
 
     Returns:
         ``(review, files, record)``.
@@ -1886,6 +2224,7 @@ def run_review(
         scope=scope,
         index_frame=index_frame,
         pixel_hints=_hints_by_unit(index_path, index_frame),
+        check_same_visit=check_same_visit,
     )
     index_info = _hashed(index_path)
     if index_at_selection and index_info["sha256"] and index_info["sha256"] != index_at_selection:
@@ -1904,17 +2243,25 @@ def run_review(
         stem,
         REVIEW_SUFFIXES,
         what=f"review of selection '{stem}'",
-        current=f"{stem}_review.csv next to this archive folder is the current review",
+        current=f"{stem}{DRAFT_SUFFIXES['csv']} next to this archive folder is the current review",
     )
     table = review_frame(review)
-    csv_path = out_dir / f"{stem}_review.csv"
+    paths = review_paths(out_dir, stem)
+    csv_path = paths["csv"]
     table.to_csv(csv_path, index=False)
     record: dict[str, Any] = {
-        "kind": "medmcp-cohort review_selection",
+        "kind": REVIEW_KIND,
+        "status": "DRAFT - not confirmed. This review describes the candidates; the final "
+        f"selection exists only after confirm_selection writes {stem}_confirmed.csv.",
+        "draft": True,
+        "confirmed": False,
         "created": datetime.now(tz=UTC).isoformat(timespec="seconds"),
         "rule_version": RULE_VERSION,
         "rule_order": review.rule_order,
+        "prefer": review.prefer,
+        "check_same_visit": check_same_visit,
         "rules": {name: RULES[name] for name in review.rule_order},
+        "suggestion_order": list(SUGGESTION_ORDER),
         "roles": [{"label": r.label, "given": r.given, "note": r.note} for r in review.roles],
         "manifest": _hashed(manifest),
         "criteria": _hashed(criteria_path if criteria_path.is_file() else None),
@@ -1936,9 +2283,9 @@ def run_review(
         "set_aside": [item.to_dict() for item in review.set_aside],
         "rows": [row.to_dict() for row in review.rows],
     }
-    record_path = out_dir / f"{stem}_review.json"
+    record_path = paths["json"]
     record_path.write_text(json.dumps(record, indent=1, default=str) + "\n", encoding="utf-8")
-    html_path = out_dir / f"{stem}_review.html"
+    html_path = paths["html"]
     html_path.write_text(render_html(review, record), encoding="utf-8")
     return review, ReviewFiles(csv_path, html_path, record_path, table, notice), record
 
@@ -1979,6 +2326,8 @@ ul { margin:0; padding-left:18px; }
 .reason { max-width:420px; }
 .small { color:var(--muted); font-size:12px; word-break:break-all; }
 .path { cursor:copy; }
+.draft { background:var(--nd-bg); color:var(--nd-fg); font-weight:700; padding:8px 12px;
+  border-radius:8px; margin:0 0 12px; }
 .path.copied::after { content:" copied"; color:var(--ok-fg); }
 """
 
@@ -2031,6 +2380,12 @@ def render_html(review: Review, record: Mapping[str, Any]) -> str:
             if row.chosen
             else ""
         )
+        suggestion = (
+            f"<div class='small'>suggestion: {esc(series_name(row.suggested))} "
+            f"({esc(row.suggestion)})</div>"
+            if row.suggested
+            else ""
+        )
         alternatives = "".join(
             f"<li>{esc(describe_series(a))}"
             + (" <em>(tied)</em>" if a["manifest_row"] in row.tied else "")
@@ -2044,7 +2399,7 @@ def render_html(review: Review, record: Mapping[str, Any]) -> str:
             + (f"<div class='small'>{esc(row.unit[0])}</div>" if row.unit[0] else "")
             + f"</td><td>{esc(row.unit[2])}</td><td>{esc(row.role)}</td>"
             f'<td><span class="pill {row.status}">{row.status}</span></td>'
-            f"<td>{chosen}</td><td class='reason'>{esc(row.reason)}</td>"
+            f"<td>{chosen}{suggestion}</td><td class='reason'>{esc(row.reason)}</td>"
             f"<td>{'<ul>' + alternatives + '</ul>' if alternatives else ''}</td></tr>"
         )
     roles = ", ".join(esc(r.label) for r in review.roles)
@@ -2054,8 +2409,11 @@ def render_html(review: Review, record: Mapping[str, Any]) -> str:
     return (
         "<!doctype html><html lang='en'><head><meta charset='utf-8'>"
         "<meta name='viewport' content='width=device-width, initial-scale=1'>"
-        f"<title>Series review</title><style>{_STYLE}</style></head><body>"
-        f"<h1>Series review: {roles}</h1>"
+        f"<title>DRAFT series review (not confirmed)</title><style>{_STYLE}</style></head><body>"
+        "<p class='draft'>DRAFT - NOT CONFIRMED. This page describes the candidates; nothing "
+        "here is the final selection until confirm_selection has written the confirmed "
+        "list.</p>"
+        f"<h1>DRAFT series review: {roles}</h1>"
         f"<p class='meta'>Manifest {esc(str(manifest.get('path', '')))} (sha256 "
         f"{esc(str(manifest.get('sha256', ''))[:16])}…), rules v{RULE_VERSION}: {rules}. "
         f"Created {esc(str(record.get('created', '')))}.</p>{notes}"
@@ -2074,8 +2432,9 @@ def render_html(review: Review, record: Mapping[str, Any]) -> str:
             else ""
         )
         + "<p class='meta'>Nothing is rolled out from this page. Confirm with "
-        "confirm_selection, giving an override for every needs_decision and "
-        "multiple_stations row. only_derived rows pass as they are, flagged.</p>"
+        "confirm_selection, giving an override (a series, 'suggested' or 'exclude') for "
+        "every needs_decision and multiple_stations row. only_derived rows pass as they "
+        "are, flagged.</p>"
         f"<script>{_SCRIPT}</script></body></html>\n"
     )
 
@@ -2145,7 +2504,7 @@ class UnresolvedRowsError(ValueError):
             f"not confirmed: {len(rows)} needs_decision / multiple_stations row(s) have no "
             "override. Give each an "
             "override {subject_id, session_id, role, series: <series number, UID or path> | "
-            "'exclude'}:\n" + "\n".join(lines) + more
+            "'suggested' | 'exclude'}:\n" + "\n".join(lines) + more
         )
 
 
@@ -2161,11 +2520,18 @@ def _matches_series(candidate: Mapping[str, Any], text: str) -> bool:
 
 def _review_record(review_path: Path) -> tuple[Path, str, dict[str, Any]]:
     folder, stem = review_stem(Path(review_path))
-    record_path = folder / f"{stem}_review.json"
+    record_path = review_paths(folder, stem)["json"]
+    legacy = folder / f"{stem}_review.json"
+    if not record_path.is_file() and legacy.is_file():
+        raise ValueError(
+            f"{legacy.name} was written by an earlier review_selection that picked series by "
+            "quality rules without asking; it cannot be confirmed. Run review_selection again "
+            "and show the new draft to the user."
+        )
     if not record_path.is_file():
         raise FileNotFoundError(f"{record_path} not found; re-run review_selection")
     record = cast("dict[str, Any]", json.loads(record_path.read_text(encoding="utf-8")))
-    if record.get("kind") != "medmcp-cohort review_selection":
+    if record.get("kind") != REVIEW_KIND:
         raise ValueError(f"{record_path} is not a review_selection record")
     return folder, stem, record
 
@@ -2290,17 +2656,21 @@ def confirm_review(
     *,
     note: str = "",
     user_reply: str = "",
+    take_suggestions: bool = False,
 ) -> Confirmation:
     """Apply overrides, refuse while a decision is open, write the confirmed manifest.
 
     Every call starts from the review as written: pass all overrides each time.
 
     Args:
-        review_path: The ``<name>_review.csv`` (or ``.json`` / ``.html``).
+        review_path: The ``<name>_review_DRAFT.csv`` (or ``.json`` / ``.html``).
         overrides: ``{subject_id, session_id?, role, series}``; ``series`` is a
-            path, series number or series UID of the session, or ``"exclude"``.
+            path, series number or series UID of the session, ``"suggested"``
+            (the row's suggestion) or ``"exclude"``.
             Without ``session_id`` the override must match one session, except
             ``exclude``, which then covers every session of the subject.
+        take_suggestions: Every open row without an override takes its
+            suggestion (only when the person said so); rows without one stay open.
         note: Free text recorded with the confirmation (who, why).
         user_reply: The person's reply to the review, verbatim (recorded; the
             tool checks it with :func:`check_user_reply` first).
@@ -2315,7 +2685,7 @@ def confirm_review(
             roles of a session got one series, or the review or manifest changed.
     """
     folder, stem, record = _review_record(Path(review_path))
-    csv_path = folder / f"{stem}_review.csv"
+    csv_path = review_paths(folder, stem)["csv"]
     recorded_csv = cast("dict[str, Any]", record.get("review_csv") or {})
     if not csv_path.is_file() or sha256_file(csv_path) != recorded_csv.get("sha256"):
         raise ValueError(
@@ -2369,7 +2739,17 @@ def confirm_review(
                 + (f"; sessions of this subject: {', '.join(sessions)}" if sessions else "")
             )
         exclude = override.series.lower() == "exclude"
-        if not exclude and len(targets) > 1:
+        suggested = override.series.lower() == "suggested"
+        if suggested:
+            open_rows = [i for i in targets if rows[i].suggested is not None]
+            if len(open_rows) != 1:
+                raise ValueError(
+                    f"override 'suggested' for {override.subject_id} {override.session_id} "
+                    f"{role.label} matches {len(open_rows)} review rows with a suggestion; "
+                    "add session_id, or name the series"
+                )
+            targets = open_rows
+        if not exclude and not suggested and len(targets) > 1:
             targets = [
                 i
                 for i in targets
@@ -2398,6 +2778,13 @@ def confirm_review(
             if exclude:
                 decisions[i] = {"action": "exclude"}
                 entry["action"] = "exclude"
+            elif suggested:
+                pick = cast("dict[str, Any]", row.suggested)
+                decisions[i] = {"action": "suggestion", "series": pick}
+                entry["action"] = "suggestion"
+                entry["chosen"] = {
+                    k: pick[k] for k in ("path", "series_uid", "series_number", "description")
+                }
             else:
                 pool = _session_series(rows, i, session_rows)
                 hits = [c for c in pool if _matches_series(c, override.series)]
@@ -2424,6 +2811,27 @@ def confirm_review(
                 )
             applied.append(entry)
 
+    if take_suggestions:
+        for i, row in enumerate(rows):
+            if row.status in UNRESOLVED and i not in decisions and row.suggested is not None:
+                decisions[i] = {"action": "suggestion", "series": row.suggested}
+                applied.append(
+                    {
+                        "collection": row.unit[0],
+                        "subject_id": row.unit[1],
+                        "session_id": row.unit[2],
+                        "role": row.role,
+                        "series": "suggested",
+                        "status_at_review": row.status,
+                        "applied_at": now,
+                        "action": "suggestion",
+                        "chosen": {
+                            k: row.suggested[k]
+                            for k in ("path", "series_uid", "series_number", "description")
+                        },
+                        "reason": row.suggestion,
+                    }
+                )
     unresolved = [
         row for i, row in enumerate(rows) if row.status in UNRESOLVED and i not in decisions
     ]
@@ -2435,9 +2843,16 @@ def confirm_review(
     for i, row in enumerate(rows):
         decision = decisions.get(i)
         if decision is None:
-            chosen, how = row.chosen, ("rules" if len(row.candidates) > 1 else "only candidate")
+            how = "only candidate"
+            if len(row.candidates) > 1:
+                how = (
+                    "preference" if any(st["rule"] in PREFERENCES for st in row.steps) else "rules"
+                )
+            chosen = row.chosen
         elif decision["action"] == "exclude":
             chosen, how = None, "excluded by override"
+        elif decision["action"] == "suggestion":
+            chosen, how = cast("dict[str, Any]", decision["series"]), "suggestion accepted"
         else:
             chosen, how = cast("dict[str, Any]", decision["series"]), "override"
         by_unit.setdefault(row.unit, {})[row.role] = (i, row, chosen, how)
@@ -2551,6 +2966,8 @@ def confirm_review(
         },
         "rule_version": record.get("rule_version"),
         "rule_order": record.get("rule_order"),
+        "prefer": record.get("prefer") or [],
+        "take_suggestions": take_suggestions,
         "rules": record.get("rules"),
         "roles": record["roles"],
         "role_labels": labels,
@@ -2569,7 +2986,14 @@ def confirm_review(
             "overrides_applied": len(applied),
             "decided_by": {
                 how: sum(d["decided_by"] == how for d in decision_log)
-                for how in ("rules", "only candidate", "override", "excluded by override")
+                for how in (
+                    "rules",
+                    "preference",
+                    "only candidate",
+                    "override",
+                    "suggestion accepted",
+                    "excluded by override",
+                )
             },
         },
     }

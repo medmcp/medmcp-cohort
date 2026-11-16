@@ -228,17 +228,17 @@ review_selection(manifest_path="<selection_path>", roles=["T1", "T1+contrast", "
   decision.
 - Do not put a review or a confirmation into a plan that also rolls the pipeline
   out: a selection task is "select → review → stop and show".
-- Show `review_table_markdown` and give `review_html_path`. Statuses:
-  `ok`; `only_derived` (only a reformat or processed copy exists, e.g. UPenn-GBM
-  CaPTk copies: say so and ask whether that is acceptable); `needs_decision` (a
-  tie, AP/PA or b0 + b1500 partners, a file name contradicting the header, a pick
-  whose contrast is unknown, a pick covering under 80 % of the widest
-  candidate, kernels to choose, a 3D series to reslice); `multiple_stations`
-  (C/T/L spine or body stations in one visit: not alternatives); `missing` (that
-  session drops out).
-- For every `needs_decision` and `multiple_stations` row, list the options and
-  ask the user to pick one series (number, UID or path) or `exclude`. Never
-  pick for them.
+- The review is a DRAFT: it describes each candidate (slices, thickness,
+  coverage, overlap, time gap, kernel) and decides alone only where nothing is
+  lost (localizers, a reformat next to its original, the requested plane or
+  kernel, identical copies). Statuses: `ok`; `only_derived` (ask whether a
+  reformat is acceptable); `needs_decision` (alternatives, with a suggestion;
+  same-day studies marked `same_visit?`); `multiple_stations` (different parts:
+  slabs, stations; not alternatives); `missing` (that session drops out).
+- Ask each row's question with its facts; never pick for the user. A rule the
+  user states ("the one with most images") goes back into the tool:
+  `review_selection(..., prefer=["most_slices"])` (names in `preferences`).
+  Never say a rule was applied unless the result's `prefer` shows it.
 - Name every subject-session that would drop out (`missing`, or only derived
   copies the user may refuse) with its reason, not only the count.
 - **Then stop and wait.** Never call `confirm_selection` in the same turn as
@@ -246,7 +246,10 @@ review_selection(manifest_path="<selection_path>", roles=["T1", "T1+contrast", "
   made seconds after the review.
 - After the user replies, confirm with ALL their overrides and their reply
   quoted verbatim in `user_reply`. Never write it yourself: "User approved",
-  "Automatic confirmation", "confirmed via chat on <date>" are refused.
+  "Automatic confirmation", "confirmed via chat on <date>" are refused. An
+  acceptance ("ok", "ja, passt so") is a reply: call `confirm_selection` now;
+  until it returns `confirmed_path` nothing is done. Override `series` may be
+  `"suggested"`; "take the suggestions" is `take_suggestions=True`.
 
 ```
 confirm_selection(review_path="<review_csv_path>",

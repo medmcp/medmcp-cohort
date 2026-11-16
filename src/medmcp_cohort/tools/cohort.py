@@ -84,6 +84,11 @@ def define_cohort(
     Returns:
         A :class:`DefineCohortResult` with the filtered cohort and the flow.
     """
+    from medmcp_cohort.engine.drafts import refuse_draft
+
+    # A DRAFT review is not a selection or a data table: refuse it with the
+    # confirm_selection call instead of reading it.
+    refuse_draft([anndata_path], what="define_cohort")
     # Imported here, not at module scope: this pulls in anndata/pandas, and
     # importing it eagerly makes every stack-discovery handshake pay the full cost.
     import json

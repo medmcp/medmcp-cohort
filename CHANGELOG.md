@@ -7,6 +7,34 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+
+- `review_selection` describes and decides alone only where nothing is lost
+  (localizers and masks, a reformat next to its original, the requested plane
+  or CT kernel, identical copies). Every other row with several candidates is
+  `needs_decision` with a facts line per candidate (slices, thickness, plane,
+  coverage along the slice normal, 3D overlap and time gap to the others,
+  kernel, derived flag, study and series) and a *suggestion* with its reason.
+  Quality preferences decide only when passed: `prefer=["most_slices"]` (new),
+  `full_coverage`, `prefer_3d`, `thinnest_slices`, `highest_inplane_resolution`,
+  `latest_series`, `earliest_series` (new). Rule version 4.
+- Parts of the body are found in 3D for any orientation (coverage boxes from
+  centre, extent along the normal and field of view): sagittal or coronal slabs
+  side by side are `multiple_stations`, not alternatives.
+- Same-day studies of one subject that the index keeps as separate sessions
+  (timepoint descriptions, other scanners, or no date at all) are compared:
+  their rows are `needs_decision` marked `same_visit?` (`check_same_visit=False`
+  once the user said they are separate visits).
+- The review is a DRAFT on disk: `<name>_review_DRAFT.csv/.json/.html`, a
+  `draft_status` column, `draft: true` / `confirmed: false` in the result with
+  the exact `confirm_selection` call as `next_step`. Only `confirm_selection`
+  writes the final list (confirmation record unchanged). Reviews written by
+  rule version 3 are refused at confirmation (review again).
+- `confirm_selection`: override `series: "suggested"` and `take_suggestions=True`.
+- `ingest_table`, `merge_biomarkers`, `define_cohort`, `export_cohort`,
+  `plan_batch` and `flow_diagram` refuse a draft review (also renamed copies,
+  recognised by content) and name the `confirm_selection` call.
+
 ### Added
 
 - Tool annotations for a stack-agnostic core: every tool declares

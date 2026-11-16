@@ -58,6 +58,11 @@ def export_cohort(
     Returns:
         An :class:`ExportResult`.
     """
+    from medmcp_cohort.engine.drafts import refuse_draft
+
+    # A DRAFT review is not a selection or a data table: refuse it with the
+    # confirm_selection call instead of reading it.
+    refuse_draft([cohort_path, scans_dir], what="export_cohort")
     # Imported here, not at module scope: this pulls in anndata/pandas, and
     # importing it eagerly makes every stack-discovery handshake pay the full cost.
     from medmcp_cohort.engine import export_cohort as _export_cohort

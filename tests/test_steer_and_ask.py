@@ -103,7 +103,7 @@ def test_exclude_derived_removing_the_only_candidate_is_asked_and_named(tmp_path
 
     reviewed = review_selection(Path(selected["selection_path"]), ["T2"])
     assert reviewed["confirmed"] is False
-    assert "Nothing is confirmed yet." in reviewed["summary"]
+    assert "Nothing is confirmed yet" in reviewed["summary"]
     assert reviewed["next_step"].startswith("NOT confirmed yet")
     table = pd.read_csv(reviewed["review_csv_path"], dtype=str, keep_default_na=False)
     p04 = table[table["subject_id"] == "P04"].iloc[0]
