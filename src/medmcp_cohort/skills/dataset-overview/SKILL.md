@@ -365,8 +365,9 @@ flow_diagram(sources=[{"kind": "selection", "path": "<criteria_path of select_se
 
 ## Gotchas
 
-- Sessions are study dates for DICOM and `ses-*` labels (or timepoint folders)
-  for BIDS/NIfTI. A subject without any date whose labels name a time
+- Sessions are exams for DICOM (a study; copies, fragments and one exam split
+  into studies count once, `study_relation` says which; `visit_id` groups the
+  exams of one day) and `ses-*` labels (or timepoint folders) for BIDS/NIfTI. A subject without any date whose labels name a time
   (`week-012`, `day-30`, `month-06` / `M06`, `baseline` / `followup1`,
   `pre` / `post`) is ordered by it; units give day offsets (week = 7, month = 30.44, year = 365.25
   days; `days_basis` says `label_weeks` ...), order-only labels give none. De-identified dates are usually shifted but consistent, so
@@ -407,6 +408,7 @@ flow_diagram(sources=[{"kind": "selection", "path": "<criteria_path of select_se
 - After selecting, hand `selection_path` (the manifest CSV) to a one-input
   pipeline, or `confirmed_path` of `confirm_selection` to a multi-input one; do
   not copy or loop over files by shell.
-- Sessions are PatientID + study date for DICOM, not StudyInstanceUID: one visit
-  is often spread over several studies (UPenn-GBM: 158 study UIDs for 30
-  sessions).
+- A DICOM session is an exam, not a raw StudyInstanceUID: a study stored twice,
+  a one-image fragment and one exam split into studies (UPenn-GBM) count once;
+  an abdomen CT and a chest CT on one day are two sessions with one `visit_id`.
+  When summarize_dataset gives a same-day note, say it with the session count.

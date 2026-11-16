@@ -85,9 +85,12 @@ per-criterion flow, which `flow_diagram` reads, and the index's SHA-256);
 place of the index path. `.medmcp/` and other hidden folders are never indexed.
 
 **Columns of `series_index.csv`** (stable names): `dataset`, `collection`, `subject_id`,
-`session_id`, `session_date`, `session_index`, `days_since_first_session`,
+`session_id` (one exam: a DICOM study with its copies and fragments, or a BIDS / folder
+session), `session_date`, `session_index`, `days_since_first_session`,
 `days_basis` (`date`, or `label_weeks` / `label_days` / `label_months` / `label_years` when the days
-come from a session label such as `week-012` rather than from dates; empty without days), `study_uid`, `study_description`, `series_uid`, `series_number`, `acquisition_time` (`HH:MM:SS`), `path`, `input_kind`
+come from a session label such as `week-012` rather than from dates; empty without days), `visit_id`
+(the day for DICOM exams sharing one, else the session), `study_relation`, `related_study_uid`
+(see *Several studies on one date*), `study_uid`, `study_description`, `series_uid`, `series_number`, `acquisition_time` (`HH:MM:SS`), `path`, `input_kind`
 (dicom\|nifti\|bids\|metaimage\|nrrd), `modality`, `body_part`, `series_description`, `sequence`,
 `sequence_evidence`, `sequence_confidence` (high\|medium\|low), `contrast`
 (yes\|no\|unknown), `contrast_evidence`, `plane`
@@ -100,7 +103,15 @@ then the raw header fields `check_dataset` compares — `bids_suffix`, `name_tex
 non-BIDS NIfTI), `protocol_name`, `scanning_sequence`, `contrast_agent` (empty when the tag is absent,
 `(empty)` when present but blank), `header_patient_id`, `matrix`, `plane_nearest`, `n_orientations`,
 `instance_gaps`, `slice_spacing_spread_mm`, `center_mm` (stack centre `x;y;z` in mm), `extent_mm`
-(through-plane coverage: span of the slice positions plus one slice), `header_issues`
+(through-plane coverage: span of the slice positions plus one slice), `z_min_mm` / `z_max_mm`
+(head-foot range of the stack's corners in patient space, + = head; DICOM and NIfTI agree),
+`z_coverage_share` (that range over the widest of its exam and modality: 0.24 for lung bases
+in an abdominal CT), `kernel` (CT ConvolutionKernel), `b_values` (diffusion shells, `0;1400`,
+b-values within 50 s/mm² are one shell; from DiffusionBValue, the GE / Siemens / Philips
+private tag under its creator, or a `.bval` file; empty for ADC maps), `n_b_values`,
+`max_b_value`, `images_per_position` (2 for b0 and b1400 in one series; volumes of a 4D
+NIfTI), `diffusion_role` (`acquired`, `trace`, `computed`, `ADC`, `map`), the BIDS entities
+`run`, `acq`, `ses` and all of them as `bids_entities` (`ses-01_acq-mp2rage_run-01`), `header_issues`
 (NIfTI vs sidecar, qform vs sform) — and `problems`.
 
 **Keys of `dataset_summary.json`** (stable; `schema_version` is bumped when they
@@ -112,7 +123,8 @@ change):
 | `dataset`, `dataset_dir`, `index_path`, `summary_path`, `problems_path` | Name (BIDS `Name` or folder name) and absolute paths (`problems_path` is null without problems). |
 | `newest_mtime`, `n_files_seen` | Newest modification time found in the folder (UTC) and files visited. |
 | `engine`, `fingerprint` | Hash of the indexing code, and `{n_files, newest_mtime}` of the folder (dot folders and the index's own folder skipped). Every tool that reads the index compares both. A stale index (other rules, files added, removed or changed) is rebuilt in the same call when the folder holds at most 20,000 files (`MEDMCP_COHORT_AUTO_REINDEX_MAX_FILES`, 0 turns it off; the result's `notice` says so); a larger one is refused with the `index_dataset` call that rebuilds it. Either way the old index and every summary, check, selection, review and confirmation made against it move to `<index folder>/archive/<UTC time>_<what>/` (with `ARCHIVED.txt`); an archived summary carries `stale: true` and an "OUT OF DATE" `note`, an archived confirmation loses the core's roll-out marker. |
-| `n_subjects`, `n_sessions`, `n_series` | Counts; a session is a subject's study date (DICOM) or session label (BIDS/NIfTI). |
+| `n_subjects`, `n_sessions`, `n_series` | Counts; a session is one exam: a DICOM study (with its copies and fragments, or the studies one exam was split into) or a session label (BIDS/NIfTI). |
+| `same_day_studies` | DICOM studies sharing a patient and day: `{n_days, n_separate_exams, n_same_exam, n_copies, n_fragments, note}`; `note` is one plain sentence (empty when no day holds two studies). |
 | `sessions_per_subject` | `{min, median, max}`. |
 | `n_subjects_with_2plus_sessions` | Subjects with follow-up. |
 | `input_kinds`, `modalities`, `sequences`, `planes`, `contrast` | `{value: n_series}` each. |
@@ -127,7 +139,9 @@ change):
 | `n_series_with_problems`, `n_problems`, `problems`, `problem_examples` | Series with a note; dataset-level problems in total, per kind, and up to three example paths per kind. |
 | `description` | One line for the MedMCP core to quote: subjects, sessions and series, the most frequent modalities and sequences, tables and unopened archives; never a folder, file or patient name; header labels that are not plain words count as `other`; at most 400 characters. |
 
-`schema_version` is 7: version 7 added `engine` and `fingerprint` (an index without
+`schema_version` is 8: version 8 made a DICOM session one exam and added `visit_id`,
+`study_relation`, `related_study_uid`, the coverage, kernel, b-value and BIDS entity
+columns and the sequences `T1map`, `MP2RAGE_INV1` and `MP2RAGE_INV2`; version 7 added `engine` and `fingerprint` (an index without
 them is stale); version 2 added `collection`, `object_kind` and the plane
 value `mixed`; version 3 added the raw header fields for `check_dataset`; version
 4 added `acquisition_time` and `extent_mm`, version 5 `study_description` and
@@ -172,10 +186,8 @@ when no study lies in two) are tried too. The rows get a `shared PatientID`
 note naming the key, never the values, and `check_dataset` reports
 `shared_patient_id`. One person exported twice (same name and birth date) stays
 one subject; a real id differing only in sex stays one subject too
-(`sex_differs`). A visit is a study date (else the StudyInstanceUID);
-same-date studies stay one visit unless their descriptions name different
-timepoints with non-interleaving scan times, or their MR series come from
-scanners of different manufacturers. The date is the first usable of
+(`sex_differs`). A session is an exam (see *Several studies on one date*),
+and `visit_id` the study date that groups the exams of one day. The date is the first usable of
 StudyDate, AcquisitionDate, AcquisitionDateTime, SeriesDate and ContentDate:
 the acquisition dates come before SeriesDate because a derived series is dated
 when it was made, and ContentDate (secondary captures, post-processing
@@ -405,11 +417,11 @@ Rules and tolerances:
   TE beyond ±max(3 ms, 30 %) of the group median, or matrix / field strength
   different from the group's most frequent value. When more than 20 % of a group
   differs, a `protocol_notes` sentence describes the drift instead.
-- **Same-date studies** — `same_date_studies_merged`: a DICOM session holds
-  several StudyInstanceUIDs, and two of them have different StudyDescriptions
-  and image-series scan times that do not interleave (separate exams on one
-  date, e.g. C- and L-spine, or routine and spectroscopy). `same_date_studies_kept_apart`:
-  studies the index split into separate sessions (see *Sessions and dates*).
+- **Same-date studies** — `same_date_studies_kept_apart` (info): separate exams
+  of one day that the index made separate sessions (see *Several studies on one
+  date*). `same_date_studies_merged`: a session still holds studies with
+  different StudyDescriptions and scan times that do not interleave (only an
+  index of older rules, or a copy whose description differs).
 - **Invalid session date** — a session label shaped like a date that is not one
   (`ses-20181404`); the session has no date.
 - **Shared PatientID** — one finding per PatientID the index split because its
@@ -477,17 +489,23 @@ How the labels are derived:
   does not exist (`ses-20181404`) is noted and left undated, never read as
   another date. Intervals are pandas date differences between
   consecutive sessions; sessions without a date are left out and listed.
-- **Several studies on one date (DICOM)** — a session is patient + study date,
-  so every StudyInstanceUID of that date is one session (UPENN-GBM stores one
-  visit as up to 8 studies; a spine exam may be split into C/T/L studies). Two
-  studies of one date are kept apart only when both StudyDescriptions name a
-  treatment timepoint and these differ (`Preop` vs `Intraop`, `baseline` vs
-  `follow-up`, pre/post treatment) and the scan times of their original image
-  series do not interleave (masks and derived series, made later, are
-  ignored). They become sessions `<date>_<StudyDescription>` (ReMIND:
-  `1982-12-25_Preop`, `1982-12-25_Intraop`), ordered by time, with the same
-  `session_date`. Merged studies that look separate are reported by
-  `check_dataset` (`same_date_studies_merged`).
+- **Several studies on one date (DICOM)** — a session is one exam, so each
+  study is its own session, except: a **copy** (every image series also in
+  another study of that day with the same description, number, slice count,
+  time, scanner and position: ACRIN 300 stored twice) and a **fragment** (at
+  most 3 images beside a study with ten times as many: CPTAC C3L-03622) join
+  the study they belong to; studies with only reports or segmentations join
+  the exam; and studies with one StudyDescription or interleaving scan times
+  are **one exam** split into several studies (UPENN-GBM). Studies with
+  different descriptions and scan times that do not interleave (an abdomen CT
+  and a chest CT, CPTAC C3L-03743; ReMIND `Preop` and `Intraop`; head and
+  C-spine), or MR series from scanners of different makers, are **separate
+  exams**: sessions `<date>_<StudyDescription>`, ordered by time, with the
+  same `session_date`. `study_relation` says `separate exam`, `same exam`,
+  `copy` or `fragment` (empty for a study alone on its day),
+  `related_study_uid` names the study a copy or fragment belongs to, and
+  `visit_id` keeps the date grouping (count visits by it). Masks and derived
+  series, made later, are left out of the scan times.
 - **Nested NIfTI folders** — below a subject- or session-like folder, a
   processing folder (`segmentation`, `registered`, `skull_strip`, `atlas`,
   `processed`, `masks`, `labels`, `results` ...) holds processed copies: they

@@ -38,6 +38,9 @@ SequenceName = Literal[
     "bold",
     "fieldmap",
     "angio",
+    "T1map",
+    "MP2RAGE_INV1",
+    "MP2RAGE_INV2",
     "localizer",
     "calibration",
     "segmentation",
@@ -71,10 +74,14 @@ class IndexDatasetResult(SelectionState):
             means the index is stale.
         n_files_seen: Files visited.
         n_subjects: Distinct subjects.
-        n_sessions: Distinct subject-sessions (timepoints, visits).
+        n_sessions: Distinct subject-sessions: exams (a DICOM study, merged with
+            its copies and fragments) or BIDS / folder sessions.
         n_series: Series (DICOM series or NIfTI images).
         sessions_per_subject: Minimum, median and maximum sessions per subject.
         n_subjects_with_2plus_sessions: Subjects with follow-up sessions.
+        same_day_studies: DICOM studies sharing a patient and day: ``n_days``,
+            ``n_separate_exams``, ``n_same_exam``, ``n_copies``, ``n_fragments``
+            and a plain ``note`` ('' when no day holds two studies).
         input_kinds: Series per input kind (dicom, nifti, bids).
         modalities: Series per modality.
         sequences: Series per sequence label.
@@ -132,6 +139,7 @@ class IndexDatasetResult(SelectionState):
     n_series: int
     sessions_per_subject: dict[str, int | float]
     n_subjects_with_2plus_sessions: int
+    same_day_studies: dict[str, int | str]
     input_kinds: dict[str, int]
     modalities: dict[str, int]
     sequences: dict[str, int]
@@ -301,7 +309,13 @@ def index_dataset(
             "counts, contrast counts and date_coverage. Say 'unknown' for unknown values "
             "(n_unknown_sequence, n_unknown_plane, n_unknown_contrast) and mention "
             "n_low_confidence_sequence and any problems; never fill gaps yourself.\n"
-            "Do NOT list folders, read headers or write a script: the table is "
+            + (
+                f"SAME-DAY STUDIES — say this with the session count: "
+                f"{summary['same_day_studies']['note']}\n"
+                if summary.get("same_day_studies", {}).get("note")
+                else ""
+            )
+            + "Do NOT list folders, read headers or write a script: the table is "
             "index_path.\n"
             "'tables' lists clinical tables found in the folder; dates, intervals and "
             "scores may be in them (medmcp-stats describe_table reads them).\n"
@@ -347,7 +361,11 @@ class SummarizeDatasetResult(SelectionState):
             holds several (empty for a single-branch folder).
         collections_note: What the figures cover when there are collections.
         n_subjects: Distinct subjects.
-        n_sessions: Distinct subject-sessions (timepoints, visits).
+        n_sessions: Distinct subject-sessions: exams (a DICOM study, merged with
+            its copies and fragments) or BIDS / folder sessions.
+        n_visits: Distinct subject-visits: DICOM exams of one day count once.
+        same_day_studies: DICOM studies sharing a patient and day, as in the
+            index summary, with a plain ``note``.
         n_series: Series in the index.
         sessions_per_subject: How many subjects have 1, 2, 3 ... sessions.
         n_subjects_with_2plus_sessions: Subjects with at least two sessions.
@@ -425,6 +443,8 @@ class SummarizeDatasetResult(SelectionState):
     collections_note: str
     n_subjects: int
     n_sessions: int
+    n_visits: int
+    same_day_studies: dict[str, int | str]
     n_series: int
     sessions_per_subject: dict[str, int]
     n_subjects_with_2plus_sessions: int
@@ -620,7 +640,13 @@ def summarize_dataset(
             else ""
         )
         + f"DATES — say this with any statement about dates or intervals: {dates_note}\n"
-        "Report n_subjects, n_sessions and sessions_per_subject. Quote statistics exactly "
+        + (
+            "SAME-DAY STUDIES — say this with n_sessions (and give n_visits, the days): "
+            f"{facts['same_day_studies']['note']}\n"
+            if facts["same_day_studies"]["note"]
+            else ""
+        )
+        + "Report n_subjects, n_sessions and sessions_per_subject. Quote statistics exactly "
         "as returned, in days: interval_days_first_to_second (first to second session) "
         "and interval_days_all_consecutive (all pairs of consecutive sessions); name which "
         "one you quote. Do NOT compute, average or convert anything yourself.\n"
@@ -717,6 +743,12 @@ class SeriesCriteria(TypedDict, total=False):
         session_index: Keep these sessions per subject; 1 is the first session.
         subjects: Keep only these subject ids.
         collection: Keep only this collection, when the folder holds several.
+        run: Keep BIDS images with these ``run-`` labels, e.g. ``["01"]``
+            ("take run-01"); leading zeros are ignored.
+        acq: Keep BIDS images with these ``acq-`` labels, e.g. ``["mp2rage"]``.
+        min_b_value: Keep diffusion series holding a b-value of at least this
+            (s/mm²), e.g. ``800`` for high-b DWI: a series with b0 and b1400
+            images in one series is kept (see ``b_values`` in the index).
         require_in_session: Keep only series from sessions that hold ALL of
             these, e.g. ``["T1+contrast", "FLAIR"]`` (``+contrast`` /
             ``-contrast`` after the sequence). An inner list holds alternatives,
@@ -751,6 +783,9 @@ class SeriesCriteria(TypedDict, total=False):
     session_index: list[int]
     subjects: list[str]
     collection: str
+    run: list[str]
+    acq: list[str]
+    min_b_value: float
     require_in_session: list[str | list[str]]
     require_in_visits: list[VisitRequirement]
     include_localizers: bool
@@ -1200,12 +1235,16 @@ def query_index(
         where: ``{field: value or [alternatives]}``, all fields must hold.
             ``series_description``, ``study_description``, ``path`` and
             ``image_type`` match a case-insensitive substring or ``re:<regex>``;
-            other fields (``sequence``, ``contrast``, ``plane``, ``modality``,
-            ``manufacturer``, ``model``, ``field_strength_t``, ``is_derived``,
-            ``session_id``, ``session_date``, ``subject_id`` ...) match exactly,
-            ignoring case.
+            ``kernel`` and ``bids_entities`` too; other fields (``sequence``,
+            ``contrast``, ``plane``, ``modality``, ``manufacturer``, ``model``,
+            ``field_strength_t``, ``is_derived``, ``session_id``, ``visit_id``,
+            ``study_relation``, ``session_date``, ``subject_id``, ``b_values``,
+            ``n_b_values``, ``max_b_value``, ``images_per_position``,
+            ``diffusion_role``, ``run``, ``acq``, ``ses`` ...) match exactly,
+            ignoring case (``run``/``ses`` also ignore leading zeros).
         group_by: Optional; up to four fields, e.g. ``["study_description"]``,
-            ``["sequence", "plane"]`` or ``["session_date"]``. Dates and times
+            ``["sequence", "plane"]``, ``["session_date"]`` or, for which
+            diffusion series hold which b-values, ``["sequence", "b_values"]``. Dates and times
             are ``session_date`` (``acquisition_date`` / ``study_date`` are read
             as it) and ``acquisition_time``.
         collection: Optional; restrict to one collection.

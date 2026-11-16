@@ -20,6 +20,7 @@ to ``low`` and the evidence says why.
 from __future__ import annotations
 
 import re
+from collections.abc import Mapping
 from dataclasses import dataclass
 from typing import Final, Literal
 
@@ -42,6 +43,9 @@ SEQUENCE_LABELS: Final[tuple[str, ...]] = (
     "bold",
     "fieldmap",
     "angio",
+    "T1map",
+    "MP2RAGE_INV1",
+    "MP2RAGE_INV2",
     "localizer",
     "calibration",
     "segmentation",
@@ -69,6 +73,9 @@ MR_LABELS: Final[frozenset[str]] = frozenset(
         "bold",
         "fieldmap",
         "angio",
+        "T1map",
+        "MP2RAGE_INV1",
+        "MP2RAGE_INV2",
     }
 )
 
@@ -99,8 +106,10 @@ _BIDS_SUFFIX: Final[dict[str, str]] = {
     "magnitude1": "fieldmap",
     "magnitude2": "fieldmap",
     "epi": "fieldmap",
+    # MP2RAGE: the uniform image (UNIT1) is the T1-weighted image; the inversion
+    # images (``inv-1``/``inv-2`` with suffix ``MP2RAGE``) and the T1 map are not.
     "unit1": "T1",
-    "mp2rage": "T1",
+    "t1map": "T1map",
     "inplanet1": "T1",
     "inplanet2": "T2",
     "pet": "PET",
@@ -109,6 +118,29 @@ _BIDS_SUFFIX: Final[dict[str, str]] = {
     "probseg": "segmentation",
     "mask": "segmentation",
 }
+
+#: BIDS quantitative-map suffixes other than ``T1map``: computed maps, not a
+#: weighted image (``T2map`` would otherwise read as a T2 by its name).
+_BIDS_MAPS: Final = frozenset(
+    {
+        "r1map",
+        "t2map",
+        "r2map",
+        "t2starmap",
+        "r2starmap",
+        "pdmap",
+        "m0map",
+        "s0map",
+        "mtrmap",
+        "mtsat",
+        "mwfmap",
+        "mtvmap",
+        "chimap",
+        "tb1map",
+        "rb1map",
+        "pdt2",
+    }
+)
 
 _NON_MR_MODALITY: Final[dict[str, str]] = {
     "CT": "CT",
@@ -444,6 +476,104 @@ def _bare_ir_label(text: str, params: AcquisitionParams) -> SequenceLabel | None
     )
 
 
+_MP2RAGE = _tok(r"mp ?2 ?rage|mp2rage\w*")
+_MP2RAGE_INV = re.compile(r"(?<![a-z0-9])inv ?([12])(?![0-9])")
+_MP2RAGE_UNI = _tok(r"uni(?: ?images?| ?den)?|unit1")
+_MP2RAGE_T1_IMAGES = _tok(r"t1 ?images?")
+_T1_MAP = _tok(r"t1 ?maps?|t1 ?mapping")
+
+
+def _mp2rage_label(text: str) -> SequenceLabel | None:
+    """Label the images of an MP2RAGE series from their name, or None.
+
+    An MP2RAGE acquisition gives two inversion images (``INV1``, ``INV2``), the
+    uniform image (``UNI``, the T1-weighted image) and a quantitative T1 map
+    (``T1_Images`` / ``T1map``). Only the uniform image counts as a T1. A T1 map
+    is a map whatever sequence made it.
+    """
+    t1_map = _T1_MAP.search(text)
+    if t1_map is not None:
+        return SequenceLabel("T1map", f"'{t1_map.group(0)}' (quantitative T1 map)", "high")
+    if _MP2RAGE.search(text) is None:
+        return None
+    inversion = _MP2RAGE_INV.search(text)
+    if inversion is not None:
+        return SequenceLabel(
+            f"MP2RAGE_INV{inversion.group(1)}",
+            f"'{inversion.group(0)}' in an MP2RAGE name (inversion image, not the T1-weighted "
+            "image)",
+            "high",
+        )
+    if (uniform := _MP2RAGE_UNI.search(text)) is not None:
+        return SequenceLabel(
+            "T1", f"'{uniform.group(0)}' in an MP2RAGE name (uniform T1-weighted image)", "high"
+        )
+    if (images := _MP2RAGE_T1_IMAGES.search(text)) is not None:
+        return SequenceLabel(
+            "T1map", f"'{images.group(0)}' in an MP2RAGE name (quantitative T1 map)", "high"
+        )
+    return None
+
+
+#: Names of gradient-echo sequences (vendor terms included).
+_GRADIENT_NAME = _tok(
+    r"gre|fgre|grass|spgr|ffe|t[12] ?ffe|fl ?[23]d\w*|flash|gradient ?echo|medic|merge|hemo"
+)
+#: Names of spin-echo sequences; such a name overrules a stray ``GR`` header value.
+_SPIN_ECHO_NAME = _tok(r"tse|fse|frfse|se|haste|ssfse|space|spc|cube|vista|blade|propeller")
+#: A gradient echo with an echo time at least this long (ms) is T2*-weighted.
+_T2STAR_MIN_TE_MS: Final = 10.0
+
+
+def gradient_echo_evidence(texts: list[tuple[str, str]], params: AcquisitionParams) -> str:
+    """Why a series is a gradient echo (ScanningSequence ``GR``, a GRE name), or ''.
+
+    A spin-echo word in a name (``TSE``, ``FSE``) wins over a header ``GR``: some
+    vendors write ``GR`` on derived displays of a spin-echo series.
+    """
+    names = " ".join(normalise(raw) for _, raw in texts)
+    if _SPIN_ECHO_NAME.search(names) is not None:
+        return ""
+    scanning = {part.strip() for part in params.scanning_sequence.upper().split("\\")}
+    if "GR" in scanning and not scanning & {"SE", "IR", "EP"}:
+        return f"ScanningSequence {params.scanning_sequence}"
+    match = _GRADIENT_NAME.search(names)
+    if match is not None:
+        return f"'{match.group(0)}' in the name"
+    return ""
+
+
+def _t2_gradient_echo(
+    named: SequenceLabel, evidence: str, texts: list[tuple[str, str]], params: AcquisitionParams
+) -> SequenceLabel | None:
+    """Relabel a series named T2 that is a gradient echo, or None when it is not one.
+
+    A T2 weighting needs a spin echo. A gradient echo named ``T2`` (``BILAT T2
+    GRE``) is T2*-weighted when its echo time is long enough, and of uncertain
+    weighting when it is short (TE 2.3 ms with TR 6.8 ms is no T2 at all).
+    """
+    if named.label != "T2":
+        return None
+    gradient = gradient_echo_evidence(texts, params)
+    if not gradient:
+        return None
+    te = params.te_ms
+    times = f"TE={_fmt(te)} TR={_fmt(params.tr_ms)}"
+    if te is not None and te >= _T2STAR_MIN_TE_MS:
+        return SequenceLabel(
+            "T2star",
+            f"{evidence}, but a gradient echo ({gradient}, {times}): T2*-weighted, not a "
+            "spin-echo T2",
+            "medium",
+        )
+    return SequenceLabel(
+        "T2",
+        f"{evidence}, but a gradient echo ({gradient}, {times}): not T2-weighted as named; "
+        "the weighting is uncertain",
+        "low",
+    )
+
+
 def _name_label(
     text: str, params: AcquisitionParams, *, is_filename: bool, modality: str = ""
 ) -> SequenceLabel | None:
@@ -469,6 +599,9 @@ def _name_label(
         return SequenceLabel(
             "unknown", "'tirm' without a usable TI: FLAIR or STIR, cannot tell", "low"
         )
+    mp2rage = _mp2rage_label(text)
+    if mp2rage is not None:
+        return mp2rage
     for rule in _NAME_RULES:
         if modality == "MR" and rule.label in _MODALITY_NAMES:
             continue
@@ -496,6 +629,7 @@ def classify_sequence(
     modality: str = "",
     bids_suffix: str = "",
     params: AcquisitionParams | None = None,
+    bids_entities: Mapping[str, str] | None = None,
 ) -> SequenceLabel:
     """Label one series with a sequence, the evidence for it and a confidence.
 
@@ -506,6 +640,8 @@ def classify_sequence(
         modality: DICOM modality (``MR``, ``CT``, ``CR`` ...) or empty when unknown.
         bids_suffix: BIDS suffix of the file (``T1w``, ``FLAIR`` ...) or empty.
         params: Acquisition parameters for the cross-check.
+        bids_entities: The BIDS entities of the file (``{"inv": "1"}`` ...), which
+            tell the MP2RAGE inversion images apart.
 
     Returns:
         The label; ``unknown`` with low confidence when nothing matched.
@@ -526,6 +662,8 @@ def classify_sequence(
     image_type = {value.upper() for value in params.image_type}
     if "LOCALIZER" in image_type:
         return SequenceLabel("localizer", "ImageType contains LOCALIZER", "high")
+    if image_type & {"T1 MAP", "T1MAP", "T1_MAP"} and modality in {"", "MR"}:
+        return SequenceLabel("T1map", "ImageType names a T1 map (quantitative map)", "high")
 
     if modality in _NON_MR_MODALITY:
         label = _NON_MR_MODALITY[modality]
@@ -542,7 +680,23 @@ def classify_sequence(
     if modality and modality != "MR":
         return SequenceLabel("other", f"modality {modality} has no sequence rules", "high")
 
-    suffix_label = _BIDS_SUFFIX.get(bids_suffix.lower())
+    suffix = bids_suffix.lower()
+    entities = bids_entities or {}
+    if suffix == "mp2rage":
+        inversion = str(entities.get("inv", "")).lstrip("0")
+        if inversion in {"1", "2"}:
+            return SequenceLabel(
+                f"MP2RAGE_INV{inversion}",
+                f"BIDS suffix 'MP2RAGE' with inv-{entities.get('inv')} (inversion image, not "
+                "the T1-weighted image)",
+                "high",
+            )
+        return SequenceLabel("other", "BIDS suffix 'MP2RAGE' without a usable inv- entity", "low")
+    if suffix in _BIDS_MAPS:
+        return SequenceLabel(
+            "other", f"BIDS suffix '{bids_suffix}' (quantitative map, not a weighted image)", "high"
+        )
+    suffix_label = _BIDS_SUFFIX.get(suffix)
     if suffix_label is not None:
         evidence = f"BIDS suffix '{bids_suffix}'"
         confidence: Confidence = "high"
@@ -595,6 +749,9 @@ def classify_sequence(
 
     evidence = f"{named.evidence} in {named_source}"
     confidence = named.confidence
+    gradient = _t2_gradient_echo(named, evidence, texts, params)
+    if gradient is not None:
+        return gradient
     conflict = parameter_conflict(named.label, params)
     if conflict is not None:
         return SequenceLabel(named.label, f"{evidence}, but {conflict}", "low")

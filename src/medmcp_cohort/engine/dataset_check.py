@@ -179,7 +179,8 @@ _ACTIONS: Final[dict[str, str]] = {
         "intra-operative); the study_description column of the index tells them apart."
     ),
     "same_date_studies_kept_apart": (
-        "Check that these are separate timepoints; their session_date is the same."
+        "Check that these are separate exams; they share a session_date and a visit_id, "
+        "so count visits by visit_id if one visit is meant."
     ),
     "invalid_session_date": (
         "Correct the session label or take the date from the clinical table; the "
@@ -778,12 +779,13 @@ def _span_text(span: tuple[str, str] | None) -> str:
 def _check_same_date_studies(frame: pd.DataFrame, out: _Collector) -> None:
     """Report DICOM sessions that hold several studies which may be separate exams.
 
-    A DICOM session is a patient and study date, so every StudyInstanceUID of
-    that date is merged into it. When two of those studies have different
-    StudyDescriptions and the scan times of their image series do not
-    interleave, they may be separate exams (pre- and intra-operative imaging on
-    one shifted date); the session is reported. Studies the index kept apart
-    (their descriptions name different timepoints) are reported as info.
+    A DICOM session is one exam: same-day studies stay merged when they are one
+    exam stored as several studies, a copy or a fragment. When two merged
+    studies still have different StudyDescriptions and the scan times of their
+    image series do not interleave, they may be separate exams; the session is
+    reported (the index splits such studies, so this only fires on an index built
+    by older rules or on copies). Studies the index kept apart are reported as
+    info.
     """
     dicom = rows(
         frame,
@@ -838,8 +840,9 @@ def _check_same_date_studies(frame: pd.DataFrame, out: _Collector) -> None:
         out.add(
             "info",
             "same_date_studies_kept_apart",
-            f"sessions {names} share one date: their study descriptions name different "
-            "timepoints and their scan times do not interleave, so they were kept apart",
+            f"sessions {names} share one date but are separate exams (different study "
+            "descriptions or scanners, scan times that do not interleave), so they were kept "
+            "apart; visit_id still groups them as one day",
             subject=subject,
             session=names,
             value_a=names,
