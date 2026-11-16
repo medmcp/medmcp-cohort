@@ -557,6 +557,13 @@ def build_flow(sources: list[dict[str, Any]]) -> Flow:
     """
     if not sources:
         raise ValueError("give at least one step source")
+    from medmcp_cohort.engine.drafts import refuse_draft
+
+    # A DRAFT review has no exclusions yet: the confirmation record has them.
+    refuse_draft(
+        [Path(str(source.get("path", ""))).expanduser() for source in sources],
+        what="flow_diagram",
+    )
     steps: list[FlowStep] = []
     warnings: list[str] = []
     rows: pd.DataFrame | None = None

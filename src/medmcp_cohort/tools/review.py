@@ -14,14 +14,15 @@ _MAX_TABLE_ROWS = 20
 _MAX_LISTED = 30
 _MAX_REASON_CHARS = 220
 
-RuleName = Literal[
-    "drop_localizers_derived",
-    "requested_plane",
-    "same_region",
+#: The quality preferences ``prefer`` can apply (see engine.review.PREFERENCES).
+PreferenceName = Literal[
+    "most_slices",
+    "full_coverage",
     "prefer_3d",
     "thinnest_slices",
     "highest_inplane_resolution",
     "latest_series",
+    "earliest_series",
 ]
 
 
@@ -33,8 +34,13 @@ class ReviewRowBrief(TypedDict):
         session_id: Session.
         collection: Collection, when the folder holds several (else empty).
         role: The role (canonical label).
-        reason: Why the rules did not pick one series.
-        options: The candidate series: number, UID, path and description.
+        reason: Why the review did not pick one series.
+        options: The candidate series, one line each: number, UID, description,
+            then the facts to compare them by (slices, thickness, plane,
+            coverage along the slice normal, overlap and time gap to the others,
+            kernel, derived or original, study).
+        suggestion: The series the quality preferences would take and why, or
+            empty. Taken only by an override ``series: "suggested"``.
     """
 
     subject_id: str
@@ -43,6 +49,7 @@ class ReviewRowBrief(TypedDict):
     role: str
     reason: str
     options: list[str]
+    suggestion: str
 
 
 class ReviewQuestion(TypedDict):
@@ -61,19 +68,26 @@ class ReviewQuestion(TypedDict):
 
 
 class ReviewSelectionResult(SelectionState):
-    """Result of reviewing a selection per subject, session and role.
+    """Result of reviewing a selection per subject, session and role (a DRAFT).
 
     Attributes:
+        draft: Always True: the review files are a draft, not a selection.
         summary: One sentence with the counts, to be repeated to the user.
         questions: What the user must answer before ``confirm_selection``: one
             per row to decide (with its options), one for sessions a selection
             filter left without a series, one for derived-only picks.
         next_step: That nothing is confirmed yet, and the call after the
             user's answer.
-        review_csv_path: The review table (one row per subject x session x role).
+        review_csv_path: The DRAFT review table (one row per subject x session x
+            role, with every candidate's facts).
         review_html_path: The same table as a page with the alternatives listed.
         review_record_path: JSON record of the review (rules, hashes, candidates)
             that ``confirm_selection`` reads.
+        prefer: The quality preferences that decided (the ``prefer`` argument);
+            empty when none was given.
+        preferences: Every preference ``prefer`` can name, with what it does, to
+            turn a rule the user states ("the one with most images") into an
+            argument.
         manifest_path: The ``select_series`` manifest that was reviewed.
         roles: The roles as the roll-out binds them (canonical labels).
         role_notes: How a written role was read, e.g. ``'T1' read as T1-contrast``.
@@ -98,6 +112,7 @@ class ReviewSelectionResult(SelectionState):
         _render: Mandatory display instructions for this result.
     """
 
+    draft: bool
     summary: str
     questions: list[ReviewQuestion]
     next_step: str
@@ -110,6 +125,8 @@ class ReviewSelectionResult(SelectionState):
     role_notes: list[str]
     rule_version: str
     rule_order: list[str]
+    prefer: list[str]
+    preferences: dict[str, str]
     n_subject_sessions: int
     counts: dict[str, int]
     counts_by_role: dict[str, dict[str, int]]
@@ -131,7 +148,10 @@ def _unit_label(subject_id: str, session_id: str, collection: str = "") -> str:
 
 
 def _review_questions(
-    briefs: list[ReviewRowBrief], filtered: list[tuple[str, list[str]]], derived: list[str]
+    briefs: list[ReviewRowBrief],
+    filtered: list[tuple[str, list[str]]],
+    derived: list[str],
+    again: str,
 ) -> list[ReviewQuestion]:
     """The concrete questions of a review: rows to decide, filtered-out sessions, reformats."""
     questions = [
@@ -140,11 +160,36 @@ def _review_questions(
                 f"{_unit_label(item['subject_id'], item['session_id'], item['collection'])}, "
                 f"{item['role']}: {item['reason']} Which series should be used?"
             ),
-            options=[*item["options"], "exclude this subject-session"],
+            options=[
+                *item["options"],
+                *([f"the suggestion: {item['suggestion']}"] if item["suggestion"] else []),
+                "exclude this subject-session",
+            ],
             sessions=[_unit_label(item["subject_id"], item["session_id"], item["collection"])],
         )
         for item in briefs
     ]
+    alternatives = [item for item in briefs if len(item["options"]) > 1]
+    if len(alternatives) > 1:
+        questions.append(
+            ReviewQuestion(
+                question=(
+                    f"Or one rule for these {len(alternatives)} rows instead of a pick each? "
+                    "E.g. 'the one with most images', 'the thinnest slices', 'the latest "
+                    "series', or 'take the suggestions'."
+                ),
+                options=[
+                    f"a rule: {again.replace('<PREFER>', repr(['most_slices']))} (or another "
+                    "preference from `preferences`), then show the new review",
+                    "take the suggestions: confirm_selection(..., take_suggestions=True)",
+                    "decide each row",
+                ],
+                sessions=[
+                    _unit_label(i["subject_id"], i["session_id"], i["collection"])
+                    for i in alternatives[:_MAX_LISTED]
+                ],
+            )
+        )
     if filtered:
         sessions = [unit for unit, _ in filtered]
         examples = "; ".join(f"{unit}: {names[0]}" for unit, names in filtered[:3])
@@ -253,26 +298,27 @@ def _check_selection_index(folder: Path, stem: str, index_path: str, recorded_sh
 def review_selection(
     manifest_path: Path,
     roles: list[str | list[str]],
-    prefer: list[RuleName] | None = None,
+    prefer: list[PreferenceName] | None = None,
     output_dir: Path | None = None,
+    check_same_visit: bool = True,
 ) -> ReviewSelectionResult:
     """Use this after select_series and before rolling a multi-input pipeline out.
 
     A pipeline that reads several series per session (a T1, a T1 with contrast,
     a FLAIR) needs exactly one series per input; a session often has two T1s
-    (a repeat, a reformat, a second plane). This builds the table that picks one
-    series per subject x session x role by a fixed order of named rules
-    (``drop_localizers_derived`` -> ``requested_plane`` -> ``identical_copies``
-    -> ``complementary_series`` -> ``same_station`` -> ``full_coverage`` ->
-    ``prefer_3d`` -> ``thinnest_slices`` -> ``highest_inplane_resolution`` ->
-    ``latest_series``) and writes why in words. Statuses: ``ok``;
-    ``only_derived`` (only a reformat or processed copy exists; pickable,
-    flagged); ``needs_decision`` (a tie, complementary series such as AP/PA
-    pairs, a file name contradicting the header, or a pick whose contrast is
-    unknown); ``multiple_stations`` (series of different body stations, e.g.
-    C/T/L spine: not alternatives); ``missing``. Identical copies of one
-    acquisition count once. Nothing is rolled out: ``confirm_selection`` turns
-    the reviewed table into the roll-out manifest.
+    (a repeat, a reformat, a second plane, a partial study). This writes a DRAFT
+    table, one row per subject x session x role, that describes the candidates
+    (slices, thickness, plane, coverage along the slice normal, 3D overlap and
+    time gap between them, kernel, derived flag, study and series). It picks
+    alone only where nothing is lost: localizers and masks out, a reformat or
+    derived copy out when the original exists, the plane or CT kernel the
+    request names, identical copies counted once. Every other row with several
+    candidates is ``needs_decision`` with a suggestion and its reason; series
+    covering different parts of the body (slabs, stations, in any orientation)
+    are ``multiple_stations``; same-day studies of one subject kept as separate
+    sessions are compared (``same_visit?``). Other statuses: ``ok``,
+    ``only_derived`` (only a reformat or processed copy exists), ``missing``.
+    Nothing is selected until ``confirm_selection``.
 
     Args:
         manifest_path: The ``selection_path`` of ``select_series``
@@ -284,25 +330,35 @@ def review_selection(
             role: ``"T2|STIR"``, ``"T2 or STIR"`` or ``["T2", "STIR"]`` picks
             one series per session among both sequences; the role is then
             called ``T2|STIR``.
-        prefer: Optional; leave it out. The rule names in the order to apply
-            them; rules left out are not applied.
+        prefer: Only when the user stated a rule: the preferences that then
+            decide among alternatives, in order, e.g. ``["most_slices"]`` for
+            "the one with most images", ``["latest_series"]`` for "the last
+            one". Leave it out otherwise.
         output_dir: Optional; leave it out. Folder for the review files, by
             default next to the manifest.
+        check_same_visit: Optional; leave it out. False only after the user
+            said that same-day (or undated) studies of a subject are separate
+            visits.
 
     Returns:
-        A :class:`ReviewSelectionResult` with the counts per status, the rows
-        that need a decision and the paths of the CSV, HTML and record.
+        A :class:`ReviewSelectionResult` (``confirmed: false``, ``draft: true``)
+        with the counts, the rows to decide with their facts, ``questions`` and
+        the ``confirm_selection`` call as ``next_step``.
 
     Raises:
         FileNotFoundError: If the manifest does not exist.
-        ValueError: On an unknown sequence, plane or rule, or overlapping roles.
+        ValueError: On an unknown sequence, plane or preference, or overlapping roles.
     """
     # Imported here, not at module scope: this pulls in pandas, and importing it
     # eagerly would slow every startup handshake.
+    import json
+
     from medmcp_cohort.engine.dataset_query import markdown_table
     from medmcp_cohort.engine.review import (
+        PREFERENCES,
         SESSION_NOTE,
         UNRESOLVED,
+        describe_series,
         run_review,
         selection_stem,
         series_name,
@@ -318,7 +374,11 @@ def review_selection(
         str(saved.get("index_sha256") or ""),
     )
     review, files, record = run_review(
-        manifest, roles, prefer=list(prefer) if prefer else None, output_dir=output_dir
+        manifest,
+        roles,
+        prefer=list(prefer) if prefer else None,
+        output_dir=output_dir,
+        check_same_visit=check_same_visit,
     )
     notice = " ".join(part for part in (notice, files.notice) if part)
     counts = review.counts()
@@ -330,21 +390,16 @@ def review_selection(
             session_id=row.unit[2],
             collection=row.unit[0],
             role=row.role,
-            reason=_short(row.reason, 400),
+            reason=_short(row.reason, 600),
             options=[
-                " ".join(
-                    part
-                    for part in (
-                        f"#{c['series_number']}" if c["series_number"] else "",
-                        f"uid {c['series_uid']}" if c["series_uid"] else "",
-                        series_name(c),
-                        f"({c['plane']}, {c['dimension']}, {c['slice_thickness_mm'] or '?'} mm, "
-                        f"contrast {c['contrast']})",
-                    )
-                    if part
-                )
+                describe_series(c) + (f", uid {c['series_uid']}" if c["series_uid"] else "")
                 for c in row.candidates
             ],
+            suggestion=(
+                f"{series_name(row.suggested)} ({_short(row.suggestion, 200)})"
+                if row.suggested
+                else ""
+            ),
         )
         for row in pending[:_MAX_LISTED]
     ]
@@ -355,9 +410,21 @@ def review_selection(
             table["chosen_series_number"], table["chosen_description"], strict=True
         )
     ]
+    table["suggested"] = [
+        f"#{number}" if number else "" for number in table["suggested_series_number"]
+    ]
     table["reason"] = table["reason"].map(_short)
     shown: pd.DataFrame = table[  # pyright: ignore[reportAssignmentType]
-        ["subject_id", "session_id", "role", "status", "chosen", "n_candidates", "reason"]
+        [
+            "subject_id",
+            "session_id",
+            "role",
+            "status",
+            "chosen",
+            "suggested",
+            "n_candidates",
+            "reason",
+        ]
     ]
     filtered = [
         (_unit_label(row.unit[1], row.unit[2], row.unit[0]), row.filtered_out)
@@ -369,14 +436,29 @@ def review_selection(
         for row in review.rows
         if row.status == "only_derived"
     ]
-    questions = _review_questions(briefs, filtered, derived)
+    again = (
+        f"review_selection(manifest_path='{manifest.resolve()}', roles={json.dumps(roles)}, "
+        "prefer=<PREFER>)"
+    )
+    questions = _review_questions(briefs, filtered, derived, again)
+    decided_by_prefer = sum(
+        1
+        for row in review.rows
+        if row.chosen and any(st["rule"] in review.prefer for st in row.steps)
+    )
     sentence = (
-        f"Reviewed {len(units)} subject-sessions x {len(review.roles)} roles "
-        f"({', '.join(r.label for r in review.roles)}): {counts['ok']} ok, "
+        f"DRAFT review (not confirmed) of {len(units)} subject-sessions x {len(review.roles)} "
+        f"roles ({', '.join(r.label for r in review.roles)}): {counts['ok']} ok, "
         f"{counts['only_derived']} only derived (pickable, flagged), "
         f"{counts['needs_decision']} need a decision, "
-        f"{counts['multiple_stations']} with several stations, {counts['missing']} missing."
+        f"{counts['multiple_stations']} with several parts (slabs/stations), "
+        f"{counts['missing']} missing."
     )
+    if review.prefer:
+        sentence += (
+            f" {decided_by_prefer} row(s) decided by the requested preference(s) "
+            f"{', '.join(review.prefer)}."
+        )
     aside = review.counts_set_aside()
     aside_parts = [
         f"{aside['no_cross_sectional']} without cross-sectional imaging (radiographs only, "
@@ -395,19 +477,27 @@ def review_selection(
             f" Of the missing, {len(filtered)} only lack the role because a selection filter "
             "removed the series that would fill it."
         )
-    sentence += " Nothing is confirmed yet."
+    sentence += " Nothing is confirmed yet: the review is a draft until confirm_selection."
     review_csv = str(files.csv.resolve())
+    confirm = (
+        f"confirm_selection(review_path='{review_csv}', user_reply=<their reply, verbatim>, "
+        "overrides=[...])"
+    )
     next_step = (
-        "NOT confirmed yet — "
+        "NOT confirmed yet (the review is a DRAFT) — "
         + (
             f"ask the user the {len(questions)} question(s) in `questions` (each with its "
             "options) and wait for the answers. "
             if questions
             else "show the review and ask the user whether to confirm these picks. "
         )
-        + f"After the user replied, in a later turn: confirm_selection(review_path='{review_csv}', "
-        "user_reply=<their reply, verbatim>, overrides=[...]). Nothing is confirmed until "
-        "confirm_selection returns confirmed_path."
+        + f"After the user replied, in a later turn: {confirm} (override series: a series "
+        "number, UID or path, 'suggested' or 'exclude'; take_suggestions=True when they said "
+        "to take the suggestions). A reply that is a rule ('the one with most images') "
+        f"is first applied by {again} with the matching `preferences` name, and the new "
+        "review shown. A reply that accepts ('ok', 'ja, passt so') means: call "
+        "confirm_selection now with that reply. The selection is final only when "
+        "confirm_selection returns confirmed_path; the review files are drafts."
     )
     aside_lines = [
         f"{item.unit[1]} {item.unit[2]}"
@@ -424,6 +514,7 @@ def review_selection(
     )
     result = ReviewSelectionResult(
         confirmed=False,
+        draft=True,
         summary=sentence,
         questions=questions,
         next_step=next_step,
@@ -435,6 +526,8 @@ def review_selection(
         role_notes=notes,
         rule_version=str(record["rule_version"]),
         rule_order=review.rule_order,
+        prefer=list(review.prefer),
+        preferences=dict(PREFERENCES),
         n_subject_sessions=len(units),
         counts=counts,
         counts_by_role=review.counts_by_role(),
@@ -444,8 +537,8 @@ def review_selection(
         session_note=SESSION_NOTE,
         review_table_markdown=markdown_table(shown, _MAX_TABLE_ROWS),
         _render=(
-            "DISPLAY RULES — follow exactly. NOT CONFIRMED YET: never say 'confirmed' until "
-            "confirm_selection has returned confirmed_path.\n"
+            "DISPLAY RULES — follow exactly. DRAFT, NOT CONFIRMED: never say 'confirmed', "
+            "'done' or 'selected' until confirm_selection has returned confirmed_path.\n"
             f"SAY THIS SENTENCE: {sentence}\n"
             + (
                 "ASK THE USER, each with its options, then end your turn:\n" + question_lines
@@ -456,13 +549,16 @@ def review_selection(
             "Do not open the CSV, use the shell or write a script.\n"
             + (f"Say how the roles were read: {' '.join(notes)}\n" if notes else "")
             + "Show review_table_markdown as it is (rows to decide first) and give "
-            "review_html_path for the full table with every alternative. Say session_note "
-            "in one sentence.\n"
-            "For each row in needs_decision (needs_decision and multiple_stations), say why "
-            "in one line and list its options; ask the user to pick one series (number, UID "
-            "or path) or 'exclude' for that subject-session. For multiple_stations add that "
-            "a pipeline reading one series per run can take every station from the "
-            "select_series manifest instead.\n"
+            "review_html_path for the full table with every candidate's facts. Say "
+            "session_note in one sentence.\n"
+            "For each row in needs_decision, say why in one line and list its options with "
+            "their facts (slices, thickness, coverage, overlap, time); give the suggestion as "
+            "a suggestion, never as a decision. For multiple_stations add that a pipeline "
+            "reading one series per run can take every part from the select_series manifest "
+            "instead. A row marked same_visit? asks whether same-day studies are one visit "
+            "(keep one session, exclude the other) or separate visits (keep both).\n"
+            "Never claim a rule was applied unless this result says so in `prefer`: a rule "
+            "the user states is applied by calling review_selection again with prefer.\n"
             "If only_derived is not 0, say that those picks are reformats or processed "
             "copies (nothing original exists) and ask whether that is acceptable; exclude "
             "them by override if not.\n"
@@ -482,9 +578,7 @@ def review_selection(
             "reason names a series 'removed by' a filter is not a session without that "
             "sequence: say which series and which filter, and ask.\n"
             "STOP HERE: end your turn after showing the table and asking. Do not call "
-            "confirm_selection in this turn. NEXT ACTION, after the user replies: call "
-            "confirm_selection(review_path=<review_csv_path>, user_reply=<their reply, "
-            "verbatim>, overrides=[...]). "
+            f"confirm_selection in this turn. NEXT ACTION, after the user replies: {confirm}. "
             "NEVER start a roll-out from the select_series manifest or from this review, and "
             "never while a needs_decision or multiple_stations row is unresolved."
         ),
@@ -502,7 +596,8 @@ class SelectionOverride(TypedDict):
             session (for ``exclude``: every session of the subject).
         role: The role, as in the review (``"T1+contrast"``).
         series: The series to use (series number, series UID or path of that
-            session), or ``"exclude"`` to leave the subject-session out.
+            session), ``"suggested"`` for the row's suggestion, or
+            ``"exclude"`` to leave the subject-session out.
         collection: Collection of the row, when the folder holds several.
     """
 
@@ -558,6 +653,7 @@ def confirm_selection(
     user_reply: str,
     overrides: list[SelectionOverride] | None = None,
     note: str = "",
+    take_suggestions: bool = False,
 ) -> ConfirmSelectionResult:
     """Use this only after the user has answered the review_selection table you showed them.
 
@@ -567,8 +663,12 @@ def confirm_selection(
     you write yourself ("User approved", "Automatic confirmation", a date or
     channel) is refused, and so is a call within seconds of the review.
 
-    Applies the user's overrides (pick another series, or ``"exclude"`` a
-    subject-session) to the review and writes the roll-out manifest: exactly one
+    This writes the final selection: until it returns ``confirmed_path`` there
+    is only the DRAFT review. When the user answers the review with an
+    acceptance ("ok", "ja, passt so"), call this with that reply.
+
+    Applies the user's overrides (pick another series, ``"suggested"``, or
+    ``"exclude"`` a subject-session) to the review and writes the roll-out manifest: exactly one
     series per role per subject-session, which the roll-out binds by role
     without guessing. Refuses while any ``needs_decision`` or
     ``multiple_stations`` row has no override, and lists those rows;
@@ -577,7 +677,8 @@ def confirm_selection(
     from the review as written, so pass all overrides each time.
 
     Args:
-        review_path: The ``review_csv_path`` of ``review_selection``.
+        review_path: The ``review_csv_path`` of ``review_selection``
+            (``<name>_review_DRAFT.csv``).
         user_reply: The user's own words in reply to the review, copied
             verbatim (e.g. ``"yes, but exclude P07"``); recorded in the
             provenance. Never paraphrase, summarise or invent it.
@@ -586,6 +687,8 @@ def confirm_selection(
             {"subject_id": "P02", "role": "FLAIR", "series": "exclude"}]``.
         note: Optional; anything else worth recording (kept in the record).
             Not a substitute for user_reply.
+        take_suggestions: Only when the user said to take the suggestions:
+            every row to decide without an override takes its suggestion.
 
     Returns:
         A :class:`ConfirmSelectionResult` with the manifest, its SHA-256 and the
@@ -626,6 +729,7 @@ def confirm_selection(
         [dict(item) for item in overrides or []],
         note=note,
         user_reply=reply,
+        take_suggestions=take_suggestions,
     )
     record = confirmation.record
     counts = record["counts"]

@@ -308,7 +308,7 @@ def test_reusing_a_selection_name_archives_the_earlier_one(
     assert {p.name for p in archive.iterdir()} >= {
         "tof_angio_series.csv",
         "tof_angio_criteria.json",
-        "tof_angio_review.csv",
+        "tof_angio_review_DRAFT.csv",
         "tof_angio_confirmed.csv",
         ARCHIVE_README,
     }

@@ -212,8 +212,8 @@ _ACTIONS: Final[dict[str, str]] = {
     "duplicate_series": "Count the acquisition once and decide which copy to keep; nothing "
     "was removed.",
     "repeated_series": (
-        "Choose which acquisition to use (review_selection picks by its rules); nothing was "
-        "removed."
+        "Choose which acquisition to use (review_selection lists them with their facts and "
+        "asks); nothing was removed."
     ),
     "nifti_vs_sidecar": (
         "The NIfTI and its sidecar disagree; re-convert from DICOM or correct the sidecar."

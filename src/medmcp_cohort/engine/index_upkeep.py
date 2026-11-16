@@ -76,19 +76,26 @@ DERIVED_PATTERNS: Final = ("groups_by_*.csv",)
 INDEX_SIDE_PATTERNS: Final = ("key_values_*.csv", "json_table_*.csv")
 #: The files of one selection ``<name>``: select_series, review_selection and
 #: confirm_selection outputs.
-SELECTION_SUFFIXES: Final = (
-    "_series.csv",
-    "_criteria.json",
+CONFIRMED_SUFFIXES: Final = ("_confirmed.csv", "_confirmed.json")
+#: A review (a draft; also the names of reviews before rule version 4) and the
+#: confirmation made from it.
+REVIEW_SUFFIXES: Final = (
+    "_review_DRAFT.csv",
+    "_review_DRAFT.html",
+    "_review_DRAFT.json",
     "_review.csv",
     "_review.html",
     "_review.json",
-    "_confirmed.csv",
+    *CONFIRMED_SUFFIXES,
+)
+SELECTION_SUFFIXES: Final = ("_series.csv", "_criteria.json", *REVIEW_SUFFIXES)
+#: Records that name the index a selection was made from.
+_RECORD_SUFFIXES: Final = (
+    "_criteria.json",
+    "_review_DRAFT.json",
+    "_review.json",
     "_confirmed.json",
 )
-REVIEW_SUFFIXES: Final = SELECTION_SUFFIXES[2:]
-CONFIRMED_SUFFIXES: Final = SELECTION_SUFFIXES[5:]
-#: Records that name the index a selection was made from.
-_RECORD_SUFFIXES: Final = ("_criteria.json", "_review.json", "_confirmed.json")
 
 _STALE_PREFIX: Final = "OUT OF DATE"
 
@@ -567,7 +574,9 @@ def kept_selections_note(index_csv: Path) -> str:
         state = (
             "confirmed"
             if (folder / f"{stem}_confirmed.csv").is_file()
-            else ("reviewed" if (folder / f"{stem}_review.csv").is_file() else "selected")
+            else (
+                "reviewed, draft" if (folder / f"{stem}_review_DRAFT.csv").is_file() else "selected"
+            )
         )
         created = str(record.get("created") or "")
         kept.append(f"'{stem}' ({state}{', ' + created if created else ''})")

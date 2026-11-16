@@ -14,6 +14,7 @@ import pytest
 
 from medmcp_cohort.engine.dataset_index import INDEX_COLUMNS, parse_time
 from medmcp_cohort.engine.dataset_query import load_index
+from medmcp_cohort.engine.drafts import DraftSelectionError
 from medmcp_cohort.engine.flow import build_flow
 from medmcp_cohort.engine.review import (
     UnresolvedRowsError,
@@ -180,7 +181,14 @@ def test_3d_beats_2d_and_isotropic_spacing_counts_as_3d() -> None:
         series(number=8, description="T1 SE"),
         series(number=2, description="T1 MPRAGE", is_3d=True, slice_thickness_mm=1.0),
     ]
-    assert only_row(review_of(rows, ["T1"])).chosen["description"] == "T1 MPRAGE"
+    asked = only_row(review_of(rows, ["T1"]))
+    assert asked.status == "needs_decision"
+    assert asked.chosen is None
+    assert asked.suggested["description"] == "T1 MPRAGE"
+    assert "prefer_3d" in asked.suggestion
+    assert only_row(review_of(rows, ["T1"], prefer=["prefer_3d"])).chosen["description"] == (
+        "T1 MPRAGE"
+    )
     spacing_only = [
         series(number=8, description="T1 SE"),
         series(
@@ -192,7 +200,7 @@ def test_3d_beats_2d_and_isotropic_spacing_counts_as_3d() -> None:
             n_slices=176,
         ),
     ]
-    row = only_row(review_of(spacing_only, ["T1"]))
+    row = only_row(review_of(spacing_only, ["T1"], prefer=["prefer_3d"]))
     assert row.chosen["description"] == "T1 iso"
     assert row.chosen["dimension_source"] == "voxel spacing"
 
@@ -203,18 +211,25 @@ def test_thinnest_slices_then_inplane_resolution_then_latest_series() -> None:
         series(number=9, description="T1 5mm", slice_thickness_mm=5.0, voxel_z_mm=5.0),
         series(number=4, description="T1 3mm", n_slices=50),  # same 150 mm coverage
     ]
-    assert only_row(review_of(thin, ["T1"])).chosen["description"] == "T1 3mm"
+    assert only_row(review_of(thin, ["T1"], prefer=["thinnest_slices"])).chosen["description"] == (
+        "T1 3mm"
+    )
     fine = [
         series(number=9, description="coarse"),
         series(number=4, description="fine", voxel_x_mm=0.5, voxel_y_mm=0.5),
     ]
-    row = only_row(review_of(fine, ["T1"]))
+    row = only_row(
+        review_of(fine, ["T1"], prefer=["thinnest_slices", "highest_inplane_resolution"])
+    )
     assert row.chosen["description"] == "fine"
     assert "highest_inplane_resolution" in row.reason
     latest = [series(number=4, description="first"), series(number=9, description="repeat")]
-    row = only_row(review_of(latest, ["T1"]))
+    row = only_row(review_of(latest, ["T1"], prefer=["latest_series"]))
     assert row.chosen["description"] == "repeat"
     assert "latest_series" in row.reason
+    assert "by prefer=['latest_series']" in row.reason
+    earliest = only_row(review_of(latest, ["T1"], prefer=["earliest_series"]))
+    assert earliest.chosen["description"] == "first"
 
 
 def test_latest_series_falls_back_to_acquisition_time() -> None:
@@ -223,7 +238,7 @@ def test_latest_series_falls_back_to_acquisition_time() -> None:
         series(number=None, description="a", acquisition_time="10:00:00"),
         series(number=None, description="b", acquisition_time="10:20:00"),
     ]
-    row = only_row(review_of(rows, ["T1"]))
+    row = only_row(review_of(rows, ["T1"], prefer=["latest_series"]))
     assert row.chosen["description"] == "b"
     assert "acquired 10:20:00" in row.reason
 
@@ -241,7 +256,10 @@ def test_partial_coverage_loses_before_thin_slices() -> None:
             voxel_z_mm=2.0,
         ),
     ]
-    row = only_row(review_of(rows, ["T2"]))
+    asked = only_row(review_of(rows, ["T2"]))
+    assert asked.status == "needs_decision"
+    assert asked.suggested["description"] == "Ax T2 FRFSE"
+    row = only_row(review_of(rows, ["T2"], prefer=["full_coverage", "thinnest_slices"]))
     assert row.chosen["description"] == "Ax T2 FRFSE"
     assert "full_coverage" in row.reason
     assert "partial coverage" in row.reason
@@ -253,7 +271,7 @@ def test_needle_check_passes_lose_on_their_short_extent() -> None:
         series(number=2, description="Pre Procedure", n_slices=20, extent_mm=100.0),
         series(number=3, description="", n_slices=21, voxel_z_mm=2.5, extent_mm=15.0),
     ]
-    row = only_row(review_of(rows, ["T1"]))
+    row = only_row(review_of(rows, ["T1"], prefer=["full_coverage"]))
     assert row.chosen["description"] == "Pre Procedure"
     assert "full_coverage" in row.reason
 
@@ -270,7 +288,7 @@ def test_a_pick_between_half_and_most_coverage_needs_a_decision() -> None:
             slice_thickness_mm=0.5,
         ),
     ]
-    row = only_row(review_of(rows, ["T1"]))
+    row = only_row(review_of(rows, ["T1"], prefer=["full_coverage", "thinnest_slices"]))
     assert row.status == "needs_decision"
     assert row.chosen is None
     assert len(row.tied) == 2
@@ -301,7 +319,10 @@ def test_overlapping_series_are_one_station() -> None:
         series(number=3, description="T2 a", sequence="T2", center_mm="0;0;0"),
         series(number=4, description="T2 b", sequence="T2", center_mm="0;0;10"),
     ]
-    assert only_row(review_of(rows, ["T2"])).status == "ok"
+    row = only_row(review_of(rows, ["T2"]))
+    assert row.status == "needs_decision"  # alternatives of one part: the person decides
+    assert "same_station" not in row.reason
+    assert row.candidates[0]["siblings"][0]["overlap"] == 0.89
 
 
 def test_identical_copies_count_once() -> None:
@@ -342,18 +363,23 @@ def test_unknown_contrast_pick_needs_a_decision_unless_its_partner_is_certain() 
     alone = only_row(review_of([series(description="T1 3D", contrast="unknown")], ["T1+contrast"]))
     assert alone.status == "needs_decision"
     assert "contrast is unknown" in alone.reason
-    pair = review_of(
-        [
-            series(number=3, description="t1 axial", contrast="unknown"),
-            series(number=7, description="t1 axial stealth-post", contrast="yes"),
-        ],
-        ["T1", "T1+contrast"],
-    )
-    native = only_row(pair, "T1-contrast")
+    pair_rows = [
+        series(number=3, description="t1 axial", contrast="unknown"),
+        series(number=7, description="t1 axial stealth-post", contrast="yes"),
+    ]
+    pair = review_of(pair_rows, ["T1", "T1+contrast"])
+    # Without a preference the post-contrast row is a decision (an unknown-contrast T1
+    # is a candidate too), so the unknown T1 cannot be read as native either.
+    post = only_row(pair, "T1+contrast")
+    assert post.status == "needs_decision"
+    assert post.suggested["description"] == "t1 axial stealth-post"
+    assert only_row(pair, "T1-contrast").suggested["description"] == "t1 axial"
+    decided = review_of(pair_rows, ["T1", "T1+contrast"], prefer=["latest_series"])
+    native = only_row(decided, "T1-contrast")
     assert native.status == "ok"
     assert native.chosen["description"] == "t1 axial"
     assert "read as T1-contrast" in native.reason
-    assert only_row(pair, "T1+contrast").chosen["description"] == "t1 axial stealth-post"
+    assert only_row(decided, "T1+contrast").chosen["description"] == "t1 axial stealth-post"
 
 
 def test_complementary_phase_encoding_pairs_are_flagged() -> None:
@@ -394,6 +420,9 @@ def test_custom_rule_order_and_unknown_rule() -> None:
     ]
     row = only_row(review_of(rows, ["T1"], prefer=["latest_series"]))
     assert row.chosen["description"] == "2D late"
+    # Naming an automatic rule is allowed and changes nothing.
+    named = review_of(rows, ["T1"], prefer=["drop_localizers_derived", "most_slices"])
+    assert only_row(named).status == "needs_decision"
     with pytest.raises(ValueError, match="unknown rule"):
         review_of(rows, ["T1"], prefer=["newest"])
 
@@ -480,23 +509,33 @@ def test_review_writes_csv_html_and_record(tmp_path: Path) -> None:
     """Review writes csv html and record."""
     manifest = _cohort(tmp_path)
     review, files, record = run_review(manifest, ["T1", "T1+contrast", "FLAIR"])
-    assert files.csv.name == "sel_review.csv"
-    assert files.html.read_text(encoding="utf-8").startswith("<!doctype html>")
+    assert files.csv.name == "sel_review_DRAFT.csv"
+    assert files.record.name == "sel_review_DRAFT.json"
+    page = files.html.read_text(encoding="utf-8")
+    assert page.startswith("<!doctype html>")
+    assert "DRAFT - NOT CONFIRMED" in page
+    assert record["draft"] is True and record["confirmed"] is False
     assert record["manifest"]["sha256"] == hashlib.sha256(manifest.read_bytes()).hexdigest()
     assert record["rule_order"][0] == "drop_localizers_derived"
     counts = review.counts()
     assert counts == {
-        "ok": 9,
+        "ok": 7,
         "only_derived": 0,
-        "needs_decision": 1,
+        "needs_decision": 3,
         "multiple_stations": 0,
         "missing": 2,
     }
     table = pd.read_csv(files.csv, dtype=str, keep_default_na=False)
     assert len(table) == 12
+    assert set(table["draft_status"]) == {
+        "DRAFT - not confirmed; confirm_selection writes the final list"
+    }
     p01 = table[(table["subject_id"] == "P01") & (table["role"] == "T1-contrast")].iloc[0]
-    assert p01["chosen_description"] == "T1 SE repeat"
-    assert "T1 SE" in p01["alternatives"]
+    assert p01["status"] == "needs_decision"
+    assert p01["chosen_description"] == ""
+    assert p01["suggested_series_number"] == "8"
+    assert "latest_series" in p01["suggestion"]
+    assert "30 slices" in p01["candidates"] and "T1 SE" in p01["alternatives"]
 
 
 def test_rows_needing_action_come_first_and_paths_are_shortened(tmp_path: Path) -> None:
@@ -527,7 +566,7 @@ def test_confirm_refuses_open_decisions_then_writes_core_shaped_manifest(tmp_pat
     _, files, _ = run_review(manifest, ["T1", "T1+contrast", "FLAIR"])
     with pytest.raises(UnresolvedRowsError, match="P02") as refused:
         confirm_review(files.csv)
-    assert len(refused.value.rows) == 1
+    assert len(refused.value.rows) == 3
     assert not (tmp_path / "sel_confirmed.csv").exists()
 
     p02 = [
@@ -537,6 +576,8 @@ def test_confirm_refuses_open_decisions_then_writes_core_shaped_manifest(tmp_pat
         {"subject_id": "P02", "session_id": "2020-01-01", "role": "T1", "series": p02[1]["path"]},
         {"subject_id": "P03", "role": "FLAIR", "series": "exclude"},
         {"subject_id": "P04", "role": "FLAIR", "series": "6"},
+        {"subject_id": "P01", "role": "T1", "series": "suggested"},
+        {"subject_id": "P01", "role": "T1+contrast", "series": "suggested"},
     ]
     confirmation = confirm_review(files.csv, overrides, note="checked by JM")
     record = confirmation.record
@@ -551,6 +592,7 @@ def test_confirm_refuses_open_decisions_then_writes_core_shaped_manifest(tmp_pat
     assert record["manifest"]["sha256"] == hashlib.sha256(manifest.read_bytes()).hexdigest()
     assert record["note"] == "checked by JM"
     assert all(o["applied_at"] for o in record["overrides"])
+    assert record["counts"]["decided_by"]["suggestion accepted"] == 2
     assert record["rule_version"] and record["rule_order"]
 
     runs, skipped = core_runs(
@@ -642,13 +684,26 @@ def test_tools_and_flow_end_to_end(tmp_path: Path, monkeypatch: pytest.MonkeyPat
     work = tmp_path / "work"
     selected = select_series(index, {"sequence": ["T1", "FLAIR"]}, output_dir=work, name="sel")
     reviewed = review_selection(Path(selected["selection_path"]), ["T1", "FLAIR"])
-    assert reviewed["counts"]["ok"] == 5
+    assert reviewed["counts"]["ok"] == 4
+    assert reviewed["counts"]["needs_decision"] == 1
     assert reviewed["counts"]["missing"] == 1
+    assert reviewed["confirmed"] is False and reviewed["draft"] is True
     assert "NEVER start a roll-out" in reviewed["_render"]
+    assert "confirm_selection(review_path=" in reviewed["next_step"]
+    assert reviewed["needs_decision"][0]["suggestion"].startswith("#8")
+    # A draft is never read as a selection.
+    with pytest.raises(DraftSelectionError, match=r"DRAFT.*confirm_selection\(review_path="):
+        build_flow([{"kind": "confirmed", "path": reviewed["review_record_path"]}])
     with pytest.raises(ValueError, match="same turn"):
         confirm_selection(Path(reviewed["review_csv_path"]), user_reply="yes")
     monkeypatch.setattr("medmcp_cohort.engine.review.MIN_REVIEW_AGE_S", 0.0)
-    confirmed = confirm_selection(Path(reviewed["review_csv_path"]), user_reply="yes, go ahead")
+    with pytest.raises(UnresolvedRowsError):
+        confirm_selection(Path(reviewed["review_csv_path"]), user_reply="yes, go ahead")
+    confirmed = confirm_selection(
+        Path(reviewed["review_csv_path"]),
+        user_reply="yes, take the suggestions",
+        take_suggestions=True,
+    )
     assert confirmed["n_subject_sessions_confirmed"] == 2
     assert confirmed["roles"] == ["T1", "FLAIR"]
     assert confirmed["excluded"][0]["subject_id"] == "P02"
@@ -753,7 +808,10 @@ def test_an_alternative_role_picks_one_series_among_both_sequences() -> None:
         series(number=2, description="STIR", sequence="STIR", slice_thickness_mm=3.0),
         series(number=3, description="T1", sequence="T1"),
     ]
-    review = review_of(rows, ["T1", "T2 or STIR"])
+    asked = only_row(review_of(rows, ["T1", "T2 or STIR"]), "T2|STIR")
+    assert asked.status == "needs_decision"
+    assert asked.suggested["description"] == "STIR"
+    review = review_of(rows, ["T1", "T2 or STIR"], prefer=["thinnest_slices"])
     row = only_row(review, "T2|STIR")
     assert row.status == "ok"
     assert row.chosen is not None and row.chosen["description"] == "STIR"
@@ -817,7 +875,11 @@ def test_needle_guidance_series_at_52_percent_does_not_win() -> None:
             extent_mm=52.0,
         ),
     ]
-    row = only_row(review_of(rows, ["CT@axial"]))
+    asked = only_row(review_of(rows, ["CT@axial"]))
+    assert asked.status == "needs_decision"
+    assert asked.suggested["description"] == "Pre Procedure"
+    assert "52%" in asked.suggestion
+    row = only_row(review_of(rows, ["CT@axial"], prefer=["full_coverage", "latest_series"]))
     assert row.status == "needs_decision"
     assert row.chosen is None
     assert "52%" in row.reason
@@ -852,7 +914,10 @@ def test_soft_tissue_role_prefers_the_soft_kernel_over_a_thinner_lung_one() -> N
     assert row.chosen["description"] == "AXIAL ST 3.0 X 3.0"
     assert "requested_kernel" in row.reason
     lung = only_row(review_of(rows, ["CT lung@axial"]))
-    assert lung.chosen["description"] == "AXIAL LG 2.0 X 1.0"
+    assert lung.status == "needs_decision"  # two lung reconstructions: 2 mm and 3 mm
+    assert lung.suggested["description"] == "AXIAL LG 2.0 X 1.0"
+    thin = only_row(review_of(rows, ["CT lung@axial"], prefer=["thinnest_slices"]))
+    assert thin.chosen["description"] == "AXIAL LG 2.0 X 1.0"
     unnamed = only_row(review_of(rows, ["CT@axial"]))
     assert unnamed.status == "needs_decision"
     assert "different kernels" in unnamed.reason

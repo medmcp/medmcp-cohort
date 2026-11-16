@@ -73,6 +73,11 @@ def merge_biomarkers(
     Returns:
         A :class:`MergeResult` including a sample mapping and match coverage.
     """
+    from medmcp_cohort.engine.drafts import refuse_draft
+
+    # A DRAFT review is not a selection or a data table: refuse it with the
+    # confirm_selection call instead of reading it.
+    refuse_draft([cohort_path, biomarker_table], what="merge_biomarkers")
     # Imported here, not at module scope: this pulls in anndata/pandas, and
     # importing it eagerly makes every stack-discovery handshake pay the full cost.
     from medmcp_cohort.engine import (

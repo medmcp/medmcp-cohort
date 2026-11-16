@@ -154,7 +154,13 @@ def _confirmed(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> dict[str, Any
     )
     reviewed = review_selection(Path(selected["selection_path"]), ["T1", "FLAIR"])
     monkeypatch.setattr("medmcp_cohort.engine.review.MIN_REVIEW_AGE_S", 0.0)
-    return dict(confirm_selection(Path(reviewed["review_csv_path"]), user_reply="yes, go ahead"))
+    return dict(
+        confirm_selection(
+            Path(reviewed["review_csv_path"]),
+            user_reply="yes, take series 8 for P01",
+            overrides=[{"subject_id": "P01", "role": "T1", "series": "8"}],
+        )
+    )
 
 
 def test_a_confirmation_record_passes_the_core_check(

@@ -88,7 +88,7 @@ mcp.add_tool(summarize_dataset, annotations=_hints(destructive=False, idempotent
 mcp.add_tool(select_series, annotations=_hints(destructive=False, idempotent=False))
 # Re-creates its own query_groups.csv with each grouped query.
 mcp.add_tool(query_index, annotations=_hints(destructive=False, idempotent=True))
-# Writes <name>_review.csv/.json/.html; the earlier review of that selection is
+# Writes <name>_review_DRAFT.csv/.json/.html; the earlier review of that selection is
 # moved to archive/. Each call archives again and timestamps the record.
 mcp.add_tool(review_selection, annotations=_hints(destructive=False, idempotent=False))
 # Writes the roll-out manifest <name>_confirmed.csv and its provenance record
