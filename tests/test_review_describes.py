@@ -129,7 +129,7 @@ def test_a_users_rule_is_an_argument_the_tool_applies() -> None:
     tie = [series(number=4, description="a"), series(number=9, description="b")]
     still = only_row(review_of(tie, ["T1"], prefer=["most_slices"]))
     assert still.status == "needs_decision"
-    assert "the preferences given did not decide" in still.reason
+    assert "the user's rule did not decide" in still.reason
 
 
 def test_lossless_rules_still_decide_alone() -> None:
@@ -335,7 +335,18 @@ def test_the_tool_result_is_a_draft_with_facts_questions_and_the_confirm_call(
     assert rule["question"].startswith("Or one rule for these 2 rows")
     assert "prefer=['most_slices']" in rule["options"][0]
     assert "most_slices" in result["preferences"]
-    ruled = review_selection(Path(selected["selection_path"]), ["T1"], prefer=["most_slices"])
-    assert ruled["counts"]["ok"] == 2
+    unworded = review_selection(Path(selected["selection_path"]), ["T1"], prefer=["most_slices"])
+    assert unworded["counts"]["ok"] == 0 and unworded["rules_decided"] is False
+    assert "only ordered the suggestions; it decided nothing" in unworded["summary"]
+    ruled = review_selection(
+        Path(selected["selection_path"]),
+        ["T1"],
+        prefer=["most_slices"],
+        user_words="nimm jeweils die mit den meisten Bildern",
+    )
+    assert ruled["counts"]["ok"] == 2 and ruled["rules_decided"] is True
     assert ruled["prefer"] == ["most_slices"]
-    assert "decided by the requested preference(s) most_slices" in ruled["summary"]
+    assert (
+        "decided by the user's rule 'nimm jeweils die mit den meisten Bildern'"
+        in (ruled["summary"])
+    )

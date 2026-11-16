@@ -69,12 +69,12 @@ def test_selection_without_losses_asks_nothing_and_names_the_review(tmp_path: Pa
     index = _index(tmp_path / "idx", _angio_rows())
     result = select_series(index, {"sequence": ["angio"]}, name="angio")
     assert result["questions"] == []
-    assert result["next_step"].startswith("Next: review_selection(manifest_path=")
-    assert '"angio"' in result["next_step"]
-    assert (
-        "nothing is confirmed until confirm_selection returns confirmed_path"
-        in (result["next_step"])
+    assert result["next_step"].startswith(
+        "Show this list to the user and run review_selection(manifest_path="
     )
+    assert '"angio"' in result["next_step"]
+    assert "Nothing is confirmed until confirm_selection" in result["next_step"]
+    assert "do not copy or process its images" in result["next_step"]
     assert "NOT CONFIRMED" in result["_render"]
 
 

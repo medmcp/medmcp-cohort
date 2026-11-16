@@ -88,7 +88,13 @@ def write_manifest(
 
 
 def review_of(rows: list[dict[str, object]], roles: list[Any], **kwargs: Any) -> Any:
-    """Build a review from index rows."""
+    """Build a review from index rows.
+
+    A ``prefer`` here stands for a rule the user stated, so it carries user
+    words unless the test passes ``user_words`` itself (``""``: none).
+    """
+    if kwargs.get("prefer") and "user_words" not in kwargs:
+        kwargs["user_words"] = "take the better one by that rule"
     frame = pd.DataFrame(rows, columns=pd.Index(INDEX_COLUMNS))
     return build_review(frame.astype(str).replace("nan", ""), roles, **kwargs)
 
@@ -227,7 +233,7 @@ def test_thinnest_slices_then_inplane_resolution_then_latest_series() -> None:
     row = only_row(review_of(latest, ["T1"], prefer=["latest_series"]))
     assert row.chosen["description"] == "repeat"
     assert "latest_series" in row.reason
-    assert "by prefer=['latest_series']" in row.reason
+    assert "(prefer=['latest_series'])" in row.reason
     earliest = only_row(review_of(latest, ["T1"], prefer=["earliest_series"]))
     assert earliest.chosen["description"] == "first"
 
@@ -343,7 +349,7 @@ def test_identical_rows_without_a_time_are_a_tie() -> None:
     rows = [series(number=2, description="T1"), series(number=2, description="T1")]
     row = only_row(review_of(rows, ["T1"]))
     assert row.status == "needs_decision"
-    assert "identical on every criterion" in row.reason
+    assert "no acquisition time to tell a repeat" in row.reason
     assert len(row.tied) == 2
 
 

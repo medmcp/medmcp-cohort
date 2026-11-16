@@ -14,16 +14,24 @@ _MAX_TABLE_ROWS = 20
 _MAX_LISTED = 30
 _MAX_REASON_CHARS = 220
 
-#: The quality preferences ``prefer`` can apply (see engine.review.PREFERENCES).
-PreferenceName = Literal[
-    "most_slices",
-    "full_coverage",
-    "prefer_3d",
-    "thinnest_slices",
-    "highest_inplane_resolution",
-    "latest_series",
-    "earliest_series",
-]
+
+class RankBy(TypedDict):
+    """Rank candidates by a value from an external table (e.g. an MRIQC CSV).
+
+    Attributes:
+        table: Path of the CSV / TSV.
+        column: The numeric column to rank by, e.g. ``"cnr"``.
+        order: ``"max"`` (largest wins) or ``"min"``.
+        join: How table rows match candidates: ``["subject", "session", "run"]``
+            (columns subject_id / session_id / run_id, sub / ses / run ...) or
+            ``["file"]`` (bids_name, file, filename, path); ``"run=run_id"``
+            names a table column explicitly.
+    """
+
+    table: str
+    column: str
+    order: NotRequired[Literal["max", "min"]]
+    join: NotRequired[list[str]]
 
 
 class ReviewRowBrief(TypedDict):
@@ -34,6 +42,7 @@ class ReviewRowBrief(TypedDict):
         session_id: Session.
         collection: Collection, when the folder holds several (else empty).
         role: The role (canonical label).
+        status: ``needs_decision`` or ``multiple_stations``.
         reason: Why the review did not pick one series.
         options: The candidate series, one line each: number, UID, description,
             then the facts to compare them by (slices, thickness, plane,
@@ -47,6 +56,7 @@ class ReviewRowBrief(TypedDict):
     session_id: str
     collection: str
     role: str
+    status: str
     reason: str
     options: list[str]
     suggestion: str
@@ -83,11 +93,14 @@ class ReviewSelectionResult(SelectionState):
         review_html_path: The same table as a page with the alternatives listed.
         review_record_path: JSON record of the review (rules, hashes, candidates)
             that ``confirm_selection`` reads.
-        prefer: The quality preferences that decided (the ``prefer`` argument);
-            empty when none was given.
+        prefer: The ``prefer`` argument as applied; empty when none was given.
+        rules_decided: True only when ``prefer`` / ``rank_by`` came with the
+            user's words and so decided rows; False: they only ordered the
+            suggestions and every alternative is still the user's decision.
+        user_words: The user's words recorded for the rule (empty: none).
         preferences: Every preference ``prefer`` can name, with what it does, to
-            turn a rule the user states ("the one with most images") into an
-            argument.
+            turn a rule the user states ("the one with most images", "take
+            run-01") into an argument; ``rank_by`` ranks by a table value.
         manifest_path: The ``select_series`` manifest that was reviewed.
         roles: The roles as the roll-out binds them (canonical labels).
         role_notes: How a written role was read, e.g. ``'T1' read as T1-contrast``.
@@ -126,6 +139,8 @@ class ReviewSelectionResult(SelectionState):
     rule_version: str
     rule_order: list[str]
     prefer: list[str]
+    rules_decided: bool
+    user_words: str
     preferences: dict[str, str]
     n_subject_sessions: int
     counts: dict[str, int]
@@ -162,6 +177,14 @@ def _review_questions(
             ),
             options=[
                 *item["options"],
+                *(
+                    [
+                        "all parts together: keep every part as one set for this role "
+                        "(override series 'all_parts')"
+                    ]
+                    if item["status"] == "multiple_stations"
+                    else []
+                ),
                 *([f"the suggestion: {item['suggestion']}"] if item["suggestion"] else []),
                 "exclude this subject-session",
             ],
@@ -175,12 +198,13 @@ def _review_questions(
             ReviewQuestion(
                 question=(
                     f"Or one rule for these {len(alternatives)} rows instead of a pick each? "
-                    "E.g. 'the one with most images', 'the thinnest slices', 'the latest "
-                    "series', or 'take the suggestions'."
+                    "E.g. 'the one with most images', 'the thinnest slices', 'take run-01', "
+                    "'the highest CNR in the MRIQC table', or 'take the suggestions'."
                 ),
                 options=[
-                    f"a rule: {again.replace('<PREFER>', repr(['most_slices']))} (or another "
-                    "preference from `preferences`), then show the new review",
+                    f"a rule the user states: {again.replace('<PREFER>', repr(['most_slices']))} "
+                    "(or another name from `preferences`, or rank_by for a table value), with "
+                    "user_words=<their words, verbatim>, then show the new review",
                     "take the suggestions: confirm_selection(..., take_suggestions=True)",
                     "decide each row",
                 ],
@@ -298,9 +322,11 @@ def _check_selection_index(folder: Path, stem: str, index_path: str, recorded_sh
 def review_selection(
     manifest_path: Path,
     roles: list[str | list[str]],
-    prefer: list[PreferenceName] | None = None,
+    prefer: list[str] | None = None,
     output_dir: Path | None = None,
     check_same_visit: bool = True,
+    rank_by: RankBy | None = None,
+    user_words: str = "",
 ) -> ReviewSelectionResult:
     """Use this after select_series and before rolling a multi-input pipeline out.
 
@@ -316,9 +342,16 @@ def review_selection(
     candidates is ``needs_decision`` with a suggestion and its reason; series
     covering different parts of the body (slabs, stations, in any orientation)
     are ``multiple_stations``; same-day studies of one subject kept as separate
-    sessions are compared (``same_visit?``). Other statuses: ``ok``,
+    sessions are compared (``same_visit?``); a lone candidate whose study is
+    labelled for another body region, or that covers much less than the role's
+    candidates elsewhere, is asked about. Other statuses: ``ok``,
     ``only_derived`` (only a reformat or processed copy exists), ``missing``.
     Nothing is selected until ``confirm_selection``.
+
+    ``prefer`` / ``rank_by`` without ``user_words`` only ORDER the suggestions:
+    they never turn a row to decide into ``ok``. Rows are decided by the user,
+    through ``confirm_selection`` with their reply (or ``take_suggestions``
+    after they agreed), or by a rule they stated, passed with ``user_words``.
 
     Args:
         manifest_path: The ``selection_path`` of ``select_series``
@@ -330,10 +363,18 @@ def review_selection(
             role: ``"T2|STIR"``, ``"T2 or STIR"`` or ``["T2", "STIR"]`` picks
             one series per session among both sequences; the role is then
             called ``T2|STIR``.
-        prefer: Only when the user stated a rule: the preferences that then
-            decide among alternatives, in order, e.g. ``["most_slices"]`` for
-            "the one with most images", ``["latest_series"]`` for "the last
-            one". Leave it out otherwise.
+        prefer: Only when the user stated a rule, with ``user_words``: the
+            preferences that then decide among alternatives, in order, e.g.
+            ``["most_slices"]`` for "the one with most images",
+            ``["latest_series"]`` for "the last one", ``["run:1"]`` for "take
+            run-01". Without ``user_words`` they only order the suggestions.
+        rank_by: Only when the user asked to rank by a table value, with
+            ``user_words``: e.g. ``{"table": ".../derivatives/mriqc/T1w.csv",
+            "column": "cnr", "order": "max", "join": ["subject", "session",
+            "run"]}`` for "the T1w with the highest CNR". No script needed.
+        user_words: The user's words that asked for ``prefer`` / ``rank_by``,
+            verbatim (e.g. "bei Wiederholungen jeweils run-01"). Never your own
+            choice of a rule: leave it empty unless the user said it.
         output_dir: Optional; leave it out. Folder for the review files, by
             default next to the manifest.
         check_same_visit: Optional; leave it out. False only after the user
@@ -356,6 +397,7 @@ def review_selection(
     from medmcp_cohort.engine.dataset_query import markdown_table
     from medmcp_cohort.engine.review import (
         PREFERENCES,
+        RANK_BY_TEXT,
         SESSION_NOTE,
         UNRESOLVED,
         describe_series,
@@ -379,6 +421,8 @@ def review_selection(
         prefer=list(prefer) if prefer else None,
         output_dir=output_dir,
         check_same_visit=check_same_visit,
+        rank_by=dict(rank_by) if rank_by else None,
+        user_words=user_words,
     )
     notice = " ".join(part for part in (notice, files.notice) if part)
     counts = review.counts()
@@ -390,6 +434,7 @@ def review_selection(
             session_id=row.unit[2],
             collection=row.unit[0],
             role=row.role,
+            status=row.status,
             reason=_short(row.reason, 600),
             options=[
                 describe_series(c) + (f", uid {c['series_uid']}" if c["series_uid"] else "")
@@ -441,10 +486,11 @@ def review_selection(
         "prefer=<PREFER>)"
     )
     questions = _review_questions(briefs, filtered, derived, again)
+    user_rules = [*(["rank_by"] if review.rank_by else []), *review.prefer]
     decided_by_prefer = sum(
         1
         for row in review.rows
-        if row.chosen and any(st["rule"] in review.prefer for st in row.steps)
+        if review.rules_decide and row.chosen and any(st["rule"] in user_rules for st in row.steps)
     )
     sentence = (
         f"DRAFT review (not confirmed) of {len(units)} subject-sessions x {len(review.roles)} "
@@ -454,10 +500,15 @@ def review_selection(
         f"{counts['multiple_stations']} with several parts (slabs/stations), "
         f"{counts['missing']} missing."
     )
-    if review.prefer:
+    if review.rules_decide:
         sentence += (
-            f" {decided_by_prefer} row(s) decided by the requested preference(s) "
-            f"{', '.join(review.prefer)}."
+            f" {decided_by_prefer} row(s) decided by the user's rule {review.user_words!r} "
+            f"({', '.join(user_rules)})."
+        )
+    elif user_rules:
+        sentence += (
+            f" {', '.join(user_rules)} was given without the user's words, so it only ordered "
+            "the suggestions; it decided nothing."
         )
     aside = review.counts_set_aside()
     aside_parts = [
@@ -492,10 +543,13 @@ def review_selection(
             else "show the review and ask the user whether to confirm these picks. "
         )
         + f"After the user replied, in a later turn: {confirm} (override series: a series "
-        "number, UID or path, 'suggested' or 'exclude'; take_suggestions=True when they said "
-        "to take the suggestions). A reply that is a rule ('the one with most images') "
-        f"is first applied by {again} with the matching `preferences` name, and the new "
-        "review shown. A reply that accepts ('ok', 'ja, passt so') means: call "
+        "number, UID or path, 'suggested', 'all_parts' for a multiple_stations row, or "
+        "'exclude'; take_suggestions=True when they said to take the suggestions). A reply "
+        "that is a rule ('the one with most images', 'take run-01', 'highest CNR in "
+        f"mriqc/T1w.csv') is first applied by {again} (or rank_by=...) with "
+        "user_words=<their words, verbatim>, and the new review shown. Never pass prefer or "
+        "rank_by you chose yourself to settle a question: without user_words they only order "
+        "the suggestions. A reply that accepts ('ok', 'ja, passt so') means: call "
         "confirm_selection now with that reply. The selection is final only when "
         "confirm_selection returns confirmed_path; the review files are drafts."
     )
@@ -527,7 +581,9 @@ def review_selection(
         rule_version=str(record["rule_version"]),
         rule_order=review.rule_order,
         prefer=list(review.prefer),
-        preferences=dict(PREFERENCES),
+        rules_decided=review.rules_decide,
+        user_words=review.user_words,
+        preferences={**PREFERENCES, "rank_by": RANK_BY_TEXT},
         n_subject_sessions=len(units),
         counts=counts,
         counts_by_role=review.counts_by_role(),
@@ -553,12 +609,13 @@ def review_selection(
             "session_note in one sentence.\n"
             "For each row in needs_decision, say why in one line and list its options with "
             "their facts (slices, thickness, coverage, overlap, time); give the suggestion as "
-            "a suggestion, never as a decision. For multiple_stations add that a pipeline "
-            "reading one series per run can take every part from the select_series manifest "
-            "instead. A row marked same_visit? asks whether same-day studies are one visit "
-            "(keep one session, exclude the other) or separate visits (keep both).\n"
-            "Never claim a rule was applied unless this result says so in `prefer`: a rule "
-            "the user states is applied by calling review_selection again with prefer.\n"
+            "a suggestion, never as a decision. For multiple_stations offer: one part, all "
+            "parts together (one set for the role), or exclude. A row marked same_visit? asks "
+            "whether same-day studies are one visit (keep one session, exclude the other) or "
+            "separate visits (keep both).\n"
+            "Never claim a rule was applied unless rules_decided is true: a rule the user "
+            "states is applied by calling review_selection again with prefer / rank_by and "
+            "user_words=<their words>. Never answer a question yourself with prefer.\n"
             "If only_derived is not 0, say that those picks are reformats or processed "
             "copies (nothing original exists) and ask whether that is acceptable; exclude "
             "them by override if not.\n"
@@ -596,8 +653,9 @@ class SelectionOverride(TypedDict):
             session (for ``exclude``: every session of the subject).
         role: The role, as in the review (``"T1+contrast"``).
         series: The series to use (series number, series UID or path of that
-            session), ``"suggested"`` for the row's suggestion, or
-            ``"exclude"`` to leave the subject-session out.
+            session), ``"suggested"`` for the row's suggestion,
+            ``"all_parts"`` to keep every part of a multiple_stations row as one
+            set for the role, or ``"exclude"`` to leave the subject-session out.
         collection: Collection of the row, when the folder holds several.
     """
 
@@ -667,12 +725,17 @@ def confirm_selection(
     is only the DRAFT review. When the user answers the review with an
     acceptance ("ok", "ja, passt so"), call this with that reply.
 
-    Applies the user's overrides (pick another series, ``"suggested"``, or
-    ``"exclude"`` a subject-session) to the review and writes the roll-out manifest: exactly one
-    series per role per subject-session, which the roll-out binds by role
-    without guessing. Refuses while any ``needs_decision`` or
-    ``multiple_stations`` row has no override, and lists those rows;
-    ``only_derived`` picks pass, flagged in the record. Subject-sessions with a
+    Applies the user's overrides (pick another series, ``"suggested"``,
+    ``"all_parts"`` to keep every part of a multiple_stations row as one set, or
+    ``"exclude"`` a subject-session) to the review and writes the roll-out
+    manifest: one series per role per subject-session (a kept set of parts: one
+    row per part, numbered in ``part``). Refuses while any ``needs_decision`` or
+    ``multiple_stations`` row has no override, and lists those rows. When the
+    reply does not answer an open row (a needs_decision, multiple_stations or
+    only_derived row: it neither accepts, nor names the row, its series or a
+    rule for all rows), nothing is confirmed and those rows are returned as
+    still open: ask the user about them. ``only_derived`` picks the reply
+    accepts pass, flagged in the record. Subject-sessions with a
     missing role are left out and recorded with the reason. Every call starts
     from the review as written, so pass all overrides each time.
 
