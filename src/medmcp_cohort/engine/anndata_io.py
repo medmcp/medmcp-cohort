@@ -14,16 +14,18 @@ Patients (or patient-visits) are observations. The object is serialised to
 
 from __future__ import annotations
 
+import datetime
 from pathlib import Path
 
 import anndata as ad
 import numpy as np
 import pandas as pd
 
+from medmcp_cohort.engine.workbook import EXCEL_SUFFIXES, excel_kind, read_workbook
+
 _TSV_SUFFIXES = {".tsv", ".tab"}
 # A number written with a decimal comma (European exports): 28,09 or -3,5.
 _DECIMAL_COMMA = r"^[+-]?\d+,\d+$"
-_EXCEL_SUFFIXES = {".xlsx", ".xls"}
 
 
 def _decimal_commas_to_numbers(frame: pd.DataFrame) -> pd.DataFrame:
@@ -46,30 +48,98 @@ def _decimal_commas_to_numbers(frame: pd.DataFrame) -> pd.DataFrame:
     return frame
 
 
-def read_table(table_path: str | Path, *, header_row: int = 0) -> pd.DataFrame:
+def _cell_text(value: object) -> object:
+    """A spreadsheet cell as a CSV export would write it; missing stays missing."""
+    if value is None or (isinstance(value, float) and np.isnan(value)) or value is pd.NaT:
+        return np.nan
+    if isinstance(value, datetime.datetime):
+        midnight = value.time() == datetime.time(0)
+        return value.date().isoformat() if midnight else value.isoformat()
+    if isinstance(value, float) and value.is_integer():
+        return str(int(value))
+    return str(value)
+
+
+def _workbook_like_csv(frame: pd.DataFrame) -> pd.DataFrame:
+    """Spreadsheet columns the cohort file can store, as in the CSV path.
+
+    Excel hands back typed cells: date columns (which ``.h5ad`` cannot store)
+    and columns mixing numbers and text (``1.5`` next to ``<1``, which it cannot
+    store either). Those become text the way a CSV export writes them
+    (``1960-01-01``, ``1.5``, ``<1``); number and text columns are unchanged.
+    """
+    for column in frame.columns:
+        series = frame[column]
+        if pd.api.types.is_datetime64_any_dtype(series.dtype):
+            frame[column] = pd.Series(
+                [_cell_text(v) for v in series.tolist()], index=series.index, dtype=object
+            )
+        elif series.dtype == object:
+            kinds = {type(v) for v in series.dropna().tolist()}
+            if kinds and kinds <= {int, float}:
+                frame[column] = pd.to_numeric(series)
+            elif len(kinds) > 1 or (kinds and not kinds <= {str}):
+                frame[column] = pd.Series(
+                    [_cell_text(v) for v in series.tolist()], index=series.index, dtype=object
+                )
+    return frame
+
+
+def read_table(
+    table_path: str | Path, *, header_row: int = 0, sheet: str | None = None
+) -> pd.DataFrame:
     """Read a clinical/biomarker table into a DataFrame.
 
     Real-world tables vary: a header may sit below a merged title row, and files
     arrive as CSV, TSV, or Excel. Pass ``header_row`` to select the header line
     rather than assuming the first row.
 
+    An Excel-named file is read by what its bytes hold (see
+    :mod:`medmcp_cohort.engine.workbook`): ``.xlsx`` with openpyxl, legacy
+    ``.xls`` with xlrd, an HTML page or a CSV saved as ``.xls`` as its table.
+    The first sheet is read unless ``sheet`` names another; how the file was
+    read is listed in ``frame.attrs["read_notes"]``.
+
     Args:
         table_path: Path to a ``.csv``, ``.tsv``/``.tab``, or ``.xlsx``/``.xls`` file.
         header_row: Zero-based row index holding the column names (default 0).
+        sheet: Excel sheet name (default: the first sheet). Ignored for text files.
 
     Returns:
         The parsed table as a pandas DataFrame.
 
     Raises:
         FileNotFoundError: If the file does not exist.
-        ValueError: If the file extension is not a supported format.
+        ValueError: If the format is not supported, the workbook is encrypted or
+            damaged, the sheet does not exist, or the first of several sheets
+            holds no table.
     """
     path = Path(table_path)
     if not path.is_file():
         raise FileNotFoundError(f"table not found: {path}")
     suffix = path.suffix.lower()
-    if suffix in _EXCEL_SUFFIXES:
-        return pd.read_excel(path, header=header_row)
+    notes: list[str] = []
+    if suffix in EXCEL_SUFFIXES:
+        kind = excel_kind(path)
+        if kind != "text":
+            book = read_workbook(path, kind=kind, sheet=sheet, header=header_row)
+            frame = book.frame
+            if sheet is None and len(book.sheets) > 1 and (len(frame) < 1 or frame.shape[1] < 2):
+                raise ValueError(
+                    f"the first sheet of {path.name}, {book.sheet!r}, holds no table (a note "
+                    f"or a cover page); the workbook's sheets: {book.sheets}. Pass "
+                    "sheet='<name>' to read the one with the data."
+                )
+            if len(book.sheets) > 1:
+                book.notes.append(
+                    f"sheet {book.sheet!r} of {len(book.sheets)} ({', '.join(book.sheets)}) "
+                    "was read; pass sheet='<name>' for another"
+                )
+            frame = _decimal_commas_to_numbers(_workbook_like_csv(frame))
+            frame.attrs["read_notes"] = book.notes
+            return frame
+        notes.append(f"{path.name} is a text table with an Excel name; read as CSV")
+        suffix = ".csv"
     if suffix in _TSV_SUFFIXES:
         return pd.read_csv(path, sep="\t", header=header_row)
     if suffix == ".csv":
@@ -77,7 +147,9 @@ def read_table(table_path: str | Path, *, header_row: int = 0) -> pd.DataFrame:
         frame = pd.read_csv(
             path, header=header_row, sep=None, engine="python", encoding="utf-8-sig"
         )
-        return _decimal_commas_to_numbers(frame)
+        frame = _decimal_commas_to_numbers(frame)
+        frame.attrs["read_notes"] = notes
+        return frame
     raise ValueError(
         f"unsupported table format {suffix!r}; expected .csv, .tsv, .tab, .xlsx, or .xls"
     )

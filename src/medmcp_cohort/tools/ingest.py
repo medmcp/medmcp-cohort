@@ -30,14 +30,15 @@ def ingest_table(
     index_col: str | None = None,
     header_row: int = 0,
     session_col: str | None = None,
+    sheet: str | None = None,
 ) -> IngestResult:
-    """Ingest a clinical/biomarker CSV/TSV/XLSX into an AnnData cohort (.h5ad).
+    """Ingest a clinical/biomarker CSV/TSV/XLSX/XLS into an AnnData cohort (.h5ad).
 
     Patients (or patient-visits) become observations; numeric columns become the
     feature matrix and every column is retained for grouping and analysis.
 
     Args:
-        table_path: Absolute path to the input ``.csv``/``.tsv``/``.xlsx`` table.
+        table_path: Absolute path to the input ``.csv``/``.tsv``/``.xlsx``/``.xls`` table.
         output_dir: Workspace directory for the output ``.h5ad``. Writing
             outside this directory is not permitted.
         index_col: Optional column to use as the subject identifier/index.
@@ -45,6 +46,8 @@ def ingest_table(
             sheet has a title row above the header).
         session_col: Optional session/timepoint column for longitudinal data;
             observations are then keyed by subject and session.
+        sheet: Excel sheet name (default: the first sheet). The dataset's table
+            inventory names a workbook's sheets.
 
     Returns:
         An :class:`IngestResult` describing the written cohort.
@@ -53,7 +56,7 @@ def ingest_table(
     # importing it eagerly makes every stack-discovery handshake pay the full cost.
     from medmcp_cohort.engine import dataframe_to_anndata, read_table, save_anndata
 
-    frame = read_table(table_path, header_row=header_row)
+    frame = read_table(table_path, header_row=header_row, sheet=sheet)
     adata = dataframe_to_anndata(frame, index_col=index_col, session_col=session_col)
     dest = save_anndata(adata, Path(output_dir) / f"{Path(table_path).stem}.h5ad")
 

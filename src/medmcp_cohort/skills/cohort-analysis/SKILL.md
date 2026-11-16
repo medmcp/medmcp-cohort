@@ -152,8 +152,9 @@ and **escalate the rest to the user**.
 4. If the user states the convention (e.g. "the subject is the number after
    `sub-`"), pass it back as `id_pattern` (a regex like `sub-(?P<subject>\d+)`)
    and re-run — don't try to encode it in the data.
-5. Tables may have a header below a title row, or arrive as `.xlsx`. Inspect
-   first; pass the correct `header_row` rather than assuming the first line.
+5. Tables may have a header below a title row, or arrive as `.xlsx` or legacy
+   `.xls`. Inspect first; pass the correct `header_row` rather than assuming the
+   first line, and `sheet` when the data is not on a workbook's first sheet.
 6. **Longitudinal (subject + session):** when there are several masks per subject
    (timepoints), pass `session_pattern` (e.g. `study(?P<session>\d+)` or
    `ses-(?P<session>\w+)`) to `extract_lesion_volume`, ingest the clinical table

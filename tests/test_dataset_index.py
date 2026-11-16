@@ -992,7 +992,7 @@ def test_table_inventory_header_shapes(tmp_path: Path) -> None:
     assert info.date_columns == ["Visit 1 Date", "Visit 2 Date"]
     assert info.subject_columns == ["ID"]
 
-    (tmp_path / "broken.xlsx").write_bytes(b"not a workbook")
+    (tmp_path / "broken.xlsx").write_bytes(b"PK\x03\x04not a workbook")
     assert "could not be read" in describe_table(tmp_path / "broken.xlsx", tmp_path).note
     assert not is_inventory_candidate(tmp_path / "participants.tsv")
     assert not is_inventory_candidate(tmp_path / "sub-01_ses-01_scans.tsv")

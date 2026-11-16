@@ -9,6 +9,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- Legacy Excel 97-2003 `.xls` tables (pandas with xlrd): `ingest_table` and
+  `merge_biomarkers` read them, and the dataset table inventory describes
+  them (it used to list "legacy .xls not read"). Both tools take `sheet=`
+  (default: the first sheet; a cover sheet first is refused with the sheet
+  names), and the inventory names a workbook's other sheets. An Excel-named
+  file is read by what its bytes hold: an HTML page or a CSV saved as `.xls`
+  (common exports) is read as its table, an `.xlsx` renamed `.xls` as an
+  `.xlsx`. Encrypted, damaged, truncated or Excel 2003 XML files are refused
+  with a specific message (the inventory lists it as the table's note).
+
 - Tool annotations for a stack-agnostic core: every tool declares
   `readOnlyHint`, `destructiveHint`, `idempotentHint` and `openWorldHint`
   explicitly (reasons per tool in `server.py`). No tool is
@@ -20,6 +30,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   value as an MCP client lists it; the image workflow checks the label.
 
 ### Fixed
+
+- Workbook date columns and columns mixing numbers and text (`1.5` next to
+  `<1`) no longer stop `ingest_table`/`merge_biomarkers` with an `.h5ad` write
+  error; they are kept as text, as the CSV path gives them, and decimal-comma
+  columns in a workbook become numbers as in the CSV path.
 
 - `define_cohort` never overwrites its input cohort. The default output name
   is `<input name>_filtered` (it was `cohort`, which in the input's own folder
