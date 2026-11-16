@@ -464,3 +464,45 @@ def test_bids_acq_plane_against_the_geometry_is_flagged(tmp_path: Path) -> None:
     assert "but the BIDS name says acq-coronal (coronal)" in coronal["plane_evidence"]
     assert "plane conflict" in coronal["problems"]
     assert "plane conflict" not in axial["problems"]
+
+
+def test_studies_of_one_sitting_on_one_scanner_are_one_exam(tmp_path: Path) -> None:
+    """UPENN-GBM: studies minutes apart on one scanner are one exam; 48 minutes is not."""
+    root = tmp_path / "upenn"
+    for uid, description, time in (
+        ("1.3.1", "BRAIN^SPECTROSCOPY", "083325"),
+        ("1.3.2", "BRAIN^ROUTINE", "084500"),
+    ):
+        _stack(
+            root / uid,
+            patient="UPENN-3",
+            study_uid=uid,
+            study_description=description,
+            description="T1",
+            time=time,
+            n=20,
+            number=1,
+            modality="MR",
+            Manufacturer="SIEMENS",
+            ManufacturerModelName="TrioTim",
+        )
+    frame = build_series_index(root).frame
+    assert frame["session_id"].nunique() == 1
+    assert set(frame["study_relation"]) == {"same exam"}
+    assert frame["problems"].str.contains("one sitting on one scanner").all()
+
+    root = tmp_path / "cptac"
+    for uid, description, time in (("1.2.1", "CT ABD", "112855"), ("1.2.2", "CT CHEST", "121635")):
+        _stack(
+            root / uid,
+            patient="C3L-03743",
+            study_uid=uid,
+            study_description=description,
+            description="AX",
+            time=time,
+            n=20,
+            number=1,
+            Manufacturer="SIEMENS",
+            ManufacturerModelName="TrioTim",
+        )
+    assert build_series_index(root).frame["session_id"].nunique() == 2

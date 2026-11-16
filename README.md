@@ -495,11 +495,12 @@ How the labels are derived:
   time, scanner and position: ACRIN 300 stored twice) and a **fragment** (at
   most 3 images beside a study with ten times as many: CPTAC C3L-03622) join
   the study they belong to; studies with only reports or segmentations join
-  the exam; and studies with one StudyDescription or interleaving scan times
-  are **one exam** split into several studies (UPENN-GBM). Studies with
-  different descriptions and scan times that do not interleave (an abdomen CT
-  and a chest CT, CPTAC C3L-03743; ReMIND `Preop` and `Intraop`; head and
-  C-spine), or MR series from scanners of different makers, are **separate
+  the exam; and studies with one StudyDescription, interleaving scan times, or
+  scans on one scanner model within 15 minutes of each other are **one exam**
+  split into several studies (UPENN-GBM routine + spectroscopy; C/T/L-spine).
+  Studies with different descriptions and scan times that do not interleave (an
+  abdomen CT and a chest CT 48 minutes apart, CPTAC C3L-03743; ReMIND `Preop` and
+  `Intraop`; head and C-spine two hours apart), or MR series from scanners of different makers, are **separate
   exams**: sessions `<date>_<StudyDescription>`, ordered by time, with the
   same `session_date`. `study_relation` says `separate exam`, `same exam`,
   `copy` or `fragment` (empty for a study alone on its day),

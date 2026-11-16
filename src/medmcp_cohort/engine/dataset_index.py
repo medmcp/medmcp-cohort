@@ -3628,6 +3628,7 @@ def _same_date_components(
     spans: dict[str, tuple[str, str] | None],
     vendors: dict[str, str] | None = None,
     described: dict[str, str] | None = None,
+    scanners: dict[str, str] | None = None,
 ) -> list[list[str]]:
     """Group same-date studies into exams; see :func:`_split_same_date_studies`.
 
@@ -3637,6 +3638,7 @@ def _same_date_components(
     """
     vendors = vendors or {}
     described = described or {}
+    scanners = scanners or {}
     parent = {uid: uid for uid in studies}
 
     def find(uid: str) -> str:
@@ -3657,6 +3659,7 @@ def _same_date_components(
                 or (
                     study_key(described.get(first, "")) != study_key(described.get(second, ""))
                     and apart
+                    and not _one_sitting(first, second, spans, scanners)
                 )
                 or (
                     bool(vendors.get(first))
@@ -3675,6 +3678,53 @@ def _same_date_components(
         return min(times) if times else "99"
 
     return sorted(components.values(), key=start)
+
+
+#: Studies on one scanner whose scans follow within this many minutes are one
+#: sitting (UPENN-GBM: a routine and a spectroscopy study minutes apart; a spine
+#: exam stored as C-, T- and L-spine studies).
+SAME_SITTING_GAP_MIN: Final = 15
+
+
+def _minutes(text: str) -> float | None:
+    parsed = parse_time(text)
+    if not parsed:
+        return None
+    hours, minutes, seconds = (int(part) for part in parsed.split(":"))
+    return hours * 60 + minutes + seconds / 60
+
+
+def _one_sitting(
+    first: str,
+    second: str,
+    spans: dict[str, tuple[str, str] | None],
+    scanners: dict[str, str],
+) -> bool:
+    """Two studies acquired on one scanner model, one right after the other."""
+    a, b = spans[first], spans[second]
+    model = scanners.get(first, "")
+    if a is None or b is None or not model or model != scanners.get(second, ""):
+        return False
+    starts = [_minutes(a[0]), _minutes(b[0])]
+    ends = [_minutes(a[1]), _minutes(b[1])]
+    if None in starts or None in ends:
+        return False
+    gap = max(starts) - min(ends)  # type: ignore[type-var]  # None ruled out above
+    return gap <= SAME_SITTING_GAP_MIN
+
+
+def study_scanner(group: pd.DataFrame) -> str:
+    """Manufacturer and model of a study's original image series, or '' if not one."""
+    images = rows(
+        group,
+        (col(group, "object_kind") == "image") & (col(group, "is_derived").astype(str) != "True"),
+    )
+    scanners = {
+        f"{maker} {model}".strip().lower()
+        for maker, model in zip(col(images, "manufacturer"), col(images, "model"), strict=True)
+        if str(model).strip()
+    }
+    return next(iter(scanners)) if len(scanners) == 1 else ""
 
 
 def _describe_study(uid: str, part: pd.DataFrame) -> str:
@@ -3700,9 +3750,10 @@ def _split_same_date_studies(frame: pd.DataFrame) -> None:
       their MR series come from scanners of different manufacturers (dcm_qa's
       ``DEV``: a GE and a Siemens study);
     - otherwise they are one exam stored as several studies (``same exam``):
-      interleaved scan times, or one description (UPENN-GBM's repeated
+      interleaved scan times, one description (UPENN-GBM's repeated
       ``BRAIN^ROUTINE`` studies of one visit; the same exam under two UIDs with
-      identical times, cmb-mml).
+      identical times, cmb-mml), or one sitting on one scanner model (scans within
+      :data:`SAME_SITTING_GAP_MIN` minutes: UPENN-GBM routine + spectroscopy).
 
     Separate exams get the session label ``<date>_<StudyDescription>``, ordered by
     time on that date; ``session_date`` stays the date, and ``visit_id`` keeps the
@@ -3750,7 +3801,8 @@ def _split_same_date_studies(frame: pd.DataFrame) -> None:
         words = {uid: timepoint_word(described[uid]) for uid in mains}
         spans = {uid: image_time_span(parts[uid]) for uid in mains}
         vendors = {uid: study_mr_vendor(parts[uid]) for uid in mains}
-        ordered = _same_date_components(mains, words, spans, vendors, described)
+        scanners = {uid: study_scanner(parts[uid]) for uid in mains}
+        ordered = _same_date_components(mains, words, spans, vendors, described, scanners)
         for members in ordered:
             for uid, (_, main) in attached.items():
                 if main in members:
@@ -3765,7 +3817,8 @@ def _split_same_date_studies(frame: pd.DataFrame) -> None:
                 frame,
                 mask,
                 f"one exam stored as {len([m for m in members if m in mains])} studies on "
-                "this day (same description or interleaved scan times): one session",
+                "this day (same description, interleaved scan times, or one sitting on one "
+                "scanner): one session",
             )
         if len(ordered) < 2:
             continue
@@ -3802,6 +3855,10 @@ def _split_same_date_studies(frame: pd.DataFrame) -> None:
             )
 
 
+def _studies(n: int, one: str = "study is", many: str = "studies are") -> str:
+    return f"{n} {one if n == 1 else many}"
+
+
 def same_day_studies(frame: pd.DataFrame) -> dict[str, Any]:
     """How the DICOM studies sharing a patient and date were sorted out, in counts and words.
 
@@ -3832,23 +3889,22 @@ def same_day_studies(frame: pd.DataFrame) -> dict[str, Any]:
     parts: list[str] = []
     if counts["n_separate_exams"]:
         parts.append(
-            f"{counts['n_separate_exams']} separate exams share their day with another exam "
-            "(each counted as its own session)"
+            _studies(counts["n_separate_exams"], "separate exam shares", "separate exams share")
+            + " their day with another exam (each counted as its own session)"
         )
     if counts["n_copies"]:
         parts.append(
-            f"{counts['n_copies']} studies are the same exam stored twice (same series; counted "
-            "once)"
+            f"{_studies(counts['n_copies'])} the same exam stored twice (same series; counted once)"
         )
     if counts["n_fragments"]:
         parts.append(
-            f"{counts['n_fragments']} studies are fragments of a few images beside an exam "
+            f"{_studies(counts['n_fragments'])} a fragment of a few images beside an exam "
             "(counted with that exam)"
         )
     if counts["n_same_exam"]:
         parts.append(
-            f"{counts['n_same_exam']} studies are parts of one exam split into several "
-            "studies (counted once)"
+            f"{_studies(counts['n_same_exam'])} part of one exam split into several studies "
+            "(counted once)"
         )
     plural = "day holds" if counts["n_days"] == 1 else "days hold"
     note = (
