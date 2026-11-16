@@ -256,7 +256,7 @@ def _shifted(dates: dict[str, list[str]]) -> Callable[[Tree], None]:
 
 
 def same_day_repeat(t: Tree) -> None:
-    """One study with the T1 repeated (motion), and a second same-day study."""
+    """One study with the T1 repeated (motion), and a second same-day study (its own exam)."""
     for number, key in ((3, "T1 first"), (7, "T1 repeat")):
         t.dicom_series(
             f"P001/study1/SE{number}",
@@ -271,8 +271,9 @@ def same_day_repeat(t: Tree) -> None:
         "P001/study2/SE1",
         key="FLAIR control",
         person="P001",
-        visit="v1",
+        visit="v2",
         date="2023-05-02",
+        order=2,
         preset=FLAIR,
         study_key="control",
         study_description="MRT Schaedel Kontrolle",

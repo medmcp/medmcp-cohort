@@ -82,6 +82,9 @@ INDEX_COLUMNS: Final[tuple[str, ...]] = (
     "session_index",
     "days_since_first_session",
     "days_basis",
+    "visit_id",
+    "study_relation",
+    "related_study_uid",
     "study_uid",
     "study_description",
     "series_uid",
@@ -133,8 +136,43 @@ INDEX_COLUMNS: Final[tuple[str, ...]] = (
     "slice_spacing_spread_mm",
     "center_mm",
     "extent_mm",
+    "z_min_mm",
+    "z_max_mm",
+    "z_coverage_share",
+    "kernel",
+    "b_values",
+    "n_b_values",
+    "max_b_value",
+    "images_per_position",
+    "diffusion_role",
+    "run",
+    "acq",
+    "ses",
+    "bids_entities",
     "header_issues",
     "problems",
+)
+
+#: Columns added in schema 8: the visit (date) grouping beside the exam
+#: (``session_id``), how same-day studies relate, coverage, CT kernel, diffusion
+#: b-values and the BIDS entities.
+NEW_IN_SCHEMA_8: Final[tuple[str, ...]] = (
+    "visit_id",
+    "study_relation",
+    "related_study_uid",
+    "z_min_mm",
+    "z_max_mm",
+    "z_coverage_share",
+    "kernel",
+    "b_values",
+    "n_b_values",
+    "max_b_value",
+    "images_per_position",
+    "diffusion_role",
+    "run",
+    "acq",
+    "ses",
+    "bids_entities",
 )
 
 #: Columns added after schema 3; an older index without them still loads (empty).
@@ -144,10 +182,11 @@ OPTIONAL_COLUMNS: Final[tuple[str, ...]] = (
     "study_description",
     "n_frames",
     "days_basis",
+    *NEW_IN_SCHEMA_8,
 )
 
 #: Version of the index layout; bump when columns or their meaning change.
-INDEX_SCHEMA_VERSION: Final = 7
+INDEX_SCHEMA_VERSION: Final = 8
 #: Folder inside a dataset that holds the index and the tables derived from it.
 INDEX_DIRNAME: Final = ".medmcp"
 INDEX_FILENAME: Final = "series_index.csv"
@@ -416,6 +455,12 @@ DICOM_DATE_TAGS: Final = (
     "SeriesDate",
     "ContentDate",
 )
+#: Private b-value tags: ``{private creator: (creator tag, value tag)}``.
+_B_VALUE_TAGS: Final[dict[str, tuple[int, int]]] = {
+    "GEMS_PARM_01": (0x00430010, 0x00431039),
+    "SIEMENS MR HEADER": (0x00190010, 0x0019100C),
+    "Philips Imaging DD 001": (0x20010010, 0x20011003),
+}
 _FAST_TAGS: Final = [
     "SeriesInstanceUID",
     "ImageOrientationPatient",
@@ -437,6 +482,10 @@ _FAST_TAGS: Final = [
     "DoubleFloatPixelData",
     # Per-instance visit dates: one UID over several dates is noted.
     *DICOM_DATE_TAGS,
+    # Per-instance b-values: the standard tag, then GE, Siemens and Philips private
+    # tags with their creators (a b0 and a b1400 image can share one series).
+    "DiffusionBValue",
+    *(tag for pair in _B_VALUE_TAGS.values() for tag in pair),
 ]
 #: Values longer than this many bytes are not read, only located (PixelData).
 _DEFER_BYTES: Final = 512
@@ -1229,6 +1278,8 @@ class _DicomSeries:
     dates: set[str] = field(default_factory=lambda: set())
     study: str = ""
     notes: list[str] = field(default_factory=lambda: [])
+    #: The b-value of each instance that records one (s/mm²).
+    b_values: list[float] = field(default_factory=lambda: [])
 
 
 def _floats(value: object, length: int) -> tuple[float, ...] | None:
@@ -1339,6 +1390,50 @@ def mosaic_images(ds: pydicom.Dataset) -> int | None:
         return int(number) if number is not None and number >= 1 else None
     except Exception:  # a malformed CSA header is as good as none
         return None
+
+
+def z_range(corners: np.ndarray) -> tuple[float, float] | None:
+    """Lowest and highest patient z (head-foot axis, mm) of a stack's corner points.
+
+    The z axis points to the head in both DICOM (LPS) and NIfTI (RAS) space, so
+    the range compares across series of any orientation: what a series covers
+    from foot to head.
+    """
+    if corners.size == 0 or not np.isfinite(corners).all():
+        return None
+    return float(corners[:, 2].min()), float(corners[:, 2].max())
+
+
+def _dicom_corners(
+    positions: Sequence[tuple[float, ...]],
+    iop: tuple[float, ...] | None,
+    spacing: tuple[float, ...] | None,
+    rows_px: float | None,
+    columns_px: float | None,
+) -> np.ndarray:
+    """The four in-plane corners of every slice (the slice positions alone without geometry)."""
+    origins = np.asarray(positions, dtype=float).reshape(-1, 3)
+    if iop is None or spacing is None or not rows_px or not columns_px:
+        return origins
+    along_row = np.asarray(iop[:3]) * spacing[1] * (columns_px - 1)
+    along_column = np.asarray(iop[3:]) * spacing[0] * (rows_px - 1)
+    offsets = np.array([np.zeros(3), along_row, along_column, along_row + along_column])
+    return (origins[:, None, :] + offsets[None, :, :]).reshape(-1, 3)
+
+
+def _enhanced_b_values(ds: pydicom.Dataset) -> list[float]:
+    """b-values of the frames of an enhanced multi-frame instance (MRDiffusionSequence)."""
+    values: list[float] = []
+    try:
+        for item in ds.get("PerFrameFunctionalGroupsSequence") or []:
+            diffusion = item.get("MRDiffusionSequence")
+            if diffusion:
+                value = _number(diffusion[0].get("DiffusionBValue"))
+                if value is not None:
+                    values.append(value)
+    except (AttributeError, IndexError, KeyError, TypeError):
+        return []
+    return values
 
 
 def _center_text(point: np.ndarray) -> str:
@@ -1544,6 +1639,13 @@ def _dicom_row(
             normal = np.cross(np.asarray(iop[:3]), np.asarray(iop[3:]))
             along = np.asarray(series.positions) @ normal
             row["extent_mm"] = _round(float(np.ptp(along)) + (thickness or measured or 0.0), 1)
+        if len(planes) <= 1:
+            span = z_range(_dicom_corners(series.positions, iop, spacing, rows_px, columns_px))
+            if span is not None:
+                row["z_min_mm"], row["z_max_mm"] = _round(span[0], 1), _round(span[1], 1)
+    row["kernel"] = "\\".join(
+        part for part in _text(ds.get("ConvolutionKernel")).split("\\") if part
+    )
     if not enhanced:
         gaps = _instance_gaps(series.instance_numbers)
         row["instance_gaps"] = "" if gaps is None else gaps
@@ -1558,6 +1660,9 @@ def _dicom_row(
         )
 
     texts = [("description", description), ("protocol", protocol), ("sequence name", sequence_name)]
+    n_volumes = _dicom_volumes(series, image_type, int(n_frames or 0), frame_positions)
+    b_values = (_enhanced_b_values(ds) if enhanced else []) or series.b_values
+    shells, n_shells, top_b = b_value_facts(b_values)
     label = classify_sequence(
         texts,
         modality=modality,
@@ -1568,14 +1673,18 @@ def _dicom_row(
             scanning_sequence=_text(ds.get("ScanningSequence")),
             image_type=image_type,
             kernel=_text(ds.get("ConvolutionKernel")),
-            n_volumes=_dicom_volumes(series, image_type, int(n_frames or 0), frame_positions),
-            b_value=_number(
-                _dicom_value(ds, "DiffusionBValue", "MRDiffusionSequence", "DiffusionBValue")
-            ),
+            n_volumes=n_volumes,
+            b_value=max(b_values) if b_values else None,
         ),
     )
     row["sequence"], row["sequence_evidence"] = label.label, label.evidence
     row["sequence_confidence"] = label.confidence
+    row["images_per_position"] = n_volumes if n_volumes else ""
+    # An ADC map is computed from the b-images; the b-value its header repeats is
+    # not one of its own, so only diffusion-weighted images carry b-values.
+    if label.label == "DWI" or (label.label != "ADC" and isinstance(top_b, int) and top_b > 0):
+        row["b_values"], row["n_b_values"], row["max_b_value"] = shells, n_shells, top_b
+    row["diffusion_role"] = diffusion_role(label.label, image_type, description, n_shells)
     agent = ds.get("ContrastBolusAgent")
     # The protocol name is often the exam protocol ("HEAD + GAD") shared by every
     # series of the study, so it is only read when there is no description.
@@ -1616,7 +1725,7 @@ def _dicom_row(
         or image_type[1:2] == ("SECONDARY",)
         or (kinds & _DERIVED_IMAGE_TYPES and not mpr_acquisition)
         or modality in _DERIVED_MODALITIES
-        or label.label in {"ADC", "segmentation"}
+        or label.label in {"ADC", "segmentation", "T1map"}
         or _DERIVED_NAME.search(description) is not None
     )
     secondary_capture = _text(ds.get("SOPClassUID")).startswith(_SECONDARY_CAPTURE_UID)
@@ -1918,6 +2027,99 @@ def _describe_frames(
         )
 
 
+def _private_number(value: object, binary_float: bool) -> float | None:
+    """The first number of a private element, also when it was read as raw bytes.
+
+    *binary_float* says the element holds a 4-byte float (Philips FL) rather than
+    text numbers (GE and Siemens IS), which matters when its VR is unknown.
+    """
+    if isinstance(value, bytes):
+        if binary_float:
+            return float(np.frombuffer(value[:4], dtype="<f4")[0]) if len(value) >= 4 else None
+        value = value.decode("ascii", "ignore")
+    if isinstance(value, str):
+        value = re.split(r"[\\\s\x00]+", value.strip("\x00 "))[0]
+    elif isinstance(value, (list, tuple, MultiValue)):
+        items = cast("Sequence[object]", value)
+        value = items[0] if items else None
+    return _number(value)
+
+
+def instance_b_value(ds: pydicom.Dataset) -> float | None:
+    """The diffusion b-value of one instance (s/mm²), or None when it records none.
+
+    Read from DiffusionBValue (0018,9087), else from the vendor's private tag when
+    its private creator is present: GE (0043,1039) (first value, a 10^9 offset
+    removed), Siemens (0019,100C), Philips (2001,1003).
+    """
+    value = _number(ds.get("DiffusionBValue"))
+    if value is not None:
+        return value
+    for creator, (creator_tag, value_tag) in _B_VALUE_TAGS.items():
+        try:
+            if creator_tag not in ds or value_tag not in ds:
+                continue
+            if _text(ds[creator_tag].value) != creator:
+                continue
+            binary = creator.startswith("Philips")
+            number = _private_number(ds[value_tag].value, binary_float=binary)
+        except (KeyError, ValueError, TypeError, AttributeError, IndexError):
+            continue
+        if number is None or not np.isfinite(number) or number < 0:
+            continue
+        while number >= 1e9:  # GE adds 10^9 to some b-values
+            number -= 1e9
+        return number
+    return None
+
+
+#: b-values closer than this (s/mm²) are one shell (995, 1000 and 1005 are b=1000).
+B_SHELL_TOLERANCE: Final = 50.0
+
+
+def b_value_facts(values: Sequence[float]) -> tuple[str, int | str, int | str]:
+    """``b_values`` (distinct shells ``0;1400``), their number and the largest, from raw values.
+
+    Values are rounded to the nearest :data:`B_SHELL_TOLERANCE` to form shells.
+    Empty strings when no value is known.
+    """
+    if not values:
+        return "", "", ""
+    shells = sorted({int(round(value / B_SHELL_TOLERANCE) * B_SHELL_TOLERANCE) for value in values})
+    return ";".join(str(shell) for shell in shells), len(shells), shells[-1]
+
+
+_TRACE_WORD = re.compile(r"(?<![a-z])(?:trace\w*|isotropic|cmb|combined)(?![a-z])", re.I)
+_CALCULATED_WORD = re.compile(r"(?<![a-z])(?:calc\w*|computed|synthetic|cdwi)(?![a-z])", re.I)
+_DIFFUSION_MAP_WORD = re.compile(r"(?<![a-z])(?:fa|colfa|eadc|exp|md|tensor)(?![a-z])", re.I)
+
+
+def diffusion_role(
+    sequence: str, image_type: Sequence[str], description: str, n_b_values: int | str
+) -> str:
+    """What a diffusion series holds: ``acquired``, ``trace``, ``computed``, ``ADC`` or ``map``.
+
+    Empty for a series that is not diffusion. ``acquired`` is an original series
+    of b-images (one or several b-values); ``trace`` the vendor's direction-averaged
+    trace image; ``computed`` a b-value calculated from others (Siemens
+    ``CALC_BVALUE``); ``map`` an FA or exponential-ADC map.
+    """
+    if sequence == "ADC":
+        return "ADC"
+    if sequence != "DWI":
+        return ""
+    kinds = {part.strip().upper() for part in image_type}
+    if kinds & {"FA", "EADC", "EXP", "TENSOR"} or _DIFFUSION_MAP_WORD.search(description):
+        return "map"
+    if kinds & {"CALC_BVALUE", "CALC BVALUE"} or _CALCULATED_WORD.search(description):
+        return "computed"
+    if kinds & {"TRACEW", "TRACE", "ISOTROPIC"} or _TRACE_WORD.search(description):
+        return "trace"
+    if "DERIVED" in kinds and n_b_values in ("", 0):
+        return ""
+    return "acquired"
+
+
 def _index_dicom(
     dataset: str, root: Path, paths: Sequence[Path], problems: list[Problem]
 ) -> list[dict[str, object]]:
@@ -1967,6 +2169,9 @@ def _index_dicom(
         series.times.add(parse_time(ds.get("SeriesTime")))
         series.dates.add(_first_date((key, ds.get(key)) for key in DICOM_DATE_TAGS)[0])
         series.study = series.study or _text(ds.get("StudyInstanceUID"))
+        b_value = instance_b_value(ds)
+        if b_value is not None:
+            series.b_values.append(b_value)
     for series in groups.values():
         for values in (series.descriptions, series.numbers):
             if "" in values and len(values) > 1:
@@ -2461,6 +2666,20 @@ _NOT_A_CONTRADICTION: Final = frozenset(
 _DIXON_FAMILY: Final = frozenset({"T1", "T2", "PD", "DIXON"})
 
 
+#: BIDS ``acq-`` labels that name a plane.
+_ACQ_PLANES: Final = {
+    "axial": "axial",
+    "ax": "axial",
+    "tra": "axial",
+    "transverse": "axial",
+    "coronal": "coronal",
+    "cor": "coronal",
+    "sagittal": "sagittal",
+    "sag": "sagittal",
+}
+_MP2RAGE_PARTS: Final = frozenset({"MP2RAGE_INV1", "MP2RAGE_INV2", "T1map"})
+
+
 def _suffix_against_description(
     label: SequenceLabel, suffix: str, description: str, modality: str, notes: list[str]
 ) -> SequenceLabel:
@@ -2483,6 +2702,8 @@ def _suffix_against_description(
         or label.label in _NOT_A_CONTRADICTION
         or len(labels) == 1
         or (labels <= _DIXON_FAMILY and "DIXON" in labels)
+        # The MP2RAGE images all carry the protocol's "t1" in their description.
+        or (label.label in _MP2RAGE_PARTS and described.label == "T1")
     ):
         return label
     notes.append(
@@ -2494,6 +2715,27 @@ def _suffix_against_description(
         f"{described.evidence}; contradicts the BIDS suffix _{suffix} ({label.label})",
         "medium",
     )
+
+
+def read_bvals(path: Path, stem: str, root: Path) -> list[float]:
+    """The b-values of a diffusion image from its ``.bval`` file, or [] without one.
+
+    The file beside the image (``sub-01_dwi.bval``, dcm2niix's ``<name>.bval``)
+    is used, else, for a BIDS ``_dwi`` image, a ``dwi.bval`` at the dataset root.
+    """
+    candidates = [path.with_name(f"{stem}.bval")]
+    if stem.lower().endswith("_dwi"):
+        candidates.append(root / "dwi.bval")
+    for candidate in candidates:
+        if not candidate.is_file():
+            continue
+        try:
+            text = candidate.read_text(encoding="utf-8", errors="replace")
+        except OSError:
+            return []
+        values = [_number(token) for token in text.split()]
+        return [value for value in values if value is not None and value >= 0]
+    return []
 
 
 class _GrayordinateData(Exception):  # noqa: N818  # a signal, not an error
@@ -2752,6 +2994,17 @@ def _nifti_row(
         if len(shape) >= 3:
             middle_voxel = np.array([(size - 1) / 2 for size in shape[:3]] + [1.0])
             row["center_mm"] = _center_text((affine @ middle_voxel)[:3])
+            grid = np.array(
+                [
+                    [i, j, k, 1.0]
+                    for i in (0, shape[0] - 1)
+                    for j in (0, shape[1] - 1)
+                    for k in (0, shape[2] - 1)
+                ]
+            )
+            span = z_range((grid @ affine.T)[:, :3]) if abs(determinant) >= 1e-12 else None
+            if span is not None:
+                row["z_min_mm"], row["z_max_mm"] = _round(span[0], 1), _round(span[1], 1)
         if image is not None:
             issues.extend(_nifti_vs_sidecar(image, shape, zooms, sidecar))
         if len(zooms) >= 3:
@@ -2780,6 +3033,20 @@ def _nifti_row(
             cast("list[float]", iop), "ImageOrientationPatientDICOM in the JSON sidecar"
         )
     _apply_plane(row, plane)
+    named_plane = (
+        _ACQ_PLANES.get(str(entities.get("acq", "")).lower()) if "sub" in entities else None
+    )
+    if named_plane and plane.nearest in _ACQ_PLANES.values() and named_plane != plane.nearest:
+        # MSC02 ses-struct02 acq-coronal_veno: the header geometry is sagittal. The
+        # plane follows the header; the conflict is said, never hidden.
+        row["plane_evidence"] = (
+            f"{plane.evidence}, but the BIDS name says acq-{entities['acq']} ({named_plane})"
+        )
+        notes.append(
+            f"plane conflict: the file name says {named_plane} (acq-{entities['acq']}), the "
+            f"image geometry is {plane.nearest}; check the orientation before using it as "
+            f"{named_plane}"
+        )
     row["plane_nearest"] = plane.nearest
     row["n_orientations"] = 1
     row["header_issues"] = " | ".join(issues)
@@ -2878,6 +3145,7 @@ def _nifti_row(
             image_type=image_type,
             n_volumes=n_volumes,
         ),
+        bids_entities=entities if "sub" in entities else None,
     )
     if "sub" in entities and suffix and description:
         label = _suffix_against_description(label, suffix, description, modality, notes)
@@ -2934,12 +3202,26 @@ def _nifti_row(
     mpr_acquisition = mpr_is_acquisition(image_type, description, regular=True)
     row["is_derived"] = bool(
         derived
-        or label.label in {"segmentation", "ADC"}
+        or label.label in {"segmentation", "ADC", "T1map"}
         or "DERIVED" in kinds
         or (kinds & _DERIVED_IMAGE_TYPES and not mpr_acquisition)
         or _DERIVED_NAME.search(description) is not None
     )
     row["object_kind"] = "mask" if label.label == "segmentation" else "image"
+    if "sub" in entities:
+        row["run"], row["acq"] = entities.get("run", ""), entities.get("acq", "")
+        row["ses"] = entities.get("ses", "")
+        row["bids_entities"] = "_".join(
+            f"{key}-{value}" for key, value in entities.items() if key != "sub"
+        )
+    row["images_per_position"] = n_volumes if n_volumes else ""
+    b_values = read_bvals(path, stem, root)
+    shells, n_shells, top_b = b_value_facts(b_values)
+    if b_values and (
+        label.label == "DWI" or (label.label != "ADC" and isinstance(top_b, int) and top_b > 0)
+    ):
+        row["b_values"], row["n_b_values"], row["max_b_value"] = shells, n_shells, top_b
+    row["diffusion_role"] = diffusion_role(label.label, image_type, description, n_shells)
     if volume_kind == "cifti":
         row["object_kind"] = "non_image"
         row["input_kind"] = "bids" if is_bids else "cifti"
@@ -3245,19 +3527,116 @@ def study_mr_vendor(group: pd.DataFrame) -> str:
     return next(iter(vendors)) if len(vendors) == 1 else ""
 
 
+#: A same-day study with at most this many images in all is a fragment of the
+#: exam beside it (CPTAC C3L-03622: one image of a reformat stored as a study).
+FRAGMENT_MAX_IMAGES: Final = 3
+#: ... and the study it sits beside holds at least this many times as many images.
+FRAGMENT_RATIO: Final = 10
+#: Values of ``study_relation``.
+STUDY_SEPARATE: Final = "separate exam"
+STUDY_SAME_EXAM: Final = "same exam"
+STUDY_COPY: Final = "copy"
+STUDY_FRAGMENT: Final = "fragment"
+
+
+def study_key(description: object) -> str:
+    """StudyDescription with case and punctuation ignored (``MRI_L_Spine`` = ``MRI LSpine``)."""
+    return re.sub(r"[^a-z0-9]+", "", str(description).lower())
+
+
+def _image_rows(group: pd.DataFrame) -> pd.DataFrame:
+    return rows(group, col(group, "object_kind") == "image")
+
+
+def _n_images(group: pd.DataFrame) -> int:
+    images = _image_rows(group)
+    frames = cast("pd.Series", pd.to_numeric(col(images, "n_frames"), errors="coerce"))
+    slices = cast("pd.Series", pd.to_numeric(col(images, "n_slices"), errors="coerce"))
+    return int(frames.fillna(slices).fillna(1).sum())
+
+
+def _series_keys(group: pd.DataFrame) -> set[tuple[str, ...]]:
+    """What one image series of a study shares with its copy in another study.
+
+    Description, series number, slice count, acquisition time, scanner and stack
+    centre: a copy repeats all of them, two exams on one day hardly ever do.
+    """
+    images = _image_rows(group)
+    return {
+        tuple(str(value) for value in values)
+        for values in zip(
+            col(images, "series_description").map(study_key),
+            col(images, "series_number"),
+            col(images, "n_slices"),
+            col(images, "acquisition_time"),
+            col(images, "manufacturer"),
+            col(images, "center_mm"),
+            strict=True,
+        )
+    }
+
+
+def _copies_and_fragments(
+    studies: list[str], parts: dict[str, pd.DataFrame]
+) -> dict[str, tuple[str, str]]:
+    """Same-day studies that are a copy or a fragment of another: ``{uid: (kind, main uid)}``.
+
+    A **copy** holds only image series that the main study also holds (see
+    :func:`_series_keys`): one exam stored twice under two StudyInstanceUIDs, with
+    or without a series missing (ACRIN 300). A **fragment** holds at most
+    :data:`FRAGMENT_MAX_IMAGES` images in all, beside a study from the same
+    scanner maker with at least :data:`FRAGMENT_RATIO` times as many. The main
+    study is the larger one (more images, then more series, then index order).
+    """
+    size = {uid: (_n_images(parts[uid]), len(_image_rows(parts[uid]))) for uid in studies}
+    ordered = sorted(studies, key=lambda uid: size[uid], reverse=True)
+    keys = {uid: _series_keys(parts[uid]) for uid in studies}
+    makers = {
+        uid: {str(value).split(" ")[0].lower() for value in col(parts[uid], "manufacturer")} - {""}
+        for uid in studies
+    }
+    found: dict[str, tuple[str, str]] = {}
+    mains: list[str] = []
+    for uid in ordered:
+        n_images, n_series = size[uid]
+        timed = all(key[3] for key in keys[uid])
+        main = next((main for main in mains if keys[uid] <= keys[main]), None)
+        beside = next(
+            (
+                main
+                for main in mains
+                if size[main][0] >= FRAGMENT_RATIO * n_images
+                and not (makers[uid] and makers[main] and not makers[uid] & makers[main])
+            ),
+            None,
+        )
+        if main is not None and n_series and timed:
+            found[uid] = (STUDY_COPY, main)
+        elif beside is not None and n_series and n_images <= FRAGMENT_MAX_IMAGES:
+            found[uid] = (STUDY_FRAGMENT, beside)
+        elif mains and not n_series:
+            # Reports or segmentations only: they belong to the exam, not a visit.
+            found[uid] = (STUDY_SAME_EXAM, mains[0])
+        else:
+            mains.append(uid)
+    return found
+
+
 def _same_date_components(
     studies: list[str],
     words: dict[str, str],
     spans: dict[str, tuple[str, str] | None],
     vendors: dict[str, str] | None = None,
+    described: dict[str, str] | None = None,
 ) -> list[list[str]]:
-    """Group same-date studies into sessions; see :func:`_split_same_date_studies`.
+    """Group same-date studies into exams; see :func:`_split_same_date_studies`.
 
     Every pair not clearly separate is merged (union-find), so a study that
     interleaves with two others joins them. Groups are ordered by their first
     scan time.
     """
     vendors = vendors or {}
+    described = described or {}
     parent = {uid: uid for uid in studies}
 
     def find(uid: str) -> str:
@@ -3267,15 +3646,23 @@ def _same_date_components(
 
     for i, first in enumerate(studies):
         for second in studies[i + 1 :]:
+            apart = _spans_apart(spans[first], spans[second])
             separate = (
-                bool(words[first])
-                and bool(words[second])
-                and words[first] != words[second]
-                and _spans_apart(spans[first], spans[second])
-            ) or (
-                bool(vendors.get(first))
-                and bool(vendors.get(second))
-                and vendors.get(first) != vendors.get(second)
+                (
+                    bool(words[first])
+                    and bool(words[second])
+                    and words[first] != words[second]
+                    and apart
+                )
+                or (
+                    study_key(described.get(first, "")) != study_key(described.get(second, ""))
+                    and apart
+                )
+                or (
+                    bool(vendors.get(first))
+                    and bool(vendors.get(second))
+                    and vendors.get(first) != vendors.get(second)
+                )
             )
             if not separate:
                 parent[find(second)] = find(first)
@@ -3290,28 +3677,36 @@ def _same_date_components(
     return sorted(components.values(), key=start)
 
 
+def _describe_study(uid: str, part: pd.DataFrame) -> str:
+    description = next((str(d) for d in col(part, "study_description") if str(d)), "")
+    return f"'{description}' ({uid})" if description else uid
+
+
 def _split_same_date_studies(frame: pd.DataFrame) -> None:
-    """Keep same-date DICOM studies apart when they are separate timepoints.
+    """Make each DICOM exam its own session; keep the date as ``visit_id``.
 
-    DICOM sessions are keyed by patient and study date, so every
-    StudyInstanceUID of one date becomes one session. That is right for one
-    visit stored as many studies (UPENN-GBM: 158 study UIDs for 30 visits; one
-    exam split into C-, T- and L-spine studies) and wrong when a (shifted) date
-    holds two different timepoints (ReMIND: a pre-operative and an
-    intra-operative study, both on 1982-12-25).
+    DICOM sessions start out keyed by patient and study date. Studies of one
+    patient and date are then sorted out:
 
-    Rule: two studies of one patient and date are kept apart only when **both**
-    StudyDescriptions name a treatment timepoint and the timepoints differ
-    (``Preop`` vs ``Intraop``, ``baseline`` vs ``follow-up``) **and** the
-    acquisition times of their original image series do not interleave, or
-    when their MR series come from scanners of different manufacturers (one
-    exam is done on one scanner; dcm_qa's ``DEV`` holds a GE and a Siemens
-    study on one date). Everything else stays merged; ``check_dataset`` reports merged studies whose
-    descriptions differ and whose times do not interleave
-    (``same_date_studies_merged``), so a reader can decide.
+    - a **copy** (every image series also in another study of that date: one exam
+      stored twice, ACRIN 300) and a **fragment** (at most
+      :data:`FRAGMENT_MAX_IMAGES` images, CPTAC C3L-03622) join the session of
+      the study they belong to; ``study_relation`` says ``copy`` / ``fragment``
+      and ``related_study_uid`` names that study;
+    - the remaining studies are **separate exams** (own session) when their
+      StudyDescriptions differ and the acquisition times of their original image
+      series do not interleave (an abdomen CT and a chest CT, CPTAC C3L-03743;
+      a pre- and an intra-operative study on one shifted date, ReMIND), or when
+      their MR series come from scanners of different manufacturers (dcm_qa's
+      ``DEV``: a GE and a Siemens study);
+    - otherwise they are one exam stored as several studies (``same exam``):
+      interleaved scan times, or one description (UPENN-GBM's repeated
+      ``BRAIN^ROUTINE`` studies of one visit; the same exam under two UIDs with
+      identical times, cmb-mml).
 
-    Kept-apart studies get the session label ``<date>_<StudyDescription>``,
-    ordered by time on that date; ``session_date`` stays the date.
+    Separate exams get the session label ``<date>_<StudyDescription>``, ordered by
+    time on that date; ``session_date`` stays the date, and ``visit_id`` keeps the
+    date for every study of that day, so a visit can still be counted.
     """
     dicom = (
         (col(frame, "input_kind") == "dicom")
@@ -3322,16 +3717,56 @@ def _split_same_date_studies(frame: pd.DataFrame) -> None:
         studies = list(dict.fromkeys(col(group, "study_uid")))
         if len(studies) < 2:
             continue
+        subject_mask = dicom & col(frame, "subject_id").eq(group["subject_id"].iloc[0])
+        day = str(group["_date"].iloc[0])
         parts = {uid: rows(group, col(group, "study_uid") == uid) for uid in studies}
-        words = {
-            uid: timepoint_word(
-                next((str(d) for d in col(part, "study_description") if str(d)), "")
+        frame.loc[subject_mask & col(frame, "study_uid").isin(studies), "visit_id"] = day
+        attached = _copies_and_fragments(studies, parts)
+        for uid, (kind, main) in attached.items():
+            mask = subject_mask & (col(frame, "study_uid") == uid)
+            if kind == STUDY_SAME_EXAM:
+                frame.loc[mask, "study_relation"] = kind
+                frame.loc[mask, "related_study_uid"] = main
+                continue
+            frame.loc[mask, "study_relation"] = kind
+            frame.loc[mask, "related_study_uid"] = main
+            what = (
+                "the same series as"
+                if kind == STUDY_COPY
+                else f"only {_n_images(parts[uid])} image(s), beside"
             )
-            for uid, part in parts.items()
+            word = "study stored twice" if kind == STUDY_COPY else "fragment study"
+            _add_note(
+                frame,
+                mask,
+                f"{word}: it holds {what} study {_describe_study(main, parts[main])} "
+                "of the same day; counted with that study, not as an exam of its own",
+            )
+        mains = [uid for uid in studies if uid not in attached]
+        described = {
+            uid: next((str(d) for d in col(parts[uid], "study_description") if str(d)), "")
+            for uid in mains
         }
-        spans = {uid: image_time_span(part) for uid, part in parts.items()}
-        vendors = {uid: study_mr_vendor(part) for uid, part in parts.items()}
-        ordered = _same_date_components(studies, words, spans, vendors)
+        words = {uid: timepoint_word(described[uid]) for uid in mains}
+        spans = {uid: image_time_span(parts[uid]) for uid in mains}
+        vendors = {uid: study_mr_vendor(parts[uid]) for uid in mains}
+        ordered = _same_date_components(mains, words, spans, vendors, described)
+        for members in ordered:
+            for uid, (_, main) in attached.items():
+                if main in members:
+                    members.append(uid)
+        merged = [members for members in ordered if len([m for m in members if m in mains]) > 1]
+        for members in merged:
+            mask = subject_mask & col(frame, "study_uid").isin(
+                [uid for uid in members if uid in mains]
+            )
+            frame.loc[mask, "study_relation"] = STUDY_SAME_EXAM
+            _add_note(
+                frame,
+                mask,
+                f"one exam stored as {len([m for m in members if m in mains])} studies on "
+                "this day (same description or interleaved scan times): one session",
+            )
         if len(ordered) < 2:
             continue
         labels: list[str] = []
@@ -3341,25 +3776,114 @@ def _split_same_date_studies(frame: pd.DataFrame) -> None:
                 "",
             )
             slug = re.sub(r"[^A-Za-z0-9]+", "-", description).strip("-") or "study"
-            label = f"{group['_date'].iloc[0]}_{slug}"
+            label = f"{day}_{slug}"
             labels.append(label if label not in labels else f"{label}-{len(labels) + 1}")
         names = ", ".join(labels)
-        makers = sorted({vendors[uid] for uid in studies if vendors[uid]})
+        makers = sorted({vendors[uid] for uid in mains if vendors[uid]})
+        timepoints = {words[uid] for uid in mains if words[uid]}
         reason = (
             f"their MR series come from scanners of different manufacturers ({', '.join(makers)})"
             if len(makers) > 1
             else "their descriptions name different timepoints and their scan times do not "
             "interleave"
+            if len(timepoints) > 1
+            else "their descriptions differ and their scan times do not interleave"
         )
         for label, members in zip(labels, ordered, strict=True):
-            mask = dicom & col(frame, "subject_id").eq(group["subject_id"].iloc[0])
-            mask &= col(frame, "study_uid").isin(members)
+            mask = subject_mask & col(frame, "study_uid").isin(members)
             frame.loc[mask, "session_id"] = label
+            separate = mask & col(frame, "study_uid").isin(mains)
+            # One of several exams that day, even when stored as several studies.
+            frame.loc[separate, "study_relation"] = STUDY_SEPARATE
             _add_note(
                 frame,
                 mask,
-                f"same-date studies kept apart ({names}): {reason}",
+                f"same-date studies kept apart ({names}): {reason}; each is its own exam",
             )
+
+
+def same_day_studies(frame: pd.DataFrame) -> dict[str, Any]:
+    """How the DICOM studies sharing a patient and date were sorted out, in counts and words.
+
+    Returns:
+        ``n_days`` (patient-days with 2+ studies), ``n_separate_exams`` (exams,
+        i.e. sessions, that share their day with another exam), ``n_same_exam``
+        (studies merged as parts of one exam), ``n_copies`` (studies stored
+        twice), ``n_fragments`` and
+        ``note``: one plain sentence, or '' when no day holds two studies.
+    """
+    dicom = rows(frame, (col(frame, "input_kind") == "dicom") & (col(frame, "study_uid") != ""))
+    studies = dicom.drop_duplicates(["subject_id", "study_uid"])
+    relation = col(studies, "study_relation").astype(str)
+    days = rows(studies, relation != "").drop_duplicates(["subject_id", "visit_id"])
+    counts = {
+        "n_days": len(days),
+        "n_separate_exams": int(
+            rows(studies, relation == STUDY_SEPARATE)
+            .drop_duplicates(["subject_id", "session_id"])
+            .shape[0]
+        ),
+        "n_same_exam": int((relation == STUDY_SAME_EXAM).sum()),
+        "n_copies": int((relation == STUDY_COPY).sum()),
+        "n_fragments": int((relation == STUDY_FRAGMENT).sum()),
+    }
+    if not counts["n_days"]:
+        return {**counts, "note": ""}
+    parts: list[str] = []
+    if counts["n_separate_exams"]:
+        parts.append(
+            f"{counts['n_separate_exams']} separate exams share their day with another exam "
+            "(each counted as its own session)"
+        )
+    if counts["n_copies"]:
+        parts.append(
+            f"{counts['n_copies']} studies are the same exam stored twice (same series; counted "
+            "once)"
+        )
+    if counts["n_fragments"]:
+        parts.append(
+            f"{counts['n_fragments']} studies are fragments of a few images beside an exam "
+            "(counted with that exam)"
+        )
+    if counts["n_same_exam"]:
+        parts.append(
+            f"{counts['n_same_exam']} studies are parts of one exam split into several "
+            "studies (counted once)"
+        )
+    plural = "day holds" if counts["n_days"] == 1 else "days hold"
+    note = (
+        f"{counts['n_days']} patient-{plural} more than one DICOM study: " + "; ".join(parts) + ". "
+        "The study_relation column marks them; visit_id groups the studies of one day."
+    )
+    return {**counts, "note": note}
+
+
+def _z_coverage_share(frame: pd.DataFrame) -> None:
+    """Fill ``z_coverage_share``: the head-foot span of a series over the widest of its exam.
+
+    Compared within one exam (DICOM study, else subject and session) and one
+    modality, among image series that are not localizers. A lung-kernel series of
+    an abdominal CT that covers only the lung bases gets a small share (CPTAC
+    C3L-00957 ``LUNG 3.0 B70f``), a full-coverage series 1.0. Empty without
+    positions or when the widest span is zero.
+    """
+    low = cast("pd.Series", pd.to_numeric(col(frame, "z_min_mm"), errors="coerce"))
+    high = cast("pd.Series", pd.to_numeric(col(frame, "z_max_mm"), errors="coerce"))
+    span = high - low
+    usable = (
+        (col(frame, "object_kind") == "image")
+        & (col(frame, "is_localizer").astype(str) != "True")
+        & span.notna()
+    )
+    exam = np.where(
+        col(frame, "study_uid").astype(str) != "",
+        col(frame, "study_uid").astype(str),
+        col(frame, "subject_id").astype(str) + "|" + col(frame, "session_id").astype(str),
+    )
+    keys = pd.DataFrame({"exam": exam, "modality": col(frame, "modality").astype(str)})
+    widest = span.where(usable).groupby([keys["exam"], keys["modality"]]).transform("max")
+    share = (span / widest).where(usable & (widest > 0)).round(2)
+    frame["z_coverage_share"] = share.astype(object).where(share.notna(), "")
 
 
 def _label_timeline(sessions: pd.DataFrame) -> pd.DataFrame:
@@ -3473,8 +3997,10 @@ def _resolve_early_dates(frame: pd.DataFrame) -> None:
 def _assign_sessions(frame: pd.DataFrame) -> None:
     """Fill session_date, session_index, days_since_first_session and days_basis in place.
 
-    A session is a distinct study date (fallback: StudyInstanceUID) per subject
-    for DICOM, and the session label for BIDS and plain folders. Sessions are
+    A session is one exam: for DICOM a study, with the studies of one subject and
+    date merged unless :func:`_split_same_date_studies` kept them apart (fallback
+    without a date: the StudyInstanceUID); for BIDS and plain folders the session
+    label. Sessions are
     numbered by date when every session of the subject has one. A subject
     without any date whose labels name a time (``week-012``, ``month-06``,
     ``baseline`` / ``followup1``) is numbered by that time, and given day
@@ -3642,6 +4168,10 @@ def build_series_index(dataset_dir: str | Path) -> IndexBuild:
         _resolve_early_dates(frame)
         _split_same_date_studies(frame)
         _assign_sessions(frame)
+        # The visit: the day for DICOM exams sharing one, the session elsewhere.
+        unset = col(frame, "visit_id") == ""
+        frame.loc[unset, "visit_id"] = col(frame, "session_id")[unset]
+        _z_coverage_share(frame)
         with_images = {
             (str(subject), str(session))
             for subject, session in zip(
@@ -3897,6 +4427,7 @@ def summarise_index(
             else {}
         ),
         "n_subjects_with_2plus_sessions": int((per_subject >= 2).sum()),
+        "same_day_studies": same_day_studies(frame),
         "input_kinds": _counts(col(frame, "input_kind")),
         "modalities": _counts(col(frame, "modality").replace("", "unknown")),
         "sequences": _counts(col(frame, "sequence")),

@@ -283,23 +283,39 @@ def test_pre_and_intra_operative_studies_on_one_date_stay_apart(tmp_path: Path) 
     assert not (findings["kind"] == "same_date_studies_merged").any()
 
 
-def test_one_visit_split_into_many_studies_stays_one_session(tmp_path: Path) -> None:
-    """UPENN-GBM: studies of one visit stay one session; differing ones are flagged."""
+def test_one_exam_split_into_studies_stays_one_session(tmp_path: Path) -> None:
+    """UPENN-GBM: studies of one exam stay one session; another exam that day is its own."""
     root = tmp_path / "upenn"
     _study(root, "UPENN-GBM-00003", "r1", "BRAIN^ROUTINE", ["085151"])
     _study(root, "UPENN-GBM-00003", "r2", "BRAIN^ROUTINE", ["090046"])
     _study(root, "UPENN-GBM-00003", "s1", "BRAIN^SPECTROSCOPY", ["083325"])
     _study(root, "UPENN-GBM-00003", "s2", "BRAIN^SPECTROSCOPY", ["083851"])
     frame = build_series_index(root).frame
-    assert distinct(frame, "session_id") == ["1982-12-25"]
-    assert frame["study_uid"].nunique() == 4
+    sessions = frame.drop_duplicates("session_id").sort_values("session_index")
+    # Ordered by scan time on the day: spectroscopy at 08:33, routine at 08:51.
+    assert sessions["session_id"].tolist() == [
+        "1982-12-25_BRAIN-SPECTROSCOPY",
+        "1982-12-25_BRAIN-ROUTINE",
+    ]
+    assert frame.groupby("session_id")["study_uid"].nunique().tolist() == [2, 2]
+    # The day stays one visit, and both exams are marked as sharing it.
+    assert distinct(frame, "visit_id") == ["1982-12-25"]
+    assert set(frame["study_relation"]) == {"separate exam"}
 
     findings = _findings(root, tmp_path)
-    merged = _kind(findings, "same_date_studies_merged")
-    assert len(merged) == 1
-    row = merged.iloc[0]
-    assert (row["severity"], row["session_id"], row["value_a"]) == ("warning", "1982-12-25", 4)
-    assert "BRAIN^ROUTINE" in row["what"] and "BRAIN^SPECTROSCOPY" in row["what"]
+    assert len(_kind(findings, "same_date_studies_kept_apart")) == 1
+    assert not (findings["kind"] == "same_date_studies_merged").any()
+
+
+def test_same_description_studies_of_one_day_are_one_exam(tmp_path: Path) -> None:
+    """Two studies with one description and separate times are one exam split in two."""
+    root = tmp_path / "upenn"
+    _study(root, "UPENN-GBM-00003", "r1", "BRAIN^ROUTINE", ["085151"])
+    _study(root, "UPENN-GBM-00003", "r2", "BRAIN^ROUTINE", ["090046"])
+    frame = build_series_index(root).frame
+    assert distinct(frame, "session_id") == ["1982-12-25"]
+    assert set(frame["study_relation"]) == {"same exam"}
+    assert frame["problems"].str.contains("one exam stored as 2 studies").all()
 
 
 def test_interleaved_or_undescribed_studies_are_merged_silently(tmp_path: Path) -> None:

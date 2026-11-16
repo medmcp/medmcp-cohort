@@ -69,13 +69,11 @@ sessions per kind that questions ask about (`stored_twice`,
   merged; ask before counting people.
 - `damaged_file`: the file is cut short or corrupt. Name the files and say they
   must be re-copied or re-exported before use.
-- `same_date_studies_merged`: one DICOM session holds studies that may be
-  separate exams on one date (different study descriptions, scan times that
-  do not interleave). Name them and ask whether they are one visit; the
-  `study_description` column of `series_index.csv` tells them apart.
-  `same_date_studies_kept_apart` (info) lists studies the index already split
-  (e.g. ReMIND `Preop` / `Intraop` on one shifted date): intervals of 0 days
-  between them are expected.
+- `same_date_studies_kept_apart` (info) lists separate exams of one day that
+  the index made separate sessions (ReMIND `Preop` / `Intraop`, an abdomen and
+  a chest CT): intervals of 0 days between them are expected, and `visit_id`
+  groups them as one day. `same_date_studies_merged`: one session still holds
+  studies that may be separate exams; name them and ask.
 - Mention up to three `protocol_notes`: they describe protocol drift across the
   whole group (several scanners, varying slice thickness), not single series.
 - Findings are not verdicts. Say that a person should look at the flagged

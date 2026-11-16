@@ -613,7 +613,7 @@ def test_index_dataset_writes_into_dot_medmcp_by_default(tmp_path: Path) -> None
         "tables_path",
     ):
         assert key in summary
-    assert summary["schema_version"] == 7
+    assert summary["schema_version"] == 8
     assert summary["engine"]
     assert summary["fingerprint"]["n_files"] > 0
     assert summary["object_kinds"] == {"image": 8, "mask": 1}

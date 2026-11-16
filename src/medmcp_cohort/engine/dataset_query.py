@@ -30,6 +30,7 @@ from medmcp_cohort.engine.dataset_index import (
     natural_key,
     natural_rank,
     rows,
+    same_day_studies,
 )
 from medmcp_cohort.engine.index_freshness import index_staleness
 from medmcp_cohort.engine.series_rules import SEQUENCE_LABELS
@@ -61,6 +62,9 @@ CRITERIA_KEYS: Final = (
     "session_index",
     "subjects",
     "collection",
+    "run",
+    "acq",
+    "min_b_value",
     "require_in_session",
     "require_in_visits",
     "include_localizers",
@@ -513,6 +517,10 @@ def _join_labels(labels: pd.Series) -> str:
     return "; ".join(sorted({str(label) for label in labels}))
 
 
+def _join_present(values: pd.Series) -> str:
+    return "; ".join(sorted({str(value) for value in values if str(value)}))
+
+
 def _tesla(value: object) -> str:
     return "" if pd.isna(cast("float", value)) else f" {cast('float', value):g}T"
 
@@ -716,6 +724,8 @@ def summarize_index(
             session_date=("session_date", "first"),
             days_since_first_session=("days_since_first_session", "first"),
             days_basis=("days_basis", "first"),
+            visit_id=("visit_id", "first"),
+            study_relation=("study_relation", _join_present),
             n_series=("path", "size"),
             sequences=("label", _join_labels),
         )
@@ -796,6 +806,12 @@ def summarize_index(
     facts: dict[str, Any] = {
         "n_subjects": int(col(frame, "subject_id").nunique()),
         "n_sessions": n_sessions,
+        "n_visits": int(
+            sessions.assign(_visit=col(sessions, "visit_id").astype(str))
+            .drop_duplicates(["subject_id", "_visit"])
+            .shape[0]
+        ),
+        "same_day_studies": same_day_studies(frame),
         "n_series": len(frame),
         "sessions_per_subject": _counts(per_subject.astype(str) + " session(s)"),
         "n_subjects_with_2plus_sessions": int((per_subject >= 2).sum()),
@@ -1192,6 +1208,15 @@ def validate_criteria(criteria: Mapping[str, object]) -> dict[str, Any]:
             clean[key] = str(value).strip()
         elif key == "subjects":
             clean[key] = [str(item).strip() for item in _as_list(value, key)]
+        elif key in {"run", "acq"}:
+            clean[key] = [
+                str(item).strip().removeprefix(f"{key}-") for item in _as_list(value, key)
+            ]
+        elif key == "min_b_value":
+            try:
+                clean[key] = float(cast("float", value))
+            except (TypeError, ValueError) as exc:
+                raise ValueError(f"min_b_value must be a number in s/mm², got {value!r}") from exc
         elif key == "session_index":
             try:
                 clean[key] = [int(item) for item in _as_list(value, key)]
@@ -1231,6 +1256,12 @@ def validate_criteria(criteria: Mapping[str, object]) -> dict[str, Any]:
                 ]
             clean[key] = policy
     return clean
+
+
+def _entity_key(label: object) -> str:
+    """A BIDS entity label compared without case and leading zeros (``01`` = ``1``)."""
+    text = str(label).strip().lower()
+    return text.lstrip("0") or ("0" if text else "")
 
 
 def _subject_key(subject: object) -> str:
@@ -1372,6 +1403,31 @@ def _run_selection(frame: pd.DataFrame, criteria: dict[str, Any]) -> _Run:
             col(current, "session_index").isin(criteria["session_index"]).fillna(False),
             col(current, "session_index").isna(),
             key="session_index",
+        )
+    if "run" in criteria:
+        wanted_runs = {_entity_key(item) for item in criteria["run"]}
+        runs = col(current, "run").astype(str)
+        apply(
+            f"BIDS run in {_listed(criteria['run'])}",
+            "",
+            runs.map(_entity_key).isin(wanted_runs) & (runs != ""),
+            key="run",
+        )
+    if "acq" in criteria:
+        wanted_acq = {_entity_key(item) for item in criteria["acq"]}
+        apply(
+            f"BIDS acq in {_listed(criteria['acq'])}",
+            "",
+            col(current, "acq").astype(str).map(_entity_key).isin(wanted_acq),
+            key="acq",
+        )
+    if "min_b_value" in criteria:
+        top_b = pd.to_numeric(col(current, "max_b_value"), errors="coerce")
+        apply(
+            f"a b-value of at least {criteria['min_b_value']:g} s/mm²",
+            "",
+            (top_b >= criteria["min_b_value"]).fillna(False),
+            key="min_b_value",
         )
     if "modality" in criteria:
         apply(
@@ -1540,6 +1596,9 @@ FILTER_NAMES: Final = {
     "session_index": "the session_index filter",
     "subjects": "the subjects filter",
     "collection": "the collection filter",
+    "run": "the BIDS run filter",
+    "acq": "the BIDS acq filter",
+    "min_b_value": "the b-value filter",
     "require_in_session": "require_in_session",
     "require_in_visits": "require_in_visits",
 }
@@ -1737,7 +1796,14 @@ def select_from_index(frame: pd.DataFrame, criteria: Mapping[str, object]) -> Se
 
 #: Index columns ``query_index`` filters and groups by. Text columns match as a
 #: case-insensitive substring or ``re:`` pattern; the others match exactly.
-QUERY_TEXT_FIELDS: Final = ("series_description", "study_description", "path", "image_type")
+QUERY_TEXT_FIELDS: Final = (
+    "series_description",
+    "study_description",
+    "path",
+    "image_type",
+    "kernel",
+    "bids_entities",
+)
 QUERY_FIELDS: Final = (
     "collection",
     "subject_id",
@@ -1763,6 +1829,20 @@ QUERY_FIELDS: Final = (
     "model",
     "field_strength_t",
     "sex",
+    "visit_id",
+    "study_relation",
+    "related_study_uid",
+    "sequence_confidence",
+    "extent_mm",
+    "z_coverage_share",
+    "b_values",
+    "n_b_values",
+    "max_b_value",
+    "images_per_position",
+    "diffusion_role",
+    "run",
+    "acq",
+    "ses",
     *QUERY_TEXT_FIELDS,
 )
 
@@ -1856,7 +1936,12 @@ def query_index(
         if not wanted:
             raise ValueError(f"where[{field_name!r}] needs at least one value")
         values = col(frame, field_name).astype(str).str.strip().str.lower()
-        mask &= values.isin([item.lower() for item in wanted])
+        if field_name in {"run", "ses"}:
+            # BIDS labels: run-1 is run-01, and a "run-" prefix is allowed.
+            keys = {_entity_key(item.removeprefix(f"{field_name}-")) for item in wanted}
+            mask &= values.map(_entity_key).isin(keys) & (values != "")
+        else:
+            mask &= values.isin([item.lower() for item in wanted])
         clean[field_name] = wanted
     groups = [_query_field(name, "group_by") for name in (group_by or [])]
     if len(groups) > 4:

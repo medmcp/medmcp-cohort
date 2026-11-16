@@ -221,7 +221,7 @@ def zip_wrapper(t: Tree) -> None:
 
 
 def studies_same_day(t: Tree) -> None:
-    """Head and C-spine as two studies on one day: one scan visit."""
+    """Head and C-spine as two studies on one day: two exams (one visit day)."""
     standard_visit(
         t,
         lambda k: f"P001/head/{k}",
@@ -235,8 +235,9 @@ def studies_same_day(t: Tree) -> None:
         "P001/spine/T2sag",
         key="spine T2",
         person="P001",
-        visit="v1",
+        visit="v2",
         date="2023-05-02",
+        order=2,
         preset=T2.but(
             tags={"SeriesDescription": "t2_tse_sag_HWS", "BodyPartExamined": "CSPINE"},
             iop=SAGITTAL,
@@ -757,9 +758,9 @@ VARIANTS: list[Variant] = [
     Variant(
         "dicom_studies_same_day",
         GROUP,
-        "head + spine as two studies on one day (one visit)",
+        "head + spine as two studies on one day (two exams)",
         studies_same_day,
-        findings_present=frozenset({"same_date_studies_merged"}),
+        findings_present=frozenset({"same_date_studies_kept_apart"}),
     ),
     Variant(
         "dicom_studies_different_days",
