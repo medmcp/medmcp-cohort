@@ -45,6 +45,7 @@ def merge_biomarkers(
     header_row: int = 0,
     id_pattern: str | None = None,
     session_column: str | None = None,
+    sheet: str | None = None,
 ) -> MergeResult:
     r"""Merge an imaging-derived biomarker table onto a clinical cohort by subject id.
 
@@ -56,7 +57,7 @@ def merge_biomarkers(
 
     Args:
         cohort_path: Absolute path to the cohort ``.h5ad`` (from ``ingest_table``).
-        biomarker_table: Absolute path to a ``.csv``/``.tsv``/``.xlsx`` of
+        biomarker_table: Absolute path to a ``.csv``/``.tsv``/``.xlsx``/``.xls`` of
             biomarkers, one row per subject.
         id_column: Column in the biomarker table holding the subject identifier.
         output_dir: Workspace directory for the merged ``.h5ad``. Writing outside
@@ -67,6 +68,7 @@ def merge_biomarkers(
             user disambiguates a convention (e.g. ``r"sub-(?P<subject>\\d+)"``).
         session_column: Optional session column in the biomarker table for a
             longitudinal merge; the cohort must have been ingested with a session.
+        sheet: Excel sheet name of the biomarker table (default: the first sheet).
 
     Returns:
         A :class:`MergeResult` including a sample mapping and match coverage.
@@ -81,7 +83,7 @@ def merge_biomarkers(
     )
 
     adata = load_anndata(cohort_path)
-    biomarkers = read_table(biomarker_table, header_row=header_row)
+    biomarkers = read_table(biomarker_table, header_row=header_row, sheet=sheet)
     merged, report = merge_biomarker_table(
         adata,
         biomarkers,

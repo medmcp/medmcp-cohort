@@ -1,4 +1,4 @@
-"""Inventory of tabular files (CSV/TSV/XLSX) lying in a dataset folder.
+"""Inventory of tabular files (CSV/TSV/XLSX/XLS) lying in a dataset folder.
 
 Clinical tables often hold what the image headers lack: visit dates, days
 between studies, age at scan. This module only *lists* such tables — path, row
@@ -19,6 +19,8 @@ from collections.abc import Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Final, cast
+
+from medmcp_cohort.engine.workbook import EXCEL_SUFFIXES
 
 #: At most this many tables are described; further ones are only counted.
 MAX_TABLES: Final = 40
@@ -71,7 +73,8 @@ class TableInfo:
         path: Path relative to the dataset folder.
         n_rows: Data rows (header excluded), or None when not counted.
         columns: Column names (truncated to :data:`MAX_COLUMNS`).
-        delimiter: Detected delimiter (``,``, ``;``, ``tab``) or ``xlsx``.
+        delimiter: Detected delimiter (``,``, ``;``, ``tab``), or ``xlsx``, ``xls``
+            or ``html`` for a workbook or an HTML page with an Excel name.
         header_rows: 1, or 2 when the header spans two rows.
         subject_columns: Columns that look like a subject id.
         date_columns: Columns that look like a date.
@@ -186,7 +189,7 @@ def _read_text_table(path: Path, info: TableInfo) -> list[list[str]]:
     return [list(row) for row in csv.reader(lines, delimiter=delimiter)]
 
 
-def _read_excel(path: Path, info: TableInfo) -> list[list[str]]:
+def _read_xlsx(path: Path, info: TableInfo) -> list[list[str]]:
     # Imported here: openpyxl is only needed when a workbook is present.
     from openpyxl import load_workbook
 
@@ -195,7 +198,7 @@ def _read_excel(path: Path, info: TableInfo) -> list[list[str]]:
         sheet = workbook.worksheets[0]
         info.delimiter = "xlsx"
         if len(workbook.worksheets) > 1:
-            info.note = f"first of {len(workbook.worksheets)} sheets ('{sheet.title}')"
+            info.note = _sheets_note([ws.title for ws in workbook.worksheets])
         info.n_rows = sheet.max_row
         rows: list[list[str]] = []
         for row in sheet.iter_rows(min_row=1, max_row=_SAMPLE_LINES, values_only=True):
@@ -203,6 +206,57 @@ def _read_excel(path: Path, info: TableInfo) -> list[list[str]]:
         return rows
     finally:
         workbook.close()
+
+
+def _sheets_note(sheets: Sequence[str]) -> str:
+    others = ", ".join(f"'{name}'" for name in sheets[1:])
+    return f"first of {len(sheets)} sheets ('{sheets[0]}'; also {others}: pass sheet='<name>')"
+
+
+def _read_excel(path: Path, info: TableInfo) -> list[list[str]]:
+    """The first rows of an Excel-named file, read by what its bytes hold.
+
+    ``.xlsx`` is read with openpyxl (rows streamed), legacy ``.xls`` and HTML
+    tables saved under an Excel name through pandas, and a text table saved
+    under an Excel name as text. An unreadable file raises ``ValueError`` with
+    the reason.
+    """
+    from medmcp_cohort.engine.workbook import excel_kind, read_workbook, refusal, text_note
+
+    kind = excel_kind(path)
+    message = refusal(path, kind)
+    if message is not None:
+        raise ValueError(message)
+    if kind == "text":
+        rows = _read_text_table(path, info)
+        info.note = text_note(path)
+        return rows
+    if kind == "xlsx":
+        try:
+            rows = _read_xlsx(path, info)
+        except Exception as exc:  # zipfile/openpyxl errors share no base class
+            raise ValueError(
+                f"{path.name} looks like an .xlsx workbook but could not be read "
+                f"({str(exc).strip() or type(exc).__name__}); it may be damaged or truncated"
+            ) from exc
+        if path.suffix.lower() != ".xlsx":
+            info.note = "; ".join(
+                part for part in (f"named {path.suffix} but an .xlsx workbook", info.note) if part
+            )
+        return rows
+    # A legacy .xls holds at most 65,536 rows, so reading the sheet whole is cheap.
+    book = read_workbook(path, kind=kind, header=None)
+    frame = book.frame.astype(object).where(book.frame.notna(), None)
+    info.delimiter = "html" if kind == "html" else "xls"
+    info.n_rows = len(frame)
+    notes = [*book.notes]
+    if len(book.sheets) > 1:
+        notes.append(_sheets_note(book.sheets))
+    info.note = "; ".join(notes)
+    return [
+        ["" if cell is None else str(cell) for cell in row]
+        for row in frame.head(_SAMPLE_LINES).to_numpy().tolist()
+    ]
 
 
 def describe_table(path: Path, root: Path) -> TableInfo:
@@ -217,14 +271,14 @@ def describe_table(path: Path, root: Path) -> TableInfo:
     """
     info = TableInfo(path=str(path.relative_to(root)))
     try:
-        if path.suffix.lower() == ".xls":
-            info.note = "legacy .xls not read; open it with medmcp-stats describe_table"
-            return info
         rows = (
             _read_excel(path, info)
-            if path.suffix.lower() == ".xlsx"
+            if path.suffix.lower() in EXCEL_SUFFIXES
             else _read_text_table(path, info)
         )
+    except ValueError as exc:  # a broken table is listed with the reason, not fatal
+        info.note = f"could not be read: {exc}"
+        return info
     except Exception as exc:  # a broken table is listed, not fatal
         info.note = f"could not be read ({type(exc).__name__})"
         return info
