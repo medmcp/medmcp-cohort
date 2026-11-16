@@ -66,7 +66,7 @@ from medmcp_cohort.engine.session_copies import (
 )
 
 #: Bump when a rule's meaning changes; recorded in every review and confirmation.
-RULE_VERSION: Final = "4"
+RULE_VERSION: Final = "5"
 
 #: The MedMCP core's confirmation-record format (medmcp#179, ``docs/rollout.md``):
 #: a record carrying ``CONFIRMATION_MARKER: CONFIRMATION_VERSION`` with
@@ -144,7 +144,22 @@ PREFERENCES: Final[dict[str, str]] = {
         "prefer the earliest series of the session (lowest series number, else earliest "
         "acquisition time)"
     ),
+    "run:<n>": (
+        "prefer run <n> ('take run-01' is run:1): the BIDS run entity of the file name "
+        "(run-01, run-02), else the n-th candidate in series-number order"
+    ),
 }
+#: ``run:<n>``: the run the user named.
+_RUN_PREFERENCE = re.compile(r"^run:(\d{1,3})$")
+#: What the ``rank_by`` argument does (a value from an external table).
+RANK_BY_TEXT: Final = (
+    "rank_by={'table': <CSV/TSV path>, 'column': <numeric column, e.g. 'cnr'>, 'order': "
+    "'max' | 'min', 'join': ['subject', 'session', 'run'] or ['file']}: prefer the candidate "
+    "with the largest (smallest) value of that column, matched to each candidate by "
+    "subject / session / run (columns subject_id / session_id / run_id, sub / ses / run, "
+    "participant_id ...) or by file name (bids_name, file, filename, path); "
+    "'session=ses_col' names a table column explicitly"
+)
 #: The preferences behind a suggestion, in order.
 SUGGESTION_ORDER: Final[tuple[str, ...]] = (
     "full_coverage",
@@ -155,6 +170,18 @@ SUGGESTION_ORDER: Final[tuple[str, ...]] = (
 )
 #: Every rule with what it does.
 RULES: Final[dict[str, str]] = {**AUTO_RULES, **STOP_RULES, **PREFERENCES}
+
+
+def rule_text(name: str) -> str:
+    """What a rule does (``run:2`` included)."""
+    if name == "rank_by":
+        return RANK_BY_TEXT
+    run = _RUN_PREFERENCE.match(name)
+    if run is not None:
+        return PREFERENCES["run:<n>"].replace("<n>", run.group(1))
+    return RULES[name]
+
+
 #: The rules every review applies, in order (preferences only when passed).
 DEFAULT_RULE_ORDER: Final[tuple[str, ...]] = (*AUTO_RULES, *STOP_RULES)
 
@@ -606,14 +633,27 @@ def series_facts(row: Mapping[str, object], manifest_row: int) -> dict[str, Any]
         "kernel": kernel_class(row),
         "study_uid": str(row.get("study_uid", "")),
         "session_date": str(row.get("session_date", "")),
+        "study_description": str(row.get("study_description", "") or ""),
+        "name_entities": "_".join(
+            f"{key}-{value}"
+            for key, value in bids_entities(row).items()
+            if key not in {"sub", "ses"}
+        ),
     }
 
 
 def series_name(facts: Mapping[str, Any]) -> str:
-    """``#7 'T1 MPRAGE'``: the series number and description, or the file name."""
+    """``#7 'T1 MPRAGE'``: the series number and description, or the file name.
+
+    BIDS entities that tell repeats apart (``run-02``, ``acq-coronal``) follow
+    the description.
+    """
     number = f"#{facts['series_number']} " if facts.get("series_number") else ""
     described = str(facts.get("description", "")).strip()
-    return number + (f"'{described}'" if described else Path(str(facts.get("path", ""))).name)
+    if not described:
+        return number + Path(str(facts.get("path", ""))).name
+    entities = str(facts.get("name_entities", "") or "")
+    return number + f"'{described}'" + (f" ({entities})" if entities else "")
 
 
 def describe_series(facts: Mapping[str, Any]) -> str:
@@ -644,6 +684,12 @@ def describe_series(facts: Mapping[str, Any]) -> str:
         ]
         if any(relation):
             parts.append(f"vs {sibling['series']}: " + ", ".join(r for r in relation if r))
+    if facts.get("rank_value") is not None:
+        parts.append(f"ranked value {facts['rank_value']:g}")
+    if facts.get("coverage_flag"):
+        parts.append(f"coverage? {facts['coverage_flag']}")
+    if facts.get("study_description"):
+        parts.append(f"study '{facts['study_description']}'")
     if facts.get("study_uid"):
         parts.append(f"study {facts['study_uid']}")
     if facts.get("localizer"):
@@ -922,6 +968,7 @@ def _complement_stem(description: str) -> tuple[str, frozenset[str]]:
 class _RuleContext:
     planes: list[str]
     kernel: str = ""
+    rank: RankTable | None = None
 
 
 @dataclass
@@ -1135,6 +1182,12 @@ def _apply_rule(rule: str, candidates: list[_Candidate], context: _RuleContext) 
                 what="images",
             )
         )
+    if (run := _RUN_PREFERENCE.match(rule)) is not None:
+        return _RuleOutcome(*_by_run(rule, candidates, int(run.group(1))))
+    if rule == "rank_by":
+        if context.rank is None:
+            return _RuleOutcome(candidates)
+        return _RuleOutcome(*context.rank.best(candidates))
     if rule == "earliest_series":
         return _RuleOutcome(*_by_series_order(rule, candidates, latest=False))
     if rule == "latest_series":
@@ -1171,17 +1224,243 @@ def _by_series_order(
     return candidates, ""
 
 
+#: BIDS entities of a file name: ``sub-01_ses-2_acq-mprage_run-02_T1w``.
+_ENTITY = re.compile(r"(?:^|_)([a-zA-Z]+)-([a-zA-Z0-9]+)(?=_|$)")
+#: Index columns another index version may carry for a BIDS entity.
+_ENTITY_COLUMNS: Final = {"run": ("bids_run", "run"), "acq": ("bids_acq", "acq")}
+
+
+def _file_stem(path: str) -> str:
+    name = Path(str(path)).name
+    for suffix in (".nii.gz", ".nii", ".json", ".dcm", ".gz", ".csv"):
+        if name.lower().endswith(suffix):
+            return name[: -len(suffix)]
+    return name
+
+
+def bids_entities(row: Mapping[str, object]) -> dict[str, str]:
+    """The BIDS entities of a series' file name (``run``, ``acq``, ``inv`` ...).
+
+    Index columns for an entity (``bids_run``, ``bids_acq``), when the index has
+    them, win over the file name.
+    """
+    stem = _file_stem(str(row.get("path", "")))
+    found = {key.lower(): value for key, value in _ENTITY.findall(stem)}
+    for entity, columns in _ENTITY_COLUMNS.items():
+        for column in columns:
+            value = str(row.get(column, "") or "").strip()
+            if value and value.lower() not in {"nan", "none"}:
+                found[entity] = value.removeprefix(f"{entity}-")
+                break
+    return found
+
+
+def _run_number(row: Mapping[str, object]) -> int | None:
+    value = bids_entities(row).get("run", "")
+    return int(value) if value.isdigit() else None
+
+
+def _ordinal(n: int) -> str:
+    if 10 <= n % 100 <= 20:
+        return f"{n}th"
+    return f"{n}{ {1: 'st', 2: 'nd', 3: 'rd'}.get(n % 10, 'th') }"
+
+
+def _by_run(rule: str, candidates: list[_Candidate], wanted: int) -> tuple[list[_Candidate], str]:
+    """Keep run *wanted*: the BIDS run entity, else the n-th by series number."""
+    runs = {id(c): _run_number(c.row) for c in candidates}
+    if any(v is not None for v in runs.values()):
+        kept = [c for c in candidates if runs[id(c)] == wanted]
+        others = sorted({f"run-{v:02d}" for v in runs.values() if v is not None and v != wanted})
+        return _narrow(
+            rule,
+            candidates,
+            kept,
+            f"run-{wanted:02d}, as asked",
+            ", ".join(others) or "no run entity",
+        )
+    numbers = [_series_number_value(c.row) for c in candidates]
+    if all(n is not None for n in numbers) and len(set(numbers)) == len(numbers):
+        ordered = sorted(candidates, key=lambda c: cast("float", _series_number_value(c.row)))
+        if wanted <= len(ordered):
+            return _narrow(
+                rule,
+                candidates,
+                [ordered[wanted - 1]],
+                f"the {_ordinal(wanted)} by series number, as asked",
+                "the other repeats",
+            )
+    return candidates, ""
+
+
+#: Table columns that hold each join key, in the order they are looked for.
+_JOIN_COLUMNS: Final[dict[str, tuple[str, ...]]] = {
+    "subject": ("subject_id", "subject", "participant_id", "participant", "sub", "patient_id"),
+    "session": ("session_id", "session", "ses", "visit"),
+    "run": ("run_id", "run"),
+    "file": ("bids_name", "file", "filename", "file_name", "path", "image"),
+}
+_JOIN_PREFIX: Final = {"subject": "sub-", "session": "ses-", "run": "run-"}
+
+
+def _join_value(key: str, value: object) -> str:
+    """A join value without its BIDS prefix or leading zeros: ``sub-01`` matches ``1``."""
+    text = str(value or "").strip()
+    if key == "file":
+        return _file_stem(text).lower()
+    text = text.lower().removeprefix(_JOIN_PREFIX[key])
+    return str(int(text)) if text.isdigit() else text
+
+
+@dataclass
+class RankTable:
+    """``rank_by``: a value from an external table that ranks candidates (max or min)."""
+
+    path: Path
+    column: str
+    order: Literal["max", "min"]
+    join: list[tuple[str, str]]
+    values: dict[tuple[str, ...], float]
+
+    @classmethod
+    def load(cls, spec: Mapping[str, Any]) -> RankTable:
+        """Read the table and index its column by the join keys.
+
+        Raises:
+            ValueError: A missing file or column, an unknown join key, or table
+                rows whose join keys repeat with different values.
+        """
+        unknown = sorted(set(spec) - {"table", "column", "order", "join"})
+        if unknown:
+            raise ValueError(f"rank_by has unknown keys {unknown}; {RANK_BY_TEXT}")
+        path = Path(str(spec.get("table", "") or ""))
+        if not path.is_file():
+            raise ValueError(f"rank_by table {path} not found; {RANK_BY_TEXT}")
+        column = str(spec.get("column", "") or "").strip()
+        order = str(spec.get("order", "max") or "max").strip().lower()
+        if order not in {"max", "min"}:
+            raise ValueError(f"rank_by order must be 'max' or 'min', not {order!r}")
+        sep = "\t" if path.suffix.lower() in {".tsv", ".tab"} else ","
+        table = pd.read_csv(path, sep=sep, dtype=str, keep_default_na=False)
+        columns = [str(c) for c in table.columns]
+        listing = ", ".join(columns[:40])
+        if column not in columns:
+            raise ValueError(f"rank_by column {column!r} is not in {path.name}; columns: {listing}")
+        lower = {c.lower(): c for c in columns}
+        raw_join: object = spec.get("join") or []
+        items = (
+            [raw_join]
+            if isinstance(raw_join, str)
+            else [str(item) for item in cast("list[object]", raw_join)]
+        )
+        if not items:
+            if any(name in lower for name in _JOIN_COLUMNS["file"][:4]):
+                items = ["file"]
+            else:
+                items = [
+                    key
+                    for key in ("subject", "session", "run")
+                    if any(name in lower for name in _JOIN_COLUMNS[key])
+                ]
+        join: list[tuple[str, str]] = []
+        for item in items:
+            key, _, named = item.partition("=")
+            key = key.strip().lower()
+            if key not in _JOIN_COLUMNS:
+                raise ValueError(
+                    f"rank_by join key {key!r} unknown; use {', '.join(_JOIN_COLUMNS)} "
+                    "(or 'key=<table column>')"
+                )
+            found = named.strip() or next(
+                (lower[name] for name in _JOIN_COLUMNS[key] if name in lower), ""
+            )
+            if found not in columns:
+                raise ValueError(
+                    f"rank_by: no column for {key!r} in {path.name}; name it as "
+                    f"'{key}=<column>'. Columns: {listing}"
+                )
+            join.append((key, found))
+        if not join:
+            raise ValueError(f"rank_by needs 'join'; {RANK_BY_TEXT}")
+        values: dict[tuple[str, ...], float] = {}
+        for record in cast("list[dict[str, object]]", table.to_dict("records")):
+            number = _number(record.get(column))
+            if number is None:
+                continue
+            keys = tuple(_join_value(key, record.get(name)) for key, name in join)
+            if keys in values and values[keys] != number:
+                where = ", ".join(f"{k} {v}" for (k, _), v in zip(join, keys, strict=True))
+                raise ValueError(
+                    f"rank_by: {path.name} has several {column} values for {where}; add a "
+                    "join key (e.g. run or file)"
+                )
+            values[keys] = number
+        return cls(path, column, cast("Literal['max', 'min']", order), join, values)
+
+    def value(self, row: Mapping[str, object]) -> float | None:
+        """The table's value for one candidate, or None when no table row matches."""
+        own: dict[str, object] = {
+            "subject": row.get("subject_id", ""),
+            "session": row.get("session_id", ""),
+            "run": bids_entities(row).get("run", ""),
+            "file": row.get("path", ""),
+        }
+        return self.values.get(tuple(_join_value(key, own[key]) for key, _ in self.join))
+
+    def describe(self) -> str:
+        """``max cnr from T1w.csv (by subject, session, run)``."""
+        keys = ", ".join(key for key, _ in self.join)
+        return f"{self.order} {self.column} from {self.path.name} (by {keys})"
+
+    def to_dict(self) -> dict[str, Any]:
+        """As recorded in the review."""
+        return {
+            "table": str(self.path.resolve()),
+            "column": self.column,
+            "order": self.order,
+            "join": [f"{key}={name}" for key, name in self.join],
+        }
+
+    def best(self, candidates: list[_Candidate]) -> tuple[list[_Candidate], str]:
+        """Keep the candidate(s) with the best value; one without a value loses."""
+        values = {id(c): self.value(c.row) for c in candidates}
+        for candidate in candidates:
+            candidate.facts["rank_value"] = values[id(candidate)]
+        known = [v for v in values.values() if v is not None]
+        if not known:
+            return candidates, ""
+        best = max(known) if self.order == "max" else min(known)
+        kept = [c for c in candidates if values[id(c)] == best]
+        dropped = ", ".join(
+            f"{series_name(c.facts)} {_fmt(values[id(c)])}" for c in candidates if c not in kept
+        )
+        return _narrow(
+            "rank_by",
+            candidates,
+            kept,
+            f"{self.column} {best:g}, the {self.order} in {self.path.name}",
+            f"{self.column} {dropped}",
+        )
+
+
+def is_preference(name: str) -> bool:
+    """Whether *name* is a quality preference (``most_slices``, ``run:1`` ...)."""
+    return name in PREFERENCES or _RUN_PREFERENCE.match(name) is not None
+
+
 def validate_rule_order(prefer: Sequence[str] | None) -> list[str]:
     """The quality preferences to apply, in the given order (validated).
 
     The automatic and stopping rules always run; naming them here is allowed and
-    changes nothing. Preferences decide only when listed.
+    changes nothing. Preferences decide only with the user's words
+    (:func:`build_review`); without them they only order the suggestion.
 
     Raises:
         ValueError: On an unknown or repeated name; the preferences are listed.
     """
     order = [str(name).strip() for name in prefer or []]
-    unknown = [name for name in order if name not in RULES]
+    order = [name.replace(" ", "") if name.startswith("run") else name for name in order]
+    unknown = [name for name in order if name not in RULES and not is_preference(name)]
     if unknown:
         raise ValueError(
             f"unknown rule(s) {unknown}. Preferences that prefer=[...] can apply, in any "
@@ -1190,7 +1469,12 @@ def validate_rule_order(prefer: Sequence[str] | None) -> list[str]:
     repeated = sorted({name for name in order if order.count(name) > 1})
     if repeated:
         raise ValueError(f"rule(s) listed twice: {repeated}")
-    return [name for name in order if name in PREFERENCES]
+    runs = [name for name in order if _RUN_PREFERENCE.match(name)]
+    if len(runs) > 1:
+        raise ValueError(f"name one run, not {runs}")
+    if any(int(name.partition(":")[2]) < 1 for name in runs):
+        raise ValueError("runs are counted from 1: 'take run-01' is run:1")
+    return [name for name in order if is_preference(name)]
 
 
 # --------------------------------------------------------------------------- #
@@ -1329,8 +1613,18 @@ class Review:
     rows: list[ReviewRow]
     criteria_planes: list[str]
     set_aside: list[SetAside] = field(default_factory=lambda: [])
-    #: The quality preferences the caller passed (they decided); empty: none.
+    #: The quality preferences the caller passed; empty: none.
     prefer: list[str] = field(default_factory=lambda: [])
+    #: The ``rank_by`` table the caller passed, as recorded; None: none.
+    rank_by: dict[str, Any] | None = None
+    #: The user's words for ``prefer`` / ``rank_by``; empty: they only ordered
+    #: the suggestions and decided nothing.
+    user_words: str = ""
+
+    @property
+    def rules_decide(self) -> bool:
+        """Whether ``prefer`` / ``rank_by`` decided rows (only with the user's words)."""
+        return bool(self.user_words) and bool(self.prefer or self.rank_by)
 
     def counts_set_aside(self) -> dict[str, int]:
         """Set-aside subject-sessions per kind."""
@@ -1451,10 +1745,41 @@ def _tie_reason(tied: list[_Candidate]) -> str:
     }
     differing = [name for key, name in keys.items() if len({str(c.facts[key]) for c in tied}) > 1]
     names = _names(tied)
-    if not differing:
+    entities = [bids_entities(c.row) for c in tied]
+    named = sorted(
+        {
+            key
+            for key in {k for e in entities for k in e} - {"sub", "ses"}
+            if len({e.get(key, "") for e in entities}) > 1
+        }
+    )
+    if named and named != ["run"]:
+        values = sorted({f"{key}-{e[key]}" for e in entities for key in named if key in e})
         return (
-            f"tie: {names} are identical on every criterion ({', '.join(keys.values())}); "
-            "possibly the same series stored twice"
+            f"tie: {names} differ in their file names ({', '.join(values)}): different images, "
+            "not copies of one series"
+        )
+    repeat_only = set(differing) <= {"series number", "acquisition time"}
+    if named == ["run"] and repeat_only:
+        runs = sorted({f"run-{e['run']}" for e in entities if "run" in e})
+        return f"tie: repeat acquisition ({', '.join(runs)}): {names}"
+    if differing and repeat_only:
+        times = sorted(
+            {str(c.facts["acquisition_time"]) for c in tied if c.facts["acquisition_time"]}
+        )
+        when = f"acquired {', '.join(times)}" if len(times) > 1 else "other series numbers"
+        return f"tie: repeat acquisition ({when}): {names}"
+    if not differing:
+        times = {str(c.facts["acquisition_time"]) for c in tied}
+        same_place = all(_same_place(tied[0].row, c.row) for c in tied[1:])
+        if "" not in times and same_place:
+            return (
+                f"tie: {names} have the same acquisition time and geometry: an identical copy "
+                "(the same series stored twice)"
+            )
+        return (
+            f"tie: {names} match on every header fact ({', '.join(keys.values())}) but there "
+            "is no acquisition time to tell a repeat acquisition from a stored copy"
         )
     if differing == ["contrast"]:
         states = " vs ".join(sorted({str(c.facts["contrast"]) for c in tied}))
@@ -1608,6 +1933,8 @@ def build_review(
     index_frame: pd.DataFrame | None = None,
     pixel_hints: Mapping[Unit, list[tuple[str, str]]] | None = None,
     check_same_visit: bool = True,
+    rank_by: Mapping[str, Any] | None = None,
+    user_words: str = "",
 ) -> Review:
     """Describe the candidates per subject x session x role; pick only what loses nothing.
 
@@ -1615,9 +1942,15 @@ def build_review(
         frame: The ``select_series`` manifest, read with
             :func:`~medmcp_cohort.engine.dataset_query.load_index`.
         roles: The roll-out's inputs, e.g. ``["T1", "T1+contrast", "FLAIR"]``.
-        prefer: Quality preferences (:data:`PREFERENCES`) that decide, in this
-            order, among candidates the automatic rules leave; without them such
-            rows are ``needs_decision`` with a suggestion.
+        prefer: Quality preferences (:data:`PREFERENCES`, ``run:<n>``). With
+            *user_words* they decide, in this order, among candidates the
+            automatic rules leave; without, they only order the suggestion and
+            such rows stay ``needs_decision``.
+        rank_by: A value of an external table to rank candidates by
+            (:class:`RankTable`, :data:`RANK_BY_TEXT`); applied before *prefer*,
+            and like it decides only with *user_words*.
+        user_words: The user's own words asking for *prefer* / *rank_by*
+            ("take run-01", "the highest CNR from the MRIQC table"); recorded.
         criteria: The selection criteria as applied (for ``requested_plane``).
         scope: Every subject-session the selection looked at, with its session
             index; those without a selected series get ``missing`` rows. None
@@ -1636,6 +1969,10 @@ def build_review(
     """
     parsed = parse_roles(roles)
     order = validate_rule_order(prefer)
+    rank = RankTable.load(rank_by) if rank_by else None
+    words = check_user_words(user_words) if str(user_words or "").strip() else ""
+    user_rules = (["rank_by"] if rank is not None else []) + order
+    decide = bool(words) and bool(user_rules)
     planes = [str(p) for p in cast("list[object]", (criteria or {}).get("plane") or [])]
     frame = frame.reset_index(drop=True)
     records = cast("list[dict[str, object]]", frame.to_dict("records"))
@@ -1659,6 +1996,16 @@ def build_review(
     # Roles that name their contrast are decided first, so a series already taken
     # by "T1+contrast" is no longer offered to the complementary "T1-contrast".
     evaluation = sorted(parsed, key=lambda role: bool(role.note))
+    coverage = {
+        role.label: _CoverageReference.build(
+            {
+                unit: [records[p] for p in units[unit] if bool(masks[role.label].iloc[p])]
+                for unit in units
+            },
+            criteria,
+        )
+        for role in parsed
+    }
 
     def session_index(unit: Unit) -> int | None:
         positions = units[unit]
@@ -1678,6 +2025,10 @@ def build_review(
             for item in facts:
                 if item["manifest_row"] in taken:
                     item["chosen_for"] = taken[item["manifest_row"]]
+            for candidate in candidates:
+                flag = coverage[role.label].flag(unit, candidate.row)
+                if flag:
+                    candidate.facts["coverage_flag"] = flag
             if not candidates and role.label in other_planes:
                 row = _reslice_row(
                     unit,
@@ -1738,7 +2089,7 @@ def build_review(
                 )
             stopped: Status | None = None
             only_derived = False
-            context = _RuleContext(planes, kernel=role.kernel)
+            context = _RuleContext(planes, kernel=role.kernel, rank=rank)
             coverage_pool: list[_Candidate] = []
             _relate(candidates)
             for rule in DEFAULT_RULE_ORDER:
@@ -1757,9 +2108,9 @@ def build_review(
             suggested: _Candidate | None = None
             suggestion = ""
             if stopped is None and len(remaining) > 1:
-                if order:
-                    # The caller's (the user's) preferences decide, in their order.
-                    for rule in order:
+                if decide:
+                    # The user's own rule decides, in their order (their words are recorded).
+                    for rule in user_rules:
                         if len(remaining) < 2:
                             break
                         if rule == "full_coverage":
@@ -1767,9 +2118,10 @@ def build_review(
                         outcome = _apply_rule(rule, remaining, context)
                         remaining = outcome.kept
                         if outcome.sentence:
-                            steps.append({"rule": rule, "effect": f"prefer {outcome.sentence}"})
+                            steps.append({"rule": rule, "effect": f"user rule {outcome.sentence}"})
                 else:
-                    suggested, suggestion = _suggest(remaining, context)
+                    # Without the user's words a prefer / rank_by only orders the suggestion.
+                    suggested, suggestion = _suggest(remaining, context, first=user_rules)
             status: Status
             chosen: dict[str, Any] | None = None
             tied: list[int] = []
@@ -1783,7 +2135,7 @@ def build_review(
                 status = stopped
                 tied = [c.facts["manifest_row"] for c in remaining]
                 reason_end = (
-                    "choose one part (or exclude)"
+                    "choose one part, take all parts together (one set for this role), or exclude"
                     if stopped == "multiple_stations"
                     else "choose one series (or exclude)"
                 )
@@ -1791,21 +2143,31 @@ def build_review(
                 status = "needs_decision"
                 tied = [c.facts["manifest_row"] for c in remaining]
                 reason_end = _tie_reason(remaining) + (
-                    "; the preferences given did not decide"
-                    if order
+                    "; the user's rule did not decide"
+                    if decide
                     else "; alternatives of one part of the body, which the review does not "
                     "choose between by itself"
                 )
                 if suggested is not None:
                     reason_end += f"; suggestion: {series_name(suggested.facts)} ({suggestion})"
+                if user_rules and not decide:
+                    reason_end += (
+                        f"; {_rules_text(order, rank)} only ordered the suggestion (no user "
+                        "words given): the user decides"
+                    )
             else:
                 pick = remaining[0]
                 copies = len(pick.facts.get("copies", []))
+                by_user = decide and any(s["rule"] in user_rules for s in steps)
                 reason_end = (
                     f"only candidate: {series_name(pick.facts)}"
                     if len(candidates) - copies == 1
                     else f"chosen: {series_name(pick.facts)}"
-                    + (f" by prefer={order}" if any(s["rule"] in order for s in steps) else "")
+                    + (
+                        f" by the user's rule {words!r} ({_rules_text(order, rank)})"
+                        if by_user
+                        else ""
+                    )
                 )
                 status, chosen = ("only_derived" if only_derived else "ok"), pick.facts
                 extents = [c.facts["coverage_mm"] for c in candidates if c.facts["coverage_mm"]]
@@ -1828,6 +2190,13 @@ def build_review(
                     status, chosen = "needs_decision", None
                     tied = [c.facts["manifest_row"] for c in coverage_pool]
                     reason_end += "; choose the series that covers what the pipeline needs"
+                elif pick.facts.get("coverage_flag"):
+                    status, chosen = "needs_decision", None
+                    tied = [pick.facts["manifest_row"]]
+                    reason_end += (
+                        f"; coverage? {pick.facts['coverage_flag']}: use it, or mark this "
+                        "session missing?"
+                    )
                 elif pick.facts["label_conflict"]:
                     status, chosen = "needs_decision", None
                     tied = [pick.facts["manifest_row"]]
@@ -1884,13 +2253,158 @@ def build_review(
     if check_same_visit:
         _flag_same_visit(out, units, records, parsed)
     rows = [out[(unit, role.label)] for unit in sorted(units, key=order_key) for role in parsed]
-    return Review(parsed, [*DEFAULT_RULE_ORDER, *order], rows, planes, set_aside, order)
+    return Review(
+        parsed,
+        [*DEFAULT_RULE_ORDER, *user_rules],
+        rows,
+        planes,
+        set_aside,
+        order,
+        rank_by=None if rank is None else rank.to_dict(),
+        user_words=words if decide else "",
+    )
 
 
-def _suggest(candidates: list[_Candidate], context: _RuleContext) -> tuple[_Candidate | None, str]:
-    """The candidate :data:`SUGGESTION_ORDER` would take, and why; never applied by itself."""
+def _rules_text(order: Sequence[str], rank: RankTable | None) -> str:
+    """``prefer=['run:1'], rank_by max cnr from T1w.csv (by subject, session, run)``."""
+    parts = [f"prefer={list(order)}" if order else ""]
+    parts.append(f"rank_by {rank.describe()}" if rank is not None else "")
+    return ", ".join(part for part in parts if part)
+
+
+def check_user_words(text: str) -> str:
+    """The user's words for a rule (``user_words``), verbatim, or ValueError.
+
+    Like :func:`check_user_reply`: a note the model writes about the user
+    ("user wants run-01", "assumed") is not the user's words.
+    """
+    words = str(text or "").strip().strip("\"'“”„«»").strip()
+    lowered = words.lower()
+    for pattern, why in _NOT_A_REPLY:
+        if pattern.search(lowered):
+            raise ValueError(
+                f"user_words {words!r} are not the user's words ({why}). Pass prefer / rank_by "
+                "with user_words only when the user asked for that rule, with their words "
+                "verbatim; without user_words they only order the suggestions."
+            )
+    return words
+
+
+#: A candidate below this share of the other sessions' typical (median) extent
+#: for the role is flagged: lung bases of an abdominal scan offered as a chest CT.
+SHORT_EXTENT_SHARE: Final = 0.5
+#: Sessions with a known extent needed besides the candidate's own to compare.
+_MIN_REFERENCE_SESSIONS: Final = 2
+
+
+def _region_of(row: Mapping[str, object]) -> tuple[str | None, str]:
+    """The body region a series' study is labelled for, and the label it comes from."""
+    from medmcp_cohort.engine.dataset_check import stated_region
+
+    for key in ("body_region", "body_part", "study_description"):
+        text = str(row.get(key, "") or "").strip()
+        region = stated_region({"series_description": text}) if text else None
+        if region is not None:
+            return region, text
+    return None, ""
+
+
+@dataclass
+class _CoverageReference:
+    """What the candidates of one role look like across the sessions (region, extent)."""
+
+    region: str | None
+    region_source: str
+    extents: dict[Unit, float]
+
+    @classmethod
+    def build(
+        cls, per_unit: Mapping[Unit, list[dict[str, object]]], criteria: Mapping[str, Any] | None
+    ) -> _CoverageReference:
+        from medmcp_cohort.engine.dataset_check import stated_region
+
+        patterns: list[str] = []
+        for key in ("description", "study_description"):
+            value = (criteria or {}).get(key)
+            if isinstance(value, str):
+                patterns.append(value)
+            elif isinstance(value, list):
+                patterns.extend(str(v) for v in cast("list[object]", value))
+        wanted = stated_region({"series_description": " ".join(patterns)}) if patterns else None
+        source = "the selection criteria"
+        if wanted is None:
+            counts: dict[str, int] = {}
+            known = 0
+            for rows in per_unit.values():
+                found = {r for r in (_region_of(row)[0] for row in rows) if r is not None}
+                known += bool(found)
+                for region in found:
+                    counts[region] = counts.get(region, 0) + 1
+            top = max(counts.items(), key=lambda item: item[1], default=None)
+            if top is not None and known >= 3 and top[1] * 2 > known:
+                wanted, source = top[0], f"{top[1]} of {known} sessions' candidates"
+        extents: dict[Unit, float] = {}
+        for unit, rows in per_unit.items():
+            spans = [
+                span
+                for row in rows
+                if not bool(_flag(row.get("is_localizer")))
+                and (span := _through_extent(row)) is not None
+            ]
+            if spans:
+                extents[unit] = max(spans)
+        return cls(wanted, source, extents)
+
+    def flag(self, unit: Unit, row: Mapping[str, object]) -> str:
+        """Why this candidate may not cover what the role is about, or empty."""
+        notes: list[str] = []
+        region, label = _region_of(row)
+        if self.region is not None and region is not None and region != self.region:
+            notes.append(
+                f"its study is labelled {region} ('{label}'), the role is {self.region} "
+                f"(from {self.region_source})"
+            )
+        own = _through_extent(row)
+        others = [span for other, span in self.extents.items() if other != unit]
+        if own is not None and len(others) >= _MIN_REFERENCE_SESSIONS:
+            typical = float(np.median(others))
+            if own < SHORT_EXTENT_SHARE * typical:
+                notes.append(
+                    f"it covers {own:.0f} mm along the slice normal, {own / typical:.0%} of the "
+                    f"{typical:.0f} mm median of the other sessions' candidates for this role"
+                )
+        return "; ".join(notes)
+
+
+def _suggest(
+    candidates: list[_Candidate], context: _RuleContext, first: Sequence[str] = ()
+) -> tuple[_Candidate | None, str]:
+    """The candidate the preferences would take, and why; never applied by itself.
+
+    *first* (the caller's ``prefer`` / ``rank_by`` given without the user's
+    words) orders before :data:`SUGGESTION_ORDER`; a candidate with a coverage
+    flag is suggested only when every candidate has one.
+    """
     remaining = list(candidates)
     reasons: list[str] = []
+    unflagged = [c for c in remaining if not c.facts.get("coverage_flag")]
+    if unflagged and len(unflagged) < len(remaining):
+        remaining = unflagged
+        reasons.append(
+            "not "
+            + ", ".join(
+                f"{series_name(c.facts)} ({c.facts['coverage_flag']})"
+                for c in candidates
+                if c not in unflagged
+            )
+        )
+    for rule in first:
+        if len(remaining) < 2:
+            break
+        outcome = _apply_rule(rule, remaining, context)
+        remaining = outcome.kept
+        if outcome.sentence:
+            reasons.append(outcome.sentence)
     extents = {id(c): c.facts["coverage_mm"] for c in remaining}
     if all(extents.values()):
         widest = max(cast("float", v) for v in extents.values())
@@ -2182,14 +2696,19 @@ def run_review(
     prefer: Sequence[str] | None = None,
     output_dir: Path | None = None,
     check_same_visit: bool = True,
+    rank_by: Mapping[str, Any] | None = None,
+    user_words: str = "",
 ) -> tuple[Review, ReviewFiles, dict[str, Any]]:
     """Review a ``select_series`` manifest and write the DRAFT CSV, HTML and record.
 
     Args:
         manifest_path: The ``<name>_series.csv`` of ``select_series``.
         roles: The roll-out's inputs.
-        prefer: Quality preferences that decide, in order (default: none; rows
-            with alternatives stay ``needs_decision`` with a suggestion).
+        prefer: Quality preferences; they decide, in order, only with
+            *user_words*, else they order the suggestions (see
+            :func:`build_review`).
+        rank_by: A value of an external table to rank by (see :class:`RankTable`).
+        user_words: The user's words asking for *prefer* / *rank_by*.
         output_dir: Folder for the files (default: next to the manifest).
         check_same_visit: Flag sessions of one subject that may be one visit.
 
@@ -2225,6 +2744,8 @@ def run_review(
         index_frame=index_frame,
         pixel_hints=_hints_by_unit(index_path, index_frame),
         check_same_visit=check_same_visit,
+        rank_by=rank_by,
+        user_words=user_words,
     )
     index_info = _hashed(index_path)
     if index_at_selection and index_info["sha256"] and index_info["sha256"] != index_at_selection:
@@ -2259,8 +2780,11 @@ def run_review(
         "rule_version": RULE_VERSION,
         "rule_order": review.rule_order,
         "prefer": review.prefer,
+        "rank_by": review.rank_by,
+        "user_words": review.user_words,
+        "rules_decided": review.rules_decide,
         "check_same_visit": check_same_visit,
-        "rules": {name: RULES[name] for name in review.rule_order},
+        "rules": {name: rule_text(name) for name in review.rule_order},
         "suggestion_order": list(SUGGESTION_ORDER),
         "roles": [{"label": r.label, "given": r.given, "note": r.note} for r in review.roles],
         "manifest": _hashed(manifest),
@@ -2504,8 +3028,131 @@ class UnresolvedRowsError(ValueError):
             f"not confirmed: {len(rows)} needs_decision / multiple_stations row(s) have no "
             "override. Give each an "
             "override {subject_id, session_id, role, series: <series number, UID or path> | "
-            "'suggested' | 'exclude'}:\n" + "\n".join(lines) + more
+            "'suggested' | 'all_parts' (multiple_stations: every part as one set) | "
+            "'exclude'}:\n" + "\n".join(lines) + more
         )
+
+
+#: Override ``series`` values that keep every part of a multiple_stations row.
+ALL_PARTS: Final = frozenset({"all_parts", "all", "all_parts_together", "all_together"})
+
+#: An acceptance in a reply: it answers every open row with what was shown.
+_ACCEPTS: Final = re.compile(
+    r"(?<![a-zäöü])(?:ok(?:ay)?|yes|yep|yeah|sure|fine|agreed?|accept\w*|approve\w*|correct|"
+    r"perfect|great|go ahead|looks good|sounds good|do it|take (?:them|it|those|these|the)|"
+    r"ja|jawohl|jo|passt|gut|einverstanden|genau|korrekt|richtig|perfekt|klar|"
+    r"in ordnung|so lassen|nimm (?:sie|die|den|das)|übernimm|mach(?:'s| es| das)?|"
+    r"best[äa]tig\w*|confirm\w*)(?![a-zäöü])"
+)
+#: Words of a reply that state one rule for every row ("per exam the thinnest").
+_FOR_ALL: Final = re.compile(
+    r"(?<![a-zäöü])(?:all|alle\w*|each|every\w*|per|pro|jede\w*|jeweils|immer|always|both|"
+    r"beide\w*|überall|everywhere|generell|in general)(?![a-zäöü])"
+)
+#: Words that answer "only derived / reformats: use them?".
+_DERIVED_WORDS: Final = re.compile(
+    r"(?<![a-zäöü])(?:derived|reformat\w*|mpr|abgeleitet\w*|processed|use them|verwende\w*)"
+    r"(?![a-zäöü])"
+)
+#: Words that exclude or mark missing.
+_EXCLUDE_WORDS: Final = re.compile(
+    r"(?<![a-zäöü])(?:exclude\w*|ausschlie\w*|ausgeschlossen|weglassen|weg|raus|drop\w*|"
+    r"leave \w+ out|leave out|missing|fehlend\w*|ohne|without|none|keine?\w*|nicht|not)"
+    r"(?![a-zäöü])"
+)
+#: Words of a reply that take the suggestions.
+_SUGGESTION_WORDS: Final = re.compile(r"suggest\w*|vorschl[aä]g\w*|empfehl\w*|recommend\w*")
+
+
+def _words(text: str) -> list[str]:
+    return [word for word in re.split(r"[^0-9a-zäöüß]+", text.lower()) if word]
+
+
+def _mentions(reply: str, text: str) -> bool:
+    """Whether *reply* names a word of *text* (4+ letters sharing a 4-letter start)."""
+    own = [w for w in _words(reply) if len(w) >= 4 and not w.isdigit()]
+    for word in (w for w in _words(text) if len(w) >= 4 and not w.isdigit()):
+        if any(w.startswith(word[:4]) and (word.startswith(w[:4])) for w in own):
+            return True
+    return False
+
+
+def reply_answers(
+    reply: str,
+    row: ReviewRow,
+    decision: Mapping[str, Any] | None,
+    take_suggestions: bool,
+) -> bool:
+    """Whether the user's *reply* answers this open row (needs_decision, stations, derived).
+
+    It does when it accepts what was shown ("ok", "ja, passt so"), states a rule
+    for every row ("per exam the thinnest"), or names the row: its subject or
+    session, the chosen series' number or a word of its description or study
+    ("die Serie vor der Biopsie"), the kind of answer (exclude / missing, take
+    all parts, the suggestions, derived series). A reply about something else
+    ("the conventional reconstruction, please" to "only derived, use them?")
+    does not.
+    """
+    text = reply.lower()
+    if _ACCEPTS.search(text) or _FOR_ALL.search(text):
+        return True
+    subject = row.unit[1].lower()
+    tail = re.findall(r"\d{3,}", subject)
+    if subject and (subject in text or any(t in _words(text) for t in tail)):
+        return True
+    if row.unit[2] and row.unit[2].lower() in text:
+        return True
+    action = "" if decision is None else str(decision.get("action", ""))
+    if decision is None:
+        if row.status == "only_derived":
+            return bool(_DERIVED_WORDS.search(text))
+        return take_suggestions and bool(_SUGGESTION_WORDS.search(text))
+    if action == "exclude":
+        return bool(_EXCLUDE_WORDS.search(text))
+    if action == "suggestion":
+        return bool(_SUGGESTION_WORDS.search(text))
+    if action == "all_parts":
+        return bool(
+            re.search(
+                r"(?<![a-zäöü])(?:together|zusammen|parts|teile|seiten|sides|stationen|stations)",
+                text,
+            )
+        )
+    chosen = cast("dict[str, Any]", decision.get("series") or {})
+    number = str(chosen.get("series_number", "") or "")
+    if number and number in _words(text):
+        return True
+    return _mentions(
+        text,
+        " ".join(
+            str(chosen.get(key, "") or "")
+            for key in ("description", "study_description", "name_entities")
+        ),
+    )
+
+
+class UnansweredRowsError(UnresolvedRowsError):
+    """The user's reply does not answer some open rows; the message lists them."""
+
+    def __init__(self, rows: list[ReviewRow], reply: str) -> None:
+        """Keep the rows and say that the reply does not answer them."""
+        super().__init__(rows)
+        lines = []
+        for row in rows[:25]:
+            where = "/".join(part for part in row.unit if part)
+            lines.append(f"- {where} {row.role} ({row.status}): {_short_reason(row.reason)}")
+        more = f"\n... and {len(rows) - 25} more" if len(rows) > 25 else ""
+        self.args = (
+            f"not confirmed: the user's reply {reply!r} does not answer {len(rows)} open "
+            "row(s), so they are still open. Ask the user about these rows (with their options) "
+            "and confirm with their answer; do not decide them yourself:\n"
+            + "\n".join(lines)
+            + more,
+        )
+
+
+def _short_reason(text: str, limit: int = 200) -> str:
+    return text if len(text) <= limit else text[: limit - 1] + "…"
 
 
 def _matches_series(candidate: Mapping[str, Any], text: str) -> bool:
@@ -2740,6 +3387,18 @@ def confirm_review(
             )
         exclude = override.series.lower() == "exclude"
         suggested = override.series.lower() == "suggested"
+        all_parts = override.series.lower().replace(" ", "_") in ALL_PARTS
+        if all_parts:
+            open_rows = [i for i in targets if rows[i].status == "multiple_stations"]
+            if len(open_rows) != 1:
+                raise ValueError(
+                    f"override 'all_parts' for {override.subject_id} {override.session_id} "
+                    f"{role.label} matches {len(open_rows)} multiple_stations rows; 'all_parts' "
+                    "keeps every part of a multiple_stations row (add session_id if the subject "
+                    "has several)"
+                )
+            targets = open_rows
+            exclude = suggested = False
         if suggested:
             open_rows = [i for i in targets if rows[i].suggested is not None]
             if len(open_rows) != 1:
@@ -2749,7 +3408,7 @@ def confirm_review(
                     "add session_id, or name the series"
                 )
             targets = open_rows
-        if not exclude and not suggested and len(targets) > 1:
+        if not exclude and not suggested and not all_parts and len(targets) > 1:
             targets = [
                 i
                 for i in targets
@@ -2778,6 +3437,14 @@ def confirm_review(
             if exclude:
                 decisions[i] = {"action": "exclude"}
                 entry["action"] = "exclude"
+            elif all_parts:
+                parts = [c for c in row.candidates if int(c["manifest_row"]) in set(row.tied)]
+                decisions[i] = {"action": "all_parts", "series": parts[0], "parts": parts}
+                entry["action"] = "all_parts"
+                entry["chosen"] = [
+                    {k: p[k] for k in ("path", "series_uid", "series_number", "description")}
+                    for p in parts
+                ]
             elif suggested:
                 pick = cast("dict[str, Any]", row.suggested)
                 decisions[i] = {"action": "suggestion", "series": pick}
@@ -2837,20 +3504,35 @@ def confirm_review(
     ]
     if unresolved:
         raise UnresolvedRowsError(unresolved)
+    if user_reply.strip():
+        unanswered = [
+            row
+            for i, row in enumerate(rows)
+            if (row.status in UNRESOLVED or (row.status == "only_derived" and i not in decisions))
+            and not reply_answers(user_reply, row, decisions.get(i), take_suggestions)
+        ]
+        if unanswered:
+            raise UnansweredRowsError(unanswered, user_reply)
 
     frame_raw = pd.read_csv(manifest, dtype=str, keep_default_na=False)
     by_unit: dict[Unit, dict[str, tuple[int, ReviewRow, dict[str, Any] | None, str]]] = {}
+    parts_of: dict[int, list[dict[str, Any]]] = {}
     for i, row in enumerate(rows):
         decision = decisions.get(i)
         if decision is None:
             how = "only candidate"
             if len(row.candidates) > 1:
                 how = (
-                    "preference" if any(st["rule"] in PREFERENCES for st in row.steps) else "rules"
+                    "preference"
+                    if any(is_preference(st["rule"]) or st["rule"] == "rank_by" for st in row.steps)
+                    else "rules"
                 )
             chosen = row.chosen
         elif decision["action"] == "exclude":
             chosen, how = None, "excluded by override"
+        elif decision["action"] == "all_parts":
+            chosen, how = cast("dict[str, Any]", decision["series"]), "all parts together"
+            parts_of[i] = cast("list[dict[str, Any]]", decision["parts"])
         elif decision["action"] == "suggestion":
             chosen, how = cast("dict[str, Any]", decision["series"]), "suggestion accepted"
         else:
@@ -2896,15 +3578,16 @@ def confirm_review(
                     problems.append(f"no {label} series")
                     sources.add("review")
         used: dict[int, str] = {}
-        for label, (_, _, chosen, _) in per_role.items():
+        for label, (i, _, chosen, _) in per_role.items():
             if chosen is None:
                 continue
-            if chosen["manifest_row"] in used:
-                raise ValueError(
-                    f"{'/'.join(p for p in unit if p)}: {series_name(chosen)} is chosen for both "
-                    f"{used[chosen['manifest_row']]} and {label}; one series fills one role"
-                )
-            used[chosen["manifest_row"]] = label
+            for item in parts_of.get(i, [chosen]):
+                if item["manifest_row"] in used:
+                    raise ValueError(
+                        f"{'/'.join(p for p in unit if p)}: {series_name(item)} is chosen for "
+                        f"both {used[item['manifest_row']]} and {label}; one series fills one role"
+                    )
+                used[item["manifest_row"]] = label
         if problems:
             excluded.append(
                 {
@@ -2917,20 +3600,33 @@ def confirm_review(
             )
             continue
         for role in roles:
-            _, _, chosen, how = per_role[role.label]
+            i, _, chosen, how = per_role[role.label]
             assert chosen is not None
-            source = cast(
-                "dict[str, object]", frame_raw.iloc[int(chosen["manifest_row"])].to_dict()
-            )
-            confirmed_rows.append(_confirmed_row(source, role, how))
+            parts = parts_of.get(i, [chosen])
+            for number, item in enumerate(parts, start=1):
+                source = cast(
+                    "dict[str, object]", frame_raw.iloc[int(item["manifest_row"])].to_dict()
+                )
+                confirmed_row = _confirmed_row(source, role, how)
+                if parts_of:
+                    confirmed_row["part"] = f"{number} of {len(parts)}" if len(parts) > 1 else ""
+                confirmed_rows.append(confirmed_row)
 
     columns = [*frame_raw.columns, "role", "decided_by", "index_sequence", "index_contrast"]
-    columns.append("index_plane")
+    columns.extend(["index_plane", *(["part"] if parts_of else [])])
     confirmed = pd.DataFrame(confirmed_rows, columns=pd.Index(columns))
     _check_core_binding(confirmed, roles)
     warnings = _shared_path_warnings(
         confirmed, cast("dict[str, Any]", record.get("index") or {}), frame_raw
     )
+    for i, parts in parts_of.items():
+        row = rows[i]
+        warnings.append(
+            f"{_unit_text(row.unit)} {row.role}: {len(parts)} parts kept together as one set "
+            f"({_names([_Candidate(p, {}) for p in parts])}). A pipeline that runs once per "
+            "series takes each part as its own run; one that reads one series per input needs "
+            "the parts merged first"
+        )
     from medmcp_cohort.engine.index_upkeep import CONFIRMED_SUFFIXES, archive_previous
 
     notice = archive_previous(
@@ -2992,6 +3688,7 @@ def confirm_review(
                     "only candidate",
                     "override",
                     "suggestion accepted",
+                    "all parts together",
                     "excluded by override",
                 )
             },
@@ -3042,7 +3739,11 @@ def _confirmed_row(source: dict[str, object], role: ReviewRole, how: str) -> dic
 
 
 def _check_core_binding(confirmed: pd.DataFrame, roles: Sequence[ReviewRole]) -> None:
-    """Every subject-session has exactly one row per role, as the core binds them."""
+    """Every subject-session has exactly one row per role, as the core binds them.
+
+    A role kept as a set of parts (``all_parts``) has one row per part, each
+    numbered in the ``part`` column.
+    """
     records = cast("list[dict[str, object]]", confirmed.to_dict("records"))
     units: dict[Unit, list[dict[str, object]]] = {}
     for record in records:
@@ -3050,6 +3751,9 @@ def _check_core_binding(confirmed: pd.DataFrame, roles: Sequence[ReviewRole]) ->
     for unit, members in units.items():
         for role in roles:
             hits = [m for m in members if core_role_matches(role.label, m)]
+            parts = {str(m.get("part", "") or "") for m in hits}
+            if len(hits) > 1 and "" not in parts and len(parts) == len(hits):
+                continue
             if len(hits) != 1:
                 raise RuntimeError(
                     f"internal check failed: {'/'.join(unit)} has {len(hits)} rows for "

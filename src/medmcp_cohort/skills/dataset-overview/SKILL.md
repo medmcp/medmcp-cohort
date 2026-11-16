@@ -38,10 +38,10 @@ the `select_series` manifest. Show the review, ask its `questions`, end your
 turn.
 
 **Nothing is confirmed until `confirm_selection` returns `confirmed_path`.**
-Every other result carries `confirmed: false`. Never write "Confirmed",
-"selection is active" or "ready for roll-out" after `select_series`,
-`query_index` or `review_selection`; when the user says "go ahead and
-confirm", call `confirm_selection` with their words as `user_reply`.
+Run `review_selection`, show its open questions to the user, then call
+`confirm_selection` with the user's reply. Before that, never call a list
+confirmed, final, done, ready or "Bestätigt", and never copy (`cp`, `write_file`)
+or process images from the selection.
 
 **Relay the tools' questions.** When a result has `questions` (a filter that
 left sessions without a match — a description without the text asked for, only
@@ -236,9 +236,15 @@ review_selection(manifest_path="<selection_path>", roles=["T1", "T1+contrast", "
   same-day studies marked `same_visit?`); `multiple_stations` (different parts:
   slabs, stations; not alternatives); `missing` (that session drops out).
 - Ask each row's question with its facts; never pick for the user. A rule the
-  user states ("the one with most images") goes back into the tool:
-  `review_selection(..., prefer=["most_slices"])` (names in `preferences`).
-  Never say a rule was applied unless the result's `prefer` shows it.
+  user states goes back into the tool with their words:
+  `review_selection(..., prefer=["most_slices"], user_words="<their words>")`;
+  "take run-01" is `prefer=["run:1"]`; "highest CNR in the MRIQC table" is
+  `rank_by={"table": ..., "column": "cnr", "order": "max", "join": ["subject",
+  "session", "run"]}` (no script). Without `user_words` they only order the
+  suggestions: never use `prefer` to answer a question yourself. Never say a
+  rule was applied unless `rules_decided` is true.
+- `multiple_stations` (sides, stations): offer one part, all parts together
+  (override `series: "all_parts"`), or exclude.
 - Name every subject-session that would drop out (`missing`, or only derived
   copies the user may refuse) with its reason, not only the count.
 - **Then stop and wait.** Never call `confirm_selection` in the same turn as
@@ -259,8 +265,8 @@ confirm_selection(review_path="<review_csv_path>",
                              {"subject_id": "P05", "role": "FLAIR", "series": "exclude"}])
 ```
 
-- It refuses while a row to decide has no override and lists them: ask again,
-  do not work around it. On success, roll out over `confirmed_path` (never the
+- It refuses while a row to decide has no override, or when the reply does not
+  answer it, and lists those rows: ask again, do not work around it. On success, roll out over `confirmed_path` (never the
   `select_series` manifest), assigning each pipeline input one of `roles`.
   `provenance_path` is the record of what was decided; for the flow diagram add
   `{"kind": "confirmed", "path": <provenance_path>}` after the selection.

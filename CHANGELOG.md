@@ -9,6 +9,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- Series review: only you decide the open questions, and you can ask for all parts together, run-01, or the best value from a table; true repeat runs and partial coverage are named as such. Before, the assistant's own rule could decide open rows, and a reply that missed the question was accepted.
 - `review_selection` describes and decides alone only where nothing is lost
   (localizers and masks, a reformat next to its original, the requested plane
   or CT kernel, identical copies). Every other row with several candidates is

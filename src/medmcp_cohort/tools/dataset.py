@@ -878,12 +878,13 @@ def _selection_next_step(manifest: str, criteria: SeriesCriteria, n_questions: i
         f"First ask the user the {n_questions} question(s) in `questions` and wait for the "
         "answer (re-run select_series if they want those sessions). Then: "
         if n_questions
-        else "Next: "
+        else ""
     )
     return (
-        f"{first}review_selection(manifest_path='{manifest}', roles={_review_roles(criteria)}) "
-        "— it picks ONE series per session and role, or asks. Then show the review to the "
-        "user and wait; nothing is confirmed until confirm_selection returns confirmed_path."
+        f"{first}Show this list to the user and run review_selection(manifest_path="
+        f"'{manifest}', roles={_review_roles(criteria)}). Nothing is confirmed until "
+        "confirm_selection: do not call the list final or done, and do not copy or process "
+        "its images before then (unless the user asked to run on every selected series)."
     )
 
 
