@@ -57,6 +57,7 @@ from medmcp_cohort.engine.dataset_query import (
     split_alternatives,
 )
 from medmcp_cohort.engine.drafts import DRAFT_SUFFIXES, LEGACY_REVIEW_SUFFIXES, REVIEW_KIND
+from medmcp_cohort.engine.laterality import BOTH, LEFT, RIGHT, combined_side, name_side
 from medmcp_cohort.engine.series_rules import normalise as normalise_text
 from medmcp_cohort.engine.session_copies import (
     PROJECTION_SEQUENCE,
@@ -630,6 +631,8 @@ def series_facts(row: Mapping[str, object], manifest_row: int) -> dict[str, Any]
         "n_slices": _series_number({"series_number": row.get("n_slices")}),
         "coverage_mm": _through_extent(row),
         "label_conflict": label_conflict(row),
+        "laterality": str(row.get("laterality", "") or ""),
+        "laterality_conflict": str(row.get("laterality_conflict", "") or ""),
         "kernel": kernel_class(row),
         "study_uid": str(row.get("study_uid", "")),
         "session_date": str(row.get("session_date", "")),
@@ -688,6 +691,11 @@ def describe_series(facts: Mapping[str, Any]) -> str:
         parts.append(f"ranked value {facts['rank_value']:g}")
     if facts.get("coverage_flag"):
         parts.append(f"coverage? {facts['coverage_flag']}")
+    side = str(facts.get("laterality", "") or "")
+    if side in {"left", "right"} or (side == "both sides" and facts.get("show_side")):
+        parts.append(side if side == "both sides" else f"{side} side")
+    if facts.get("laterality_conflict"):
+        parts.append(f"side? {facts['laterality_conflict']}")
     if facts.get("study_description"):
         parts.append(f"study '{facts['study_description']}'")
     if facts.get("study_uid"):
@@ -844,9 +852,18 @@ def _seconds(row: Mapping[str, object]) -> float | None:
 
 
 def _relate(candidates: Sequence[_Candidate]) -> None:
-    """Add each candidate's overlap and time gap to every other candidate (``siblings``)."""
+    """Add each candidate's overlap and time gap to every other candidate (``siblings``).
+
+    When any candidate lies on one side of the body, every candidate shows its side.
+    """
     if len(candidates) < 2:
         return
+    if any(
+        c.facts.get("laterality") in {"left", "right"} or c.facts.get("laterality_conflict")
+        for c in candidates
+    ):
+        for candidate in candidates:
+            candidate.facts["show_side"] = True
     for candidate in candidates:
         own = _seconds(candidate.row)
         same_day = str(candidate.row.get("session_date", ""))
@@ -955,6 +972,19 @@ def _stations(candidates: list[_Candidate]) -> list[list[_Candidate]]:
     for i, candidate in enumerate(candidates):
         groups.setdefault(root(i), []).append(candidate)
     return list(groups.values())
+
+
+def _side_of(group: Sequence[_Candidate]) -> str:
+    """`` (left side)`` for a part on one side of the body, with a name conflict; or empty."""
+    side = combined_side([dict(c.row) for c in group])
+    if side not in {LEFT, RIGHT}:
+        return ""
+    clash = next(
+        (str(c.row.get("laterality_conflict")) for c in group if c.row.get("laterality_conflict")),
+        "",
+    )
+    said = re.match(r"the (name|header)\b.*? says ([a-z ]+?),", clash)
+    return f" ({side} side" + (f"; the {said[1]} says {said[2]}" if said else "") + ")"
 
 
 def _complement_stem(description: str) -> tuple[str, frozenset[str]]:
@@ -1114,13 +1144,21 @@ def _apply_rule(rule: str, candidates: list[_Candidate], context: _RuleContext) 
         stations = _stations(candidates)
         if len(stations) < 2:
             return _RuleOutcome(candidates)
-        listed = "; ".join(_names(group) for group in stations)
+        listed = "; ".join(_names(group) + _side_of(group) for group in stations)
+        together = combined_side([dict(c.row) for c in candidates])
+        sides = (
+            f" Together they cover {together}"
+            + (" (each part covers one side)" if together == BOTH else "")
+            + "."
+            if together and any(_side_of(group) for group in stations)
+            else ""
+        )
         return _RuleOutcome(
             candidates,
             f"{rule}: the candidates cover {len(stations)} different parts of the body "
             f"(slabs or stations; their coverage boxes overlap less than {STATION_OVERLAP:.0%}): "
-            f"{listed}. They are not alternatives: pick the part the pipeline needs, or run a "
-            "one-input pipeline over every part from the select_series manifest",
+            f"{listed}.{sides} They are not alternatives: pick the part the pipeline needs, or "
+            "run a one-input pipeline over every part from the select_series manifest",
             stop="multiple_stations",
         )
     if rule == "full_coverage":
@@ -3122,6 +3160,8 @@ def reply_answers(
     number = str(chosen.get("series_number", "") or "")
     if number and number in _words(text):
         return True
+    if chosen.get("laterality") in {LEFT, RIGHT} and name_side(text)[0] == chosen["laterality"]:
+        return True  # "nur die rechte Seite" names the right-side part
     return _mentions(
         text,
         " ".join(
@@ -3148,6 +3188,126 @@ class UnansweredRowsError(UnresolvedRowsError):
             "and confirm with their answer; do not decide them yourself:\n"
             + "\n".join(lines)
             + more,
+        )
+
+
+#: Words that ask for one part only (against all parts together).
+_ONE_PART_WORDS: Final = re.compile(
+    r"(?<![a-zäöü])(?:one part|only one|single|einzeln\w*|nur eine[nr]?|eine station|einen teil|"
+    r"one station|one slab)(?![a-zäöü])"
+)
+#: Words that ask for every part together.
+_TOGETHER_WORDS: Final = re.compile(
+    r"(?<![a-zäöü])(?:together|zusammen|all parts|alle teile|alle stationen|all stations|"
+    r"both sides|beide seiten)(?![a-zäöü])"
+)
+#: Words that leave out whatever the rest of the reply does not keep.
+_THE_REST: Final = re.compile(
+    r"(?<![a-zäöü])(?:rest|others?|übrig\w*|andere[nrsm]?|sonst\w*|everything else)(?![a-zäöü])"
+)
+#: Words for "one side" without naming it.
+_ONE_SIDE: Final = re.compile(
+    r"(?<![a-zäöü])(?:one side|one-sided|unilateral\w*|einseitig\w*|eine seite|nur eine seite)"
+)
+
+
+def _sentences(reply: str) -> list[str]:
+    return [part for part in re.split(r"[.;!?\n]+", reply.lower()) if part.strip()]
+
+
+def _names_row(sentence: str, row: ReviewRow, parts: Sequence[Mapping[str, Any]]) -> bool:
+    """Whether *sentence* names the row: subject, session, a series of *parts* or its side."""
+    words = _words(sentence)
+    subject = row.unit[1].lower()
+    core = re.sub(r"^(?:sub|subject|patient|pat)[-_ ]?", "", subject)
+    digits = re.findall(r"\d{2,}", subject)
+    if subject in sentence or (len(core) >= 2 and core in words) or any(d in words for d in digits):
+        return True
+    if row.unit[2] and row.unit[2].lower() in sentence:
+        return True
+    for part in parts:
+        number = str(part.get("series_number", "") or "")
+        if (
+            number
+            and number in words
+            and (len(number) >= 2 or re.search(rf"(?:#|seri\w*|nr\.?)\s*{number}(?!\d)", sentence))
+        ):
+            return True
+    if _mentions(sentence, " ".join(str(p.get("description", "") or "") for p in parts)):
+        return True
+    side = combined_side(list(parts))
+    named, _ = name_side(sentence)
+    return (side in {LEFT, RIGHT} and named == side) or (
+        side in {LEFT, RIGHT} and bool(_ONE_SIDE.search(sentence))
+    )
+
+
+def _role_doubted(sentence: str, row: ReviewRow) -> bool:
+    """'If there is no real T2, mark it missing' for a row whose candidates are doubtful T2."""
+    base = row.role.split("+")[0].split("@")[0].strip().lower()
+    if not base or base not in _words(sentence):
+        return False
+    return any(c.get("label_conflict") for c in row.candidates) or bool(
+        re.search(rf"\bnot\b[^;]{{0,40}}{re.escape(base)}", row.reason.lower())
+    )
+
+
+def untraced_override(reply: str, row: ReviewRow, decision: Mapping[str, Any]) -> str:
+    """Why the user's *reply* does not ask for this override, or empty when it does.
+
+    An override that drops a whole row (``exclude``) or every part but one of a
+    ``multiple_stations`` row must come from the reply: a sentence that excludes
+    and names the subject, session, series or side (or "the rest"), or, for a
+    row whose candidates are doubtful as the role, "no real T2: missing".
+    ``all_parts`` is refused when the reply asks for one part only. Word-based,
+    like :func:`reply_answers`.
+    """
+    action = str(decision.get("action", ""))
+    sentences = _sentences(reply)
+    if action == "exclude" and row.status != "missing":
+        for sentence in sentences:
+            if not _EXCLUDE_WORDS.search(sentence):
+                continue
+            if (
+                _names_row(sentence, row, row.candidates)
+                or _THE_REST.search(sentence)
+                or _role_doubted(sentence, row)
+            ):
+                return ""
+        return "the reply does not say to leave out this subject, session, series or side"
+    if row.status != "multiple_stations":
+        return ""
+    if action == "all_parts":
+        text = reply.lower()
+        if _ONE_PART_WORDS.search(text) and not _TOGETHER_WORDS.search(text):
+            return "the reply asks for one part, not all parts together"
+        return ""
+    if action in {"pick", "suggestion"}:
+        chosen = cast("dict[str, Any]", decision.get("series") or {})
+        if any(_names_row(sentence, row, [chosen]) for sentence in sentences):
+            return ""
+        if _TOGETHER_WORDS.search(reply.lower()):
+            return "the reply asks for all parts together, not one part"
+        return "the reply does not name this part (series or side); the others would be dropped"
+    return ""
+
+
+class UntracedOverridesError(UnresolvedRowsError):
+    """Overrides the user's reply does not ask for; their rows stay open."""
+
+    def __init__(self, found: list[tuple[ReviewRow, str, str]], reply: str) -> None:
+        """Keep the rows and list each override with why the reply does not carry it."""
+        super().__init__([row for row, _, _ in found])
+        lines = [
+            f"- {'/'.join(p for p in row.unit if p)} {row.role}: override {series!r} — {why}"
+            for row, series, why in found[:25]
+        ]
+        more = f"\n... and {len(found) - 25} more" if len(found) > 25 else ""
+        self.args = (
+            f"not confirmed: the user's reply {reply!r} does not ask for {len(found)} "
+            "override(s), so these rows are still open. Ask the user about them (with their "
+            "options and facts, such as the side each part lies on) and confirm with their "
+            "answer; never exclude or drop parts yourself:\n" + "\n".join(lines) + more,
         )
 
 
@@ -3435,7 +3595,7 @@ def confirm_review(
                 "applied_at": now,
             }
             if exclude:
-                decisions[i] = {"action": "exclude"}
+                decisions[i] = {"action": "exclude", "given": override.series}
                 entry["action"] = "exclude"
             elif all_parts:
                 parts = [c for c in row.candidates if int(c["manifest_row"]) in set(row.tied)]
@@ -3466,7 +3626,7 @@ def confirm_review(
                         f"series number, UID or path. Series of this session: {listing}"
                     )
                 pick = hits[0]
-                decisions[i] = {"action": "pick", "series": pick}
+                decisions[i] = {"action": "pick", "series": pick, "given": override.series}
                 entry["action"] = "pick"
                 entry["chosen"] = {
                     k: pick[k] for k in ("path", "series_uid", "series_number", "description")
@@ -3513,6 +3673,14 @@ def confirm_review(
         ]
         if unanswered:
             raise UnansweredRowsError(unanswered, user_reply)
+        untraced = [
+            (row, str(decision.get("given", decision["action"])), why)
+            for i, row in enumerate(rows)
+            if (decision := decisions.get(i)) is not None
+            and (why := untraced_override(user_reply, row, decision))
+        ]
+        if untraced:
+            raise UntracedOverridesError(untraced, user_reply)
 
     frame_raw = pd.read_csv(manifest, dtype=str, keep_default_na=False)
     by_unit: dict[Unit, dict[str, tuple[int, ReviewRow, dict[str, Any] | None, str]]] = {}

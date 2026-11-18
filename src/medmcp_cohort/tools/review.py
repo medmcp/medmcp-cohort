@@ -734,7 +734,10 @@ def confirm_selection(
     reply does not answer an open row (a needs_decision, multiple_stations or
     only_derived row: it neither accepts, nor names the row, its series or a
     rule for all rows), nothing is confirmed and those rows are returned as
-    still open: ask the user about them. ``only_derived`` picks the reply
+    still open: ask the user about them. An ``exclude``, or one part of a
+    multiple_stations row instead of all, must come from the reply (a sentence
+    that leaves out that subject, session, series or side); otherwise it is
+    refused and the row listed as still open. ``only_derived`` picks the reply
     accepts pass, flagged in the record. Subject-sessions with a
     missing role are left out and recorded with the reason. Every call starts
     from the review as written, so pass all overrides each time.

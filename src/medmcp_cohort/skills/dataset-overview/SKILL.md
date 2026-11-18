@@ -244,7 +244,8 @@ review_selection(manifest_path="<selection_path>", roles=["T1", "T1+contrast", "
   suggestions: never use `prefer` to answer a question yourself. Never say a
   rule was applied unless `rules_decided` is true.
 - `multiple_stations` (sides, stations): offer one part, all parts together
-  (override `series: "all_parts"`), or exclude.
+  (override `series: "all_parts"`), or exclude. Say each part's side as the
+  review gives it; never judge a side from the series name.
 - Name every subject-session that would drop out (`missing`, or only derived
   copies the user may refuse) with its reason, not only the count.
 - **Then stop and wait.** Never call `confirm_selection` in the same turn as
@@ -266,7 +267,8 @@ confirm_selection(review_path="<review_csv_path>",
 ```
 
 - It refuses while a row to decide has no override, or when the reply does not
-  answer it, and lists those rows: ask again, do not work around it. On success, roll out over `confirmed_path` (never the
+  answer it, and lists those rows: ask again, do not work around it. An
+  `exclude` (or one part instead of all) needs the user's words for it. On success, roll out over `confirmed_path` (never the
   `select_series` manifest), assigning each pipeline input one of `roles`.
   `provenance_path` is the record of what was decided; for the flow diagram add
   `{"kind": "confirmed", "path": <provenance_path>}` after the selection.
