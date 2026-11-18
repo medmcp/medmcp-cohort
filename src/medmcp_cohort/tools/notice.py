@@ -6,7 +6,20 @@ from typing import Any, Final, TypedDict
 
 #: Keys a result leads with, in this order: harnesses and models cut long tool
 #: outputs, and these must survive the cut.
-LEADING_KEYS: Final = ("notice", "confirmed", "summary", "questions", "next_step", "_render")
+LEADING_KEYS: Final = (
+    "tell_the_user",
+    "notice",
+    "confirmed",
+    "summary",
+    "questions",
+    "next_step",
+    "_render",
+)
+#: The display rule that goes with a non-empty ``tell_the_user``.
+TELL_RULE: Final = (
+    "TELL THE USER every line of tell_the_user, in your first lines and in your own "
+    "language, before the rest; never leave one out.\n"
+)
 
 
 class NoticeField(TypedDict, total=False):
@@ -22,7 +35,20 @@ class NoticeField(TypedDict, total=False):
     notice: str | None
 
 
-class SelectionState(NoticeField):
+class FindingsField(NoticeField, total=False):
+    """Base of results that lead with findings for the user.
+
+    Attributes:
+        tell_the_user: Up to five short plain-language findings the user must
+            hear (a study stored twice, b-values to split, partial coverage, a
+            name the geometry contradicts), most important first; the detail is
+            in the other fields. Empty when there is nothing to tell.
+    """
+
+    tell_the_user: list[str] | None
+
+
+class SelectionState(FindingsField):
     """Base of the selection-flow results: whether anything is confirmed yet.
 
     Attributes:
@@ -41,6 +67,19 @@ def lead_with_key_fields(result: Any) -> None:
     result.clear()
     result.update(leading)
     result.update(rest)
+
+
+def tell(result: Any, lines: list[str]) -> None:
+    """Lead *result* with ``tell_the_user`` and the rule to pass those lines on.
+
+    Args:
+        result: A tool result with a ``_render`` key.
+        lines: Short findings (see :func:`~medmcp_cohort.engine.findings.series_findings`).
+    """
+    result["tell_the_user"] = list(lines)
+    if lines:
+        result["_render"] = TELL_RULE + str(result.get("_render", ""))
+    lead_with_key_fields(result)
 
 
 def announce(result: Any, notice: str) -> None:

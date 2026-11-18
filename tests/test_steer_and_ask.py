@@ -162,16 +162,17 @@ def test_only_confirm_selection_says_confirmed(
 
 
 def test_key_fields_lead_the_result(tmp_path: Path) -> None:
-    """notice, confirmed, summary, questions, next_step and _render come first."""
+    """tell_the_user, notice, confirmed, summary, questions, next_step and _render come first."""
     index = _index(tmp_path / "idx", _angio_rows())
     first = select_series(index, {"sequence": ["angio"], "description": ["tof"]}, name="tof")
-    assert list(first)[:5] == ["confirmed", "summary", "questions", "next_step", "_render"]
+    lead = ["tell_the_user", "confirmed", "summary", "questions", "next_step", "_render"]
+    assert list(first)[:6] == lead
     # The same name again archives the first selection: the notice leads.
     again = select_series(index, {"sequence": ["angio"], "description": ["tof"]}, name="tof")
     assert again.get("notice")
-    assert list(again)[:6] == list(LEADING_KEYS)
+    assert list(again)[:7] == list(LEADING_KEYS)
     reviewed = review_selection(Path(again["selection_path"]), ["angio"])
-    assert list(reviewed)[:5] == ["confirmed", "summary", "questions", "next_step", "_render"]
+    assert list(reviewed)[:6] == lead
 
 
 def test_query_index_groups_by_dates_and_reads_date_aliases(tmp_path: Path) -> None:

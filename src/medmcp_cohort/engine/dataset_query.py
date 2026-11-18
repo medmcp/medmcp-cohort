@@ -1861,6 +1861,8 @@ class IndexQuery:
     groups: pd.DataFrame
     where: dict[str, list[str]]
     group_by: list[str]
+    #: The matching index rows.
+    matched: pd.DataFrame | None = None
 
 
 #: Names a model reaches for that the index calls differently.
@@ -1977,4 +1979,5 @@ def query_index(
         groups=table,
         where=clean,
         group_by=groups,
+        matched=hits.drop(columns="_session"),
     )

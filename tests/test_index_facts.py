@@ -187,11 +187,14 @@ def test_summaries_report_same_day_studies_in_words(tmp_path: Path) -> None:
     indexed = index_dataset(root, out)
     assert indexed["n_sessions"] == 2
     assert indexed["same_day_studies"]["n_separate_exams"] == 2
-    assert "SAME-DAY STUDIES" in indexed["_render"]
+    assert any(
+        "two separate exams on one day" in line for line in indexed.get("tell_the_user") or []
+    )
+    assert "TELL THE USER" in indexed["_render"]
     summary = summarize_dataset(out)
     assert (summary["n_sessions"], summary["n_visits"]) == (2, 1)
     assert "separate exams" in str(summary["same_day_studies"]["note"])
-    assert "SAME-DAY STUDIES" in summary["_render"]
+    assert any("two separate exams" in line for line in summary.get("tell_the_user") or [])
     sessions = pd.read_csv(summary["sessions_path"], keep_default_na=False)
     assert set(sessions["visit_id"]) == {"2002-01-11"}
     assert set(sessions["study_relation"]) == {"separate exam"}

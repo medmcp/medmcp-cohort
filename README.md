@@ -460,6 +460,14 @@ Rules and tolerances:
 `index_dataset` and `summarize_dataset` end their display rules with an offer
 of this check, which the assistant passes on once per dataset.
 
+`index_dataset`, `summarize_dataset`, `query_index`, `select_series` and
+`review_selection` lead their result with `tell_the_user`: up to five one-line
+findings (at most 120 characters each, most important first) for the assistant to
+pass on: a study stored twice, two exams on one day, a file name the geometry
+contradicts, several b-values in one series to split, CT series covering under
+half of their exam head to foot, a name the acquisition parameters contradict.
+The detail stays in the other fields.
+
 How the labels are derived:
 
 - **Plane** — dominant axis of the slice normal from `ImageOrientationPatient`

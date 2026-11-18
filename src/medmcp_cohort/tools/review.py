@@ -5,7 +5,7 @@ from __future__ import annotations
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Literal, NotRequired, TypedDict, cast
 
-from medmcp_cohort.tools.notice import SelectionState, announce
+from medmcp_cohort.tools.notice import SelectionState, announce, tell
 
 if TYPE_CHECKING:
     import pandas as pd
@@ -394,7 +394,8 @@ def review_selection(
     # eagerly would slow every startup handshake.
     import json
 
-    from medmcp_cohort.engine.dataset_query import markdown_table
+    from medmcp_cohort.engine.dataset_query import load_index, markdown_table
+    from medmcp_cohort.engine.findings import series_findings
     from medmcp_cohort.engine.review import (
         PREFERENCES,
         RANK_BY_TEXT,
@@ -640,6 +641,7 @@ def review_selection(
             "never while a needs_decision or multiple_stations row is unresolved."
         ),
     )
+    tell(result, series_findings(load_index(Path(manifest_path))))
     announce(result, notice)
     return result
 

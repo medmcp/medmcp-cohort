@@ -70,6 +70,10 @@ follow-up, sessions per subject and how many have a scan come from
 `summarize_dataset` (`interval_days_*`, `sessions_path`, `availability_path`);
 other counts from `query_index`. If no tool gives the number, say so.
 
+**Always pass the `tell_the_user` lines on.** Every result leads with up to five
+short findings (a study stored twice, b-values to split, partial coverage, a name
+the geometry contradicts). Say each one in your answer, first; never drop one.
+
 **A truncated tool result is re-requested, never parsed.** If a result was cut
 off in your context, call the tool again with a narrower request (`collection=`,
 `subjects=`, a `require` list, `group_by`, one `sequence`) — never read the
