@@ -42,6 +42,7 @@ from pydicom.multival import MultiValue
 
 from medmcp_cohort.engine.geometry import PlaneResult, plane_from_affine, plane_from_iop
 from medmcp_cohort.engine.index_freshness import engine_id, index_fingerprint
+from medmcp_cohort.engine.laterality import assign_laterality, header_side
 from medmcp_cohort.engine.layout import ANNOTATION_DIR, MASK_CONTAINER, Layout, read_layout
 from medmcp_cohort.engine.series_rules import (
     MR_LABELS,
@@ -139,6 +140,11 @@ INDEX_COLUMNS: Final[tuple[str, ...]] = (
     "z_min_mm",
     "z_max_mm",
     "z_coverage_share",
+    "x_min_mm",
+    "x_max_mm",
+    "laterality",
+    "laterality_evidence",
+    "laterality_conflict",
     "kernel",
     "b_values",
     "n_b_values",
@@ -175,6 +181,15 @@ NEW_IN_SCHEMA_8: Final[tuple[str, ...]] = (
     "bids_entities",
 )
 
+#: Columns added in schema 9: the patient-x extent and the side of the body.
+NEW_IN_SCHEMA_9: Final[tuple[str, ...]] = (
+    "x_min_mm",
+    "x_max_mm",
+    "laterality",
+    "laterality_evidence",
+    "laterality_conflict",
+)
+
 #: Columns added after schema 3; an older index without them still loads (empty).
 OPTIONAL_COLUMNS: Final[tuple[str, ...]] = (
     "acquisition_time",
@@ -183,10 +198,11 @@ OPTIONAL_COLUMNS: Final[tuple[str, ...]] = (
     "n_frames",
     "days_basis",
     *NEW_IN_SCHEMA_8,
+    *NEW_IN_SCHEMA_9,
 )
 
 #: Version of the index layout; bump when columns or their meaning change.
-INDEX_SCHEMA_VERSION: Final = 8
+INDEX_SCHEMA_VERSION: Final = 9
 #: Folder inside a dataset that holds the index and the tables derived from it.
 INDEX_DIRNAME: Final = ".medmcp"
 INDEX_FILENAME: Final = "series_index.csv"
@@ -1235,6 +1251,7 @@ _PRIVATE_COLUMNS: Final = (
     "_birth_date",
     "_top_dir",
     "_id_source",
+    "_header_laterality",
 )
 
 
@@ -1640,12 +1657,25 @@ def _dicom_row(
             along = np.asarray(series.positions) @ normal
             row["extent_mm"] = _round(float(np.ptp(along)) + (thickness or measured or 0.0), 1)
         if len(planes) <= 1:
-            span = z_range(_dicom_corners(series.positions, iop, spacing, rows_px, columns_px))
+            corners = _dicom_corners(series.positions, iop, spacing, rows_px, columns_px)
+            span = z_range(corners)
             if span is not None:
                 row["z_min_mm"], row["z_max_mm"] = _round(span[0], 1), _round(span[1], 1)
+                row["x_min_mm"] = _round(float(corners[:, 0].min()), 1)
+                row["x_max_mm"] = _round(float(corners[:, 0].max()), 1)
     row["kernel"] = "\\".join(
         part for part in _text(ds.get("ConvolutionKernel")).split("\\") if part
     )
+    side, side_why = header_side(
+        {
+            "ImageLaterality": _text(ds.get("ImageLaterality")),
+            "Laterality": _text(ds.get("Laterality")),
+            "FrameLaterality": _text(
+                _functional(ds, "FrameAnatomySequence", "FrameLaterality") or ""
+            ),
+        }
+    )
+    row["_header_laterality"] = f"{side}|{side_why}" if side else ""
     if not enhanced:
         gaps = _instance_gaps(series.instance_numbers)
         row["instance_gaps"] = "" if gaps is None else gaps
@@ -2590,6 +2620,21 @@ def nifti_size_issue(path: Path, image: nib.Nifti1Image, shape: Sequence[int]) -
     return ""
 
 
+def _scanner_space(image: nib.Nifti1Image | None) -> bool:
+    """Whether a NIfTI's affine is in scanner coordinates (code 1, x = 0 the table centre).
+
+    True for other formats (MetaImage, NRRD keep the DICOM origin).
+
+    An aligned or template affine (sform code 2-4) or none at all (code 0) places
+    the head anywhere (LEMON sub-010036 GRE: x +2..+167 mm), so its side is unknown.
+    """
+    if image is None:
+        return True
+    header = image.header
+    sform, qform = int(header["sform_code"]), int(header["qform_code"])
+    return (sform if sform > 0 else qform) == 1
+
+
 def _scaling_issue(path: Path, image: nib.Nifti1Image) -> list[str]:
     """A note when ``scl_slope`` / ``scl_inter`` cannot scale voxels.
 
@@ -3002,9 +3047,14 @@ def _nifti_row(
                     for k in (0, shape[2] - 1)
                 ]
             )
-            span = z_range((grid @ affine.T)[:, :3]) if abs(determinant) >= 1e-12 else None
+            corners = (grid @ affine.T)[:, :3]
+            span = z_range(corners) if abs(determinant) >= 1e-12 else None
             if span is not None:
                 row["z_min_mm"], row["z_max_mm"] = _round(span[0], 1), _round(span[1], 1)
+            if span is not None and _scanner_space(image):
+                # RAS to the DICOM (LPS) convention of the index: +x is the patient's left.
+                row["x_min_mm"] = _round(float(-corners[:, 0].max()), 1)
+                row["x_max_mm"] = _round(float(-corners[:, 0].min()), 1)
         if image is not None:
             issues.extend(_nifti_vs_sidecar(image, shape, zooms, sidecar))
         if len(zooms) >= 3:
@@ -4228,6 +4278,14 @@ def build_series_index(dataset_dir: str | Path) -> IndexBuild:
         unset = col(frame, "visit_id") == ""
         frame.loc[unset, "visit_id"] = col(frame, "session_id")[unset]
         _z_coverage_share(frame)
+        assign_laterality(frame)
+        for index, conflict in col(frame, "laterality_conflict").astype(str).items():
+            if conflict:
+                _add_note(
+                    frame,
+                    pd.Series(frame.index == index, index=frame.index),
+                    f"side conflict: {conflict}; check the side before using it",
+                )
         with_images = {
             (str(subject), str(session))
             for subject, session in zip(

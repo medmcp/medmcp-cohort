@@ -29,6 +29,7 @@ from typing import Any, Final, cast
 _ENGINE_MODULES: Final = (
     "dataset_index",
     "geometry",
+    "laterality",
     "layout",
     "series_rules",
     "table_inventory",
