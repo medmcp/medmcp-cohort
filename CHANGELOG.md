@@ -61,6 +61,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- Tool results: what you need to hear (a study stored twice, b-values to split, partial coverage, a file name the image contradicts) now comes first as a few short lines the assistant passes on. Before, these facts were buried in long outputs and often not mentioned.
 - Workbook date columns and columns mixing numbers and text (`1.5` next to
   `<1`) no longer stop `ingest_table`/`merge_biomarkers` with an `.h5ad` write
   error; they are kept as text, as the CSV path gives them, and decimal-comma

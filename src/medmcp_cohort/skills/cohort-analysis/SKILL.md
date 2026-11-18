@@ -171,6 +171,7 @@ and **escalate the rest to the user**.
 
 - **Workspace confinement**: every output path must be within the `output_dir`
   passed by the agent. Never write outside it.
+- **Pass `tell_the_user` on**: say every line of a result's `tell_the_user` first.
 - **No statistics here.** Do not compute summaries, tests or models with bash or
   python on the `.h5ad` or the CSV; export and use the medmcp-stats tool, which
   records the method and n for the paper.

@@ -32,6 +32,8 @@ compatibility: Requires the medmcp-cohort MCP server (console script medmcp-coho
    intact, corrupt downloads): it reads every NIfTI file to the end, which is
    slow on large datasets, and finds bad gzip CRCs and NaN voxels.
 
+Always pass on every line of a result's `tell_the_user`, first.
+
 Never look for discrepancies by shell, by reading sidecars or by script: the
 check compares every series deterministically and records both values. Do not
 `head` / `grep` `discrepancies.csv` either: the result already lists the

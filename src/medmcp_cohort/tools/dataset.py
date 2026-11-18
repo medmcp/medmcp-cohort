@@ -5,7 +5,7 @@ from __future__ import annotations
 from pathlib import Path
 from typing import TYPE_CHECKING, Literal, TypedDict, cast
 
-from medmcp_cohort.tools.notice import SelectionState, announce
+from medmcp_cohort.tools.notice import SelectionState, announce, tell
 
 if TYPE_CHECKING:
     import pandas as pd
@@ -207,6 +207,16 @@ def _index_dir(root: Path, output_dir: Path | None, dirname: str) -> Path:
     return out
 
 
+def _findings(index: Path | str | pd.DataFrame) -> list[str]:
+    """The short findings for ``tell_the_user`` from an index file or its rows."""
+    import pandas as pd
+
+    from medmcp_cohort.engine.dataset_query import load_index
+    from medmcp_cohort.engine.findings import series_findings
+
+    return series_findings(index if isinstance(index, pd.DataFrame) else load_index(index))
+
+
 def _fresh_index(index_path: Path | str) -> tuple[Path, str]:
     """Resolve an index and rebuild it first when it is stale and small enough.
 
@@ -309,12 +319,6 @@ def index_dataset(
             "counts, contrast counts and date_coverage. Say 'unknown' for unknown values "
             "(n_unknown_sequence, n_unknown_plane, n_unknown_contrast) and mention "
             "n_low_confidence_sequence and any problems; never fill gaps yourself.\n"
-            + (
-                f"SAME-DAY STUDIES — say this with the session count: "
-                f"{summary['same_day_studies']['note']}\n"
-                if summary.get("same_day_studies", {}).get("note")
-                else ""
-            )
             + "Do NOT list folders, read headers or write a script: the table is "
             "index_path.\n"
             "'tables' lists clinical tables found in the folder; dates, intervals and "
@@ -344,6 +348,7 @@ def index_dataset(
             "MR (unverified, CPU, about half a second per series).\n"
         )
     result = IndexDatasetResult(**summary, confirmed=False, _render=render)  # type: ignore[typeddict-item]
+    tell(result, _findings(index_path) if summary["n_series"] else [])
     if archive_note:
         announce(result, archive_note)
     return result
@@ -641,8 +646,7 @@ def summarize_dataset(
         )
         + f"DATES — say this with any statement about dates or intervals: {dates_note}\n"
         + (
-            "SAME-DAY STUDIES — say this with n_sessions (and give n_visits, the days): "
-            f"{facts['same_day_studies']['note']}\n"
+            "Give n_visits (the days) with n_sessions.\n"
             if facts["same_day_studies"]["note"]
             else ""
         )
@@ -693,6 +697,7 @@ def summarize_dataset(
         f"{CHECK_OFFER} If the user agrees, call check_dataset(index_path)."
     )
     result = SummarizeDatasetResult(**facts, confirmed=False)  # type: ignore[typeddict-item]
+    tell(result, _findings(filter_collection(index_frame, collection)))
     announce(result, notice)
     return result
 
@@ -1175,6 +1180,7 @@ def select_series(
             "manifest directly."
         ),
     )
+    tell(result, _findings(selected))
     announce(result, notice)
     return result
 
@@ -1266,6 +1272,7 @@ def query_index(
     source, notice = _fresh_index(index_path)
     frame = filter_collection(load_index(source), collection)
     result = run_query(frame, dict(where or {}), list(group_by or []))
+    findings = _findings(result.matched if result.matched is not None else frame)
     groups_path: Path | None = None
     if result.group_by:
         out_dir = _writable_dir(
@@ -1319,6 +1326,7 @@ def query_index(
             "require_in_visits) and review_selection instead of more query_index calls."
         ),
     )
+    tell(result, findings)
     announce(result, notice)
     return result
 
