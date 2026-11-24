@@ -22,6 +22,7 @@ from medmcp_cohort.engine.index_upkeep import (
     auto_reindex_limit,
     mark_summary_stale,
 )
+from medmcp_cohort.engine.written import record_written
 from medmcp_cohort.tools.dataset import (
     check_dataset,
     index_dataset,
@@ -56,6 +57,7 @@ def _as_schema_6(index_dir: Path) -> None:
     del summary["engine"]
     summary["n_subjects"] = 3774  # what the old summary claimed
     path.write_text(json.dumps(summary), encoding="utf-8")
+    record_written(path)  # as the stack wrote it
 
 
 def _archives(folder: Path) -> list[Path]:

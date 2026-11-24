@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import tempfile
 from pathlib import Path
 from typing import TYPE_CHECKING, Literal, TypedDict, cast
 
@@ -174,8 +175,11 @@ class IndexDatasetResult(SelectionState):
 
 
 def _save_csv(frame: pd.DataFrame, path: Path) -> Path:
-    """Write *frame* as CSV and return the path."""
+    """Write *frame* as CSV, record it as the stack's, and return the path."""
+    from medmcp_cohort.engine.written import record_written
+
     frame.to_csv(path, index=False)
+    record_written(path)
     return path
 
 
@@ -183,9 +187,9 @@ def _writable_dir(folder: Path, hint: str) -> Path:
     """Create *folder*, turning a write failure into an instruction to pass output_dir."""
     try:
         folder.mkdir(parents=True, exist_ok=True)
-        probe = folder / ".write_test"
-        probe.touch()
-        probe.unlink()
+        # A fresh name: a fixed one could be a file of the user's, deleted here.
+        with tempfile.NamedTemporaryFile(dir=folder, prefix=".medmcp-write-test-"):
+            pass
     except OSError as exc:
         raise PermissionError(f"cannot write into {folder} ({type(exc).__name__}). {hint}") from exc
     return folder
@@ -1006,6 +1010,7 @@ def select_series(
     from medmcp_cohort.engine.index_upkeep import SELECTION_SUFFIXES, archive_previous
     from medmcp_cohort.engine.review import sha256_file
     from medmcp_cohort.engine.session_copies import repository_copies, unit_of
+    from medmcp_cohort.engine.written import record_written
 
     source, notice = _fresh_index(index_path)
     index_frame = load_index(source)
@@ -1026,6 +1031,7 @@ def select_series(
                 out_dir,
                 stem,
                 SELECTION_SUFFIXES,
+                writes=("_series.csv", "_criteria.json"),
                 what=f"selection '{stem}'",
                 current=f"{stem}_series.csv next to this archive folder is the current selection",
             ),
@@ -1050,6 +1056,7 @@ def select_series(
         + "\n",
         encoding="utf-8",
     )
+    record_written(criteria_path)
     sessions = selected[["subject_id", "session_id"]].drop_duplicates()
     copies = repository_copies(index_frame)
     copy_sessions = {unit_of(row) for row in selected.to_dict("records") if unit_of(row) in copies}
