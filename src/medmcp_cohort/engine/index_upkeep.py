@@ -14,6 +14,10 @@ said "stale, re-run index_dataset", and the model read the old
 - archived summaries and confirmations are marked: a summary carries
   ``stale: true`` and an "OUT OF DATE" note, a confirmation loses the marker
   the core binds a roll-out to.
+
+Only files the stack provably wrote are moved, deleted or marked
+(:mod:`medmcp_cohort.engine.written`); a file of the user's with a matching name,
+or one of the stack's the user changed since, is left in place and named.
 """
 
 from __future__ import annotations
@@ -41,6 +45,14 @@ from medmcp_cohort.engine.index_freshness import (
     FINGERPRINT_BUDGET_S,
     folder_fingerprint,
     index_staleness,
+)
+from medmcp_cohort.engine.written import (
+    forget,
+    is_own,
+    left_in_place_note,
+    record_written,
+    split_own,
+    was_written,
 )
 
 #: A stale index is rebuilt inside a query call when its folder holds at most this
@@ -207,14 +219,20 @@ def superseded_selections(
     confirmation) is out of date. So is a record naming an index file that is
     gone. Records naming another existing index are left alone.
 
+    Only a record this stack wrote decides for its family. A record it did not
+    write (or that was changed since) decides nothing: its family is returned
+    without the stack's own files, so that only the user's are named, and
+    :func:`archive_files` leaves those in place.
+
     Returns:
         ``{stem: [files]}``.
     """
     stems: dict[str, list[Path]] = {}
+    decided: set[str] = set()  # stems decided by a record of the stack's
     for suffix in _RECORD_SUFFIXES:
         for record_path in sorted(folder.glob(f"*{suffix}")):
             stem = record_path.name.removesuffix(suffix)
-            if stem in stems or not stem:
+            if stem in decided or not stem:
                 continue
             record = _read_json(record_path)
             if record is None:
@@ -224,7 +242,12 @@ def superseded_selections(
                 continue  # made against another index that still exists
             if current_sha is not None and digest == current_sha:
                 continue
-            stems[stem] = selection_family(folder, stem)
+            family = selection_family(folder, stem)
+            if is_own(record_path):
+                stems[stem] = family
+                decided.add(stem)
+            elif stem not in stems:
+                stems[stem] = [file for file in family if not is_own(file)]
     return stems
 
 
@@ -235,14 +258,32 @@ def superseded_selections(
 
 @dataclass
 class Archived:
-    """Files moved out of an index folder."""
+    """Files moved out of an index folder, and those left in place as not the stack's."""
 
-    folder: Path
+    folder: Path | None
     files: list[str] = field(default_factory=list)
+    left: list[str] = field(default_factory=list)
+    #: Of :attr:`files`: the stack's files changed since, moved as they are.
+    changed: list[str] = field(default_factory=list)
 
     def sentence(self) -> str:
-        """``N files moved to <folder>``."""
-        return f"{len(self.files)} file(s) moved to {self.folder}"
+        """``N files moved to <folder>``, or ``""`` when nothing was moved."""
+        if not self.files:
+            return ""
+        changed = (
+            f" ({', '.join(self.changed)} had been changed after this stack wrote them and "
+            "were moved as they are, not overwritten)"
+            if self.changed
+            else ""
+        )
+        return f"{len(self.files)} file(s) moved to {self.folder}{changed}"
+
+    def merge(self, other: Archived) -> None:
+        """Add what *other* moved into the same archive folder, and what it left."""
+        self.folder = self.folder or other.folder
+        self.files.extend(other.files)
+        self.left.extend(other.left)
+        self.changed.extend(other.changed)
 
 
 def new_archive_dir(index_dir: Path, label: str) -> Path:
@@ -312,8 +353,12 @@ def archive_files(
     reason: str,
     current: str,
     folder: Path | None = None,
+    changed: Iterable[Path] = (),
 ) -> Archived | None:
     """Move *files* into an archive folder below *index_dir* and say why there.
+
+    Only files this stack provably wrote are moved (and marked); the others stay
+    where they are, byte for byte, and are named in :attr:`Archived.left`.
 
     Args:
         index_dir: The index folder (the archive goes into its ``archive/``).
@@ -323,22 +368,30 @@ def archive_files(
         reason: Why they are out of date (written to ``ARCHIVED.txt``).
         current: What to call instead.
         folder: An archive folder made earlier in the same call, to add to.
+        changed: Files the stack wrote that were changed since and that the
+            caller is about to write over: moved as they are (never marked), so
+            the changes survive.
 
     Returns:
-        What was moved, or None when there was nothing to move.
+        What was moved and left, or None when there was neither.
 
     Raises:
         OSError: When the files cannot be moved.
     """
-    todo = [path for path in dict.fromkeys(files) if path.is_file()]
-    if not todo:
-        return None
+    todo, left = split_own(files)
+    as_is = [path for path in dict.fromkeys(changed) if path.is_file() and path not in todo]
+    left = [path for path in left if path not in as_is]
+    if not todo and not as_is:
+        return Archived(None, [], [path.name for path in left]) if left else None
     target = folder or new_archive_dir(index_dir, label)
     moved: list[str] = []
-    for path in todo:
+    for path in [*todo, *as_is]:
         destination = target / path.name
         shutil.move(str(path), str(destination))
+        forget(path)
         moved.append(path.name)
+        if path in as_is:
+            continue
         if path.name == SUMMARY_FILENAME:
             mark_summary_stale(destination, reason, current)
         elif path.name.endswith("_confirmed.json"):
@@ -348,10 +401,17 @@ def archive_files(
     readme.write_text(
         previous + f"{_STALE_PREFIX}. Moved here on {_now().isoformat(timespec='seconds')} because "
         f"{reason}.\nDo not read these files or report them as current results; {current}.\n"
-        f"Files: {', '.join(moved)}\n\n",
+        f"Files: {', '.join(moved)}\n"
+        + (
+            f"Changed after medmcp-cohort wrote them, moved here as they are: "
+            f"{', '.join(path.name for path in as_is)}\n"
+            if as_is
+            else ""
+        )
+        + "\n",
         encoding="utf-8",
     )
-    return Archived(target, moved)
+    return Archived(target, moved, [path.name for path in left], [path.name for path in as_is])
 
 
 def archive_superseded_selections(
@@ -372,24 +432,50 @@ def archive_superseded_selections(
 
 
 def archive_previous(
-    folder: Path, stem: str, suffixes: Iterable[str], *, what: str, current: str
+    folder: Path,
+    stem: str,
+    suffixes: Iterable[str],
+    *,
+    writes: Iterable[str],
+    what: str,
+    current: str,
 ) -> str:
     """Archive the earlier files of *stem* before a tool writes that name again.
+
+    Files this stack did not write (or that were changed since) are left in
+    place; where the tool is about to write over one of them, the call is
+    refused instead, before anything is moved or written.
 
     Args:
         folder: Where the tool writes.
         stem: The selection name.
         suffixes: The files the tool is about to write, plus those derived from
             them (a new manifest supersedes its review and confirmation).
+        writes: The suffixes of the files the tool is about to write.
         what: How to name them (``selection 'tof'``).
         current: What the new files are, for ``ARCHIVED.txt``.
 
     Returns:
         A sentence for the user, or ``""`` when there was nothing earlier.
+
+    Raises:
+        FileExistsError: When a file the stack did not write is where the tool
+            is about to write.
     """
     files = selection_family(folder, stem, suffixes)
     if not files:
         return ""
+    targets = {f"{stem}{suffix}" for suffix in writes}
+    _, other = split_own(files)
+    in_the_way = [path for path in other if path.name in targets]
+    changed = [path for path in in_the_way if was_written(path)]
+    foreign = [path for path in in_the_way if path not in changed]
+    if foreign:
+        raise FileExistsError(
+            f"{', '.join(str(path) for path in foreign)}: not written by this stack, and the "
+            f"{what} would be written over it. Nothing was moved or written. Pass another "
+            "name or output_dir, or ask the user to move that file."
+        )
     created = ""
     for suffix in _RECORD_SUFFIXES:
         record = _read_json(folder / f"{stem}{suffix}")
@@ -403,14 +489,27 @@ def archive_previous(
         label=f"replaced-{stem}",
         reason=f"the {what} was written again; these are the earlier files{when}",
         current=current,
+        changed=changed,
     )
     if archived is None:
         return ""
-    return (
-        f"An earlier {what}{when} existed under the same name; its files "
-        f"({', '.join(archived.files)}) were moved to {archived.folder} and replaced by this "
-        "call's result. Report only this call's result."
-    )
+    parts = [
+        (
+            f"An earlier {what}{when} existed under the same name; its files "
+            f"({', '.join(archived.files)}) were moved to {archived.folder} and replaced by "
+            "this call's result. Report only this call's result."
+            + (
+                f" {', '.join(archived.changed)} had been changed after this stack wrote it; "
+                "it was moved as it is, not overwritten."
+                if archived.changed
+                else ""
+            )
+        )
+        if archived.files
+        else "",
+        left_in_place_note(archived.left),
+    ]
+    return " ".join(part for part in parts if part)
 
 
 # --------------------------------------------------------------------------- #
@@ -429,15 +528,20 @@ class IndexWrite:
     archived: list[Archived] = field(default_factory=list)
 
     def archive_note(self) -> str:
-        """A sentence naming what was archived, or ``""``."""
-        if not self.archived:
-            return ""
-        return (
-            "Out-of-date files from the earlier index (summaries, checks, selections, "
-            "reviews, confirmations made against it) were moved out of the way: "
-            + "; ".join(item.sentence() for item in self.archived)
-            + ". They are not current; do not read or report them."
-        )
+        """A sentence naming what was archived and what was left in place, or ``""``."""
+        moved = [item.sentence() for item in self.archived if item.files]
+        parts = [
+            (
+                "Out-of-date files from the earlier index (summaries, checks, selections, "
+                "reviews, confirmations made against it) were moved out of the way: "
+                + "; ".join(moved)
+                + ". They are not current; do not read or report them."
+            )
+            if moved
+            else "",
+            left_in_place_note(name for item in self.archived for name in item.left),
+        ]
+        return " ".join(part for part in parts if part)
 
 
 def summarize_call(index_dir: Path, dataset_dir: Path) -> str:
@@ -478,21 +582,37 @@ def write_index(root: Path, out_dir: Path, *, reason: str = "") -> IndexWrite:
     archived: list[Archived] = []
     changed = old_sha is not None and old_sha != new_sha
     if changed:
+        # Files of the stack's changed since, about to be written again: moved as they
+        # are rather than overwritten.
+        rewritten = [index_path, out_dir / SUMMARY_FILENAME]
+        rewritten += [out_dir / PROBLEMS_FILENAME] if build.problems else []
+        rewritten += [out_dir / TABLES_FILENAME] if build.tables else []
+        rewritten += [out_dir / name for name in build.key_values]
         moved = archive_files(
             out_dir,
             index_files(out_dir) + derived_files(out_dir),
             label="stale-index",
             reason=f"{why} and the new index differs from this one",
             current=current,
+            changed=[path for path in rewritten if was_written(path) and not is_own(path)],
         )
+        if moved is not None:
+            # Unrecorded files at these names (an index of an earlier stack version) are
+            # written over, as on every re-index; they are not "left in place".
+            moved.left = [name for name in moved.left if out_dir / name not in rewritten]
         if moved is not None:
             archived.append(moved)
     else:
         # Same rows: only side files of tables that are gone are out of date.
         wanted = set(build.key_values)
-        for stale in _globbed(out_dir, INDEX_SIDE_PATTERNS):
-            if stale.name not in wanted:
-                stale.unlink()
+        own, other = split_own(
+            path for path in _globbed(out_dir, INDEX_SIDE_PATTERNS) if path.name not in wanted
+        )
+        for stale in own:
+            stale.unlink()
+        forget(*own)
+        if other:
+            archived.append(Archived(None, [], [path.name for path in other]))
     index_path.write_text(data, encoding="utf-8", newline="")
     summary = summarise_index(build, root, index_path.resolve())
     problems_path = out_dir / PROBLEMS_FILENAME
@@ -503,21 +623,30 @@ def write_index(root: Path, out_dir: Path, *, reason: str = "") -> IndexWrite:
                 for item in build.problems
             ]
         ).to_csv(problems_path, index=False)
-    elif problems_path.is_file():
+    elif is_own(problems_path):
         problems_path.unlink()  # problems of an earlier index must not outlive it
+        forget(problems_path)
     for csv_name, records in build.key_values.items():
         # Per-subject key-value files (ACDC Info.cfg) as one table next to the index.
         pd.DataFrame(records).to_csv(out_dir / csv_name, index=False)
     tables_path = out_dir / TABLES_FILENAME
     if build.tables:
         pd.DataFrame([table.as_record() for table in build.tables]).to_csv(tables_path, index=False)
-    elif tables_path.is_file():
+    elif is_own(tables_path):
         tables_path.unlink()  # a stale inventory must not outlive a re-index
+        forget(tables_path)
     summary["tables_path"] = str(tables_path.resolve()) if build.tables else None
     summary_path = out_dir / SUMMARY_FILENAME
     summary["summary_path"] = str(summary_path.resolve())
     summary["problems_path"] = str(problems_path.resolve()) if build.problems else None
     summary_path.write_text(json.dumps(summary, indent=1) + "\n", encoding="utf-8")
+    record_written(
+        index_path,
+        summary_path,
+        *([problems_path] if build.problems else []),
+        *([tables_path] if build.tables else []),
+        *(out_dir / csv_name for csv_name in build.key_values),
+    )
     selections = archive_superseded_selections(
         out_dir,
         index_path,
@@ -529,7 +658,7 @@ def write_index(root: Path, out_dir: Path, *, reason: str = "") -> IndexWrite:
     if selections is not None and not archived:
         archived.append(selections)
     elif selections is not None:
-        archived[0].files.extend(selections.files)
+        archived[0].merge(selections)
     return IndexWrite(summary, index_path, new_sha, changed, archived)
 
 
@@ -676,17 +805,22 @@ def refresh_if_stale(index_csv: Path) -> Refresh | None:
             current=current,
             folder=moved.folder if moved is not None else None,
         )
-        first = moved or selections
-        folder = first.folder if first is not None else None
+        done = [item for item in (moved, selections) if item is not None]
+        folder = next((item.folder for item in done if item.folder is not None), None)
         if folder is not None:
             archived_note = (
                 f" The old index and every result made from it (summary, checks, selections, "
                 f"reviews, confirmations) were moved to {folder} so they cannot be read as "
                 "current; do not read them."
             )
+        left = left_in_place_note(name for item in done for name in item.left)
+        archived_note += f" {left}" if left else ""
     except OSError:
-        with contextlib.suppress(OSError):
-            mark_summary_stale(index_csv.with_name(SUMMARY_FILENAME), reason, current)
+        summary_path = index_csv.with_name(SUMMARY_FILENAME)
+        if is_own(summary_path):
+            with contextlib.suppress(OSError):
+                mark_summary_stale(summary_path, reason, current)
+                record_written(summary_path)
     raise StaleIndexError(
         f"the index {index_csv} is stale: {reason}. It was not rebuilt automatically because "
         f"{why}.{archived_note} Nothing was computed. Call {call} (it reads every file "

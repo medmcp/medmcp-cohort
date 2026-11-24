@@ -1,7 +1,8 @@
-"""Every tool declares the standard MCP hints, and the label names the user-reply tools.
+"""Every tool declares its effect and the MCP hints; the label names the user-reply tools.
 
 A client that knows no stack or tool names (the MedMCP core in plan-first mode)
-treats a tool by its ``ToolAnnotations`` as listed over MCP and by the
+treats a tool by its effect (``_meta["org.medmcp/effect"]``) and its
+``ToolAnnotations`` as listed over MCP and by the
 ``requires_user_reply`` list in the image label. These tests list the tools
 through a real MCP client session (in memory) so they see exactly what the core
 sees, and pin each value; ``server.py`` says why each one is what it is.
@@ -19,29 +20,29 @@ import pytest
 from mcp.shared.memory import create_connected_server_and_client_session
 from mcp.types import Tool
 
+from medmcp_cohort.effects import EFFECT_META_KEY, Effect
 from medmcp_cohort.server import mcp
 
 ROOT = Path(__file__).resolve().parents[1]
 
-# (destructiveHint, idempotentHint); readOnlyHint is False and openWorldHint is
-# False for every tool.
-EXPECTED: dict[str, tuple[bool, bool]] = {
-    "index_dataset": (False, True),
-    "summarize_dataset": (False, True),
-    "select_series": (False, False),
-    "query_index": (False, True),
-    "review_selection": (False, False),
-    "confirm_selection": (False, False),
-    "check_dataset": (False, True),
-    "identify_body_regions": (False, True),
-    "pixel_second_opinion": (False, True),
-    "ingest_table": (False, True),
-    "define_cohort": (False, True),
-    "export_cohort": (False, True),
-    "flow_diagram": (False, True),
-    "plan_batch": (False, True),
-    "extract_lesion_volume": (False, True),
-    "merge_biomarkers": (False, True),
+# (effect, idempotentHint); openWorldHint is False for every tool.
+EXPECTED: dict[str, tuple[Effect, bool]] = {
+    "index_dataset": ("writes_new", True),
+    "summarize_dataset": ("writes_new", True),
+    "select_series": ("writes_new", False),
+    "query_index": ("writes_new", True),
+    "review_selection": ("writes_new", False),
+    "confirm_selection": ("writes_new", False),
+    "check_dataset": ("writes_new", True),
+    "identify_body_regions": ("writes_new", True),
+    "pixel_second_opinion": ("writes_new", True),
+    "ingest_table": ("writes_new", True),
+    "define_cohort": ("writes_new", True),
+    "export_cohort": ("writes_new", True),
+    "flow_diagram": ("writes_new", True),
+    "plan_batch": ("writes_new", True),
+    "extract_lesion_volume": ("writes_new", True),
+    "merge_biomarkers": ("writes_new", True),
 }
 
 # A plain identifier, as the core accepts it in requires_user_reply.
@@ -67,22 +68,23 @@ def _label() -> dict[str, Any]:
 
 
 def test_every_listed_tool_is_pinned() -> None:
-    """A new tool must get its hints decided here, not inherit none."""
+    """A new tool must get its effect and hints decided here, not inherit none."""
     assert {tool.name for tool in _listed_tools()} == set(EXPECTED)
 
 
 @pytest.mark.parametrize("name", sorted(EXPECTED))
-def test_tool_declares_all_four_hints(name: str) -> None:
-    """Explicit booleans for all four hints, with the intended values."""
+def test_tool_declares_its_effect_and_all_four_hints(name: str) -> None:
+    """The effect in ``_meta`` and explicit booleans for all four hints that follow."""
     tool = next(tool for tool in _listed_tools() if tool.name == name)
+    effect, idempotent = EXPECTED[name]
+    assert tool.meta == {EFFECT_META_KEY: effect}
     assert tool.annotations is not None
-    destructive, idempotent = EXPECTED[name]
     hints = tool.annotations.model_dump(
         include={"readOnlyHint", "destructiveHint", "idempotentHint", "openWorldHint"}
     )
     assert hints == {
-        "readOnlyHint": False,
-        "destructiveHint": destructive,
+        "readOnlyHint": effect == "read_only",
+        "destructiveHint": effect == "destructive",
         "idempotentHint": idempotent,
         "openWorldHint": False,
     }

@@ -65,6 +65,7 @@ from medmcp_cohort.engine.session_copies import (
     repository_copies,
     unit_of,
 )
+from medmcp_cohort.engine.written import record_written
 
 #: Bump when a rule's meaning changes; recorded in every review and confirmation.
 RULE_VERSION: Final = "5"
@@ -2801,6 +2802,7 @@ def run_review(
         out_dir,
         stem,
         REVIEW_SUFFIXES,
+        writes=DRAFT_SUFFIXES.values(),
         what=f"review of selection '{stem}'",
         current=f"{stem}{DRAFT_SUFFIXES['csv']} next to this archive folder is the current review",
     )
@@ -2849,6 +2851,7 @@ def run_review(
     record_path.write_text(json.dumps(record, indent=1, default=str) + "\n", encoding="utf-8")
     html_path = paths["html"]
     html_path.write_text(render_html(review, record), encoding="utf-8")
+    record_written(csv_path, record_path, html_path)
     return review, ReviewFiles(csv_path, html_path, record_path, table, notice), record
 
 
@@ -3801,6 +3804,7 @@ def confirm_review(
         folder,
         stem,
         CONFIRMED_SUFFIXES,
+        writes=CONFIRMED_SUFFIXES,
         what=f"confirmation of selection '{stem}'",
         current=f"{stem}_confirmed.csv next to this archive folder is the current confirmation",
     )
@@ -3866,6 +3870,7 @@ def confirm_review(
     provenance_path.write_text(
         json.dumps(provenance, indent=1, default=str) + "\n", encoding="utf-8"
     )
+    record_written(confirmed_path, provenance_path)
     return Confirmation(confirmed_path, provenance_path, provenance, confirmed, notice)
 
 

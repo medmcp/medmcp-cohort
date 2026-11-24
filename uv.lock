@@ -1168,7 +1168,7 @@ test = [
 requires-dist = [
     { name = "anndata", specifier = ">=0.10" },
     { name = "lxml", specifier = ">=5.3" },
-    { name = "mcp", specifier = ">=1.0" },
+    { name = "mcp", specifier = ">=1.19,<2" },
     { name = "nibabel", specifier = ">=5.2" },
     { name = "numpy", specifier = ">=1.26" },
     { name = "open-clip-torch", marker = "extra == 'pixels'", specifier = ">=2.26" },

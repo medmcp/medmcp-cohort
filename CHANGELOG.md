@@ -40,6 +40,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- Every tool declares its effect (read-only, writes new files, destructive) for MedMCP's approval card.
 - Legacy Excel 97-2003 `.xls` tables (pandas with xlrd): `ingest_table` and
   `merge_biomarkers` read them, and the dataset table inventory describes
   them (it used to list "legacy .xls not read"). Both tools take `sheet=`
@@ -62,6 +63,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- Dataset tools only move or delete files they wrote themselves; a file of yours with a matching name is left alone.
 - Tool results: what you need to hear (a study stored twice, b-values to split, partial coverage, a file name the image contradicts) now comes first as a few short lines the assistant passes on. Before, these facts were buried in long outputs and often not mentioned.
 - Workbook date columns and columns mixing numbers and text (`1.5` next to
   `<1`) no longer stop `ingest_table`/`merge_biomarkers` with an `.h5ad` write

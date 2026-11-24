@@ -10,6 +10,7 @@ import pytest
 
 from medmcp_cohort.engine.dataset_query import StaleIndexError, load_index
 from medmcp_cohort.engine.index_freshness import engine_id, folder_fingerprint
+from medmcp_cohort.engine.written import record_written
 from medmcp_cohort.tools.dataset import (
     check_dataset,
     index_dataset,
@@ -56,6 +57,7 @@ def test_index_from_older_rules_is_refused_by_every_tool(
         summary = _summary(root / ".medmcp")
         summary["engine"] = "0000000000000000"
         summary_path.write_text(json.dumps(summary), encoding="utf-8")
+        record_written(summary_path)  # as a stack with other rules wrote it
         with pytest.raises(StaleIndexError, match=r"stale.*index_dataset\(dataset_dir="):
             call()
         # The refused index is archived: nothing stale is left to read.

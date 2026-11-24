@@ -306,11 +306,13 @@ def _check_selection_index(folder: Path, stem: str, index_path: str, recorded_sh
         reason="the selection was made against an earlier version of the index",
         current=f"select again with {again}",
     )
-    where = (
-        f" Its files were moved to {archived.folder}."
-        if archived is not None
-        else " Its files were moved to the archive folder next to the index."
-    )
+    from medmcp_cohort.engine.written import left_in_place_note
+
+    where = ""
+    if archived is not None and archived.folder is not None:
+        where += f" Its files were moved to {archived.folder}."
+    if archived is not None and archived.left:
+        where += f" {left_in_place_note(archived.left)}"
     raise ValueError(
         f"{notice + ' ' if notice else ''}The selection '{stem}' was made against an earlier "
         f"version of the index {index}, so it is out of date and was not used.{where} Nothing "
