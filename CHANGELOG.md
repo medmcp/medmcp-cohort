@@ -40,6 +40,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- Every tool declares its effect (read-only, writes new files, destructive) for MedMCP's approval card.
 - Legacy Excel 97-2003 `.xls` tables (pandas with xlrd): `ingest_table` and
   `merge_biomarkers` read them, and the dataset table inventory describes
   them (it used to list "legacy .xls not read"). Both tools take `sheet=`

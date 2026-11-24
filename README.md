@@ -608,7 +608,8 @@ Its `dataset_index` entry tells the core where `index_dataset` leaves
 can quote the summary's `description` when a chat names an indexed folder.
 Its `requires_user_reply` entry names `confirm_selection`: in plan-first mode the
 core never runs it on a plan's approval alone, only with the user's own reply.
-Every tool also declares the standard MCP hints (`readOnlyHint`,
+Every tool also declares its effect for the core's approval card (`writes_new`,
+as `_meta["org.medmcp/effect"]`) and the standard MCP hints (`readOnlyHint`,
 `destructiveHint`, `idempotentHint`, `openWorldHint`) explicitly; `server.py` says
 why each is set as it is. No tool is read-only (each writes a table, record or
 figure), none uses the network, and none is destructive: no tool writes into or

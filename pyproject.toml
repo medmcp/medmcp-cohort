@@ -28,7 +28,7 @@ classifiers = [
 keywords = ["medical", "cohort", "ehr", "biostatistics", "ai-agent", "mcp"]
 requires-python = ">=3.12"
 dependencies = [
-    "mcp>=1.0",
+    "mcp>=1.19,<2",
     # AnnData is the canonical object passed between tools as .h5ad.
     "anndata>=0.10",
     "pandas>=2.2",
