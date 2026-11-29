@@ -11,6 +11,7 @@ from importlib.resources import files as _pkg_files
 
 from mcp.server.fastmcp import FastMCP
 
+from medmcp_cohort import __version__
 from medmcp_cohort.effects import ToolEffect, tool_effect
 from medmcp_cohort.tools.batch import plan_batch
 from medmcp_cohort.tools.cohort import define_cohort
@@ -32,6 +33,10 @@ from medmcp_cohort.tools.review import confirm_selection, review_selection
 from medmcp_cohort.tools.transform import transform_table
 
 mcp = FastMCP("medmcp-cohort")
+
+# Report this stack's own version in the MCP handshake (serverInfo.version). FastMCP
+# takes no version argument and otherwise reports the mcp library's version.
+mcp._mcp_server.version = __version__  # pyright: ignore[reportPrivateUsage]
 
 # Register tools here — one add_tool call per domain tool. This stack selects and
 # assembles data; every test, model, table and figure (Table 1, regression,
