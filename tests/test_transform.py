@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import gzip
 import json
+from collections.abc import Mapping
 from pathlib import Path
 from typing import Any
 
@@ -548,3 +549,14 @@ class TestDatesJoinStepsSources:
             str((tmp_path / "deep" / p / "Info.cfg").resolve()) for p in ("p1", "p2")
         ]
         assert list(frame["source_name"]) == ["Info.cfg", "Info.cfg"]
+
+
+def test_a_missing_column_names_the_step_that_removed_it() -> None:
+    """A step needing a column an earlier step dropped names that step."""
+    frame = _frame([{"a": 1, "b": 2, "source_folder": "p1"}])
+    steps: list[Mapping[str, Any]] = [
+        {"op": "select", "columns": ["a", "b"]},
+        {"op": "rename", "columns": {"source_folder": "subject"}},
+    ]
+    with pytest.raises(ValueError, match=r"'source_folder' was removed by step 1 \(select\)"):
+        apply_steps(frame, steps)
