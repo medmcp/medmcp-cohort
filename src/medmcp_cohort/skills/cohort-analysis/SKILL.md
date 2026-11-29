@@ -27,6 +27,7 @@ those calls just fail, and a tool call is recorded and replayable.
 | To turn a table into a cohort (to filter, merge or model it) | `ingest_table`. **Start here** for cohort work; do not `ls`/`cat`/`python` for an `.h5ad` first. |
 | Lesion volumes from masks | `extract_lesion_volume`, then `merge_biomarkers` |
 | To filter a cohort (sex, age, …) | `define_cohort`, not pandas or `awk` |
+| To combine, reshape or summarise tables before a merge or a test (many per-file tables, long → wide, a ratio of two columns, any/count per patient, a join) | `transform_table`, not a script (see below) |
 | To find or loop a per-subject imaging file across many subjects | `plan_batch`, not `find` or a bash loop; flagged as ambiguous across timepoint folders → re-run with `session="<timepoint>"`, do not switch to bash |
 | Any test, model, Table 1 or figure on the cohort | `export_cohort` without `scans_dir`, then the medmcp-stats tool on its `clinical_path` |
 | A sub-cohort copied into a folder | `export_cohort` with `scans_dir` |
@@ -89,6 +90,29 @@ The `.h5ad` is for this stack only; medmcp-stats reads the exported CSV.
    them into a folder") with `export_cohort` — it writes the *filtered* clinical CSV
    and copies the matching imaging folders (pass `scans_dir`). Do **not** hand-copy
    files with bash; the tool filters the CSV and id-resolves the imaging for you.
+
+## Reshaping tables (transform_table)
+
+When a table is not yet in the shape the next tool needs, call `transform_table`
+with steps instead of writing Python, awk or a bash loop. It reads one file or a
+glob (per-patient `Info.cfg`, one mutation `.maf.gz` per sample, a JSON list of
+records) and writes one CSV plus a JSON log of every step. Typical chains:
+
+- **Volumes per label → one row per case**: a segmentation tool's long table
+  (case, label, volume) → `pivot` (index case, columns label, values volume) →
+  `derive` a ratio, e.g. `{"column": "ratio", "expression": "tumour / kidney"}`
+  → `merge_biomarkers` onto the cohort.
+- **Mutations per patient**: glob of MAF files → `derive` the patient id
+  (`substr(Tumor_Sample_Barcode, 0, 12)` or `extract(col, "regex (group)")`) →
+  `aggregate` by patient with `{"func": "any", "where": {"column":
+  "Hugo_Symbol", "op": "==", "value": "BAP1"}}` → `join` the clinical table.
+- **Per-subject metadata files**: glob `*/Info.cfg` → one row per file, with the
+  folder in `source_folder` → `join` onto the volumes by case id.
+
+It never computes statistics; pass its CSV to medmcp-stats. If a step does not
+do what is needed, change the step and call again (`overwrite=True`); do not
+switch to a script. Name columns with spaces, dots or dashes in backticks in
+expressions.
 
 ## Rolling a pipeline over a whole cohort (batch)
 

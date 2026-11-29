@@ -40,6 +40,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- `transform_table`: stack many tables (CSV, Excel, JSON, JSON Lines, `Key: value` files, `.maf.gz`) and reshape them with named steps (filter, derive, pivot, aggregate, join), with a log of every step. Before, combining or reshaping tables meant the assistant wrote a script.
 - Every tool declares its effect (read-only, writes new files, destructive) for MedMCP's approval card.
 - Legacy Excel 97-2003 `.xls` tables (pandas with xlrd): `ingest_table` and
   `merge_biomarkers` read them, and the dataset table inventory describes

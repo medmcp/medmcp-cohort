@@ -29,6 +29,7 @@ from medmcp_cohort.tools.imaging import extract_lesion_volume
 from medmcp_cohort.tools.ingest import ingest_table
 from medmcp_cohort.tools.merge import merge_biomarkers
 from medmcp_cohort.tools.review import confirm_selection, review_selection
+from medmcp_cohort.tools.transform import transform_table
 
 mcp = FastMCP("medmcp-cohort")
 
@@ -122,6 +123,9 @@ mcp.add_tool(plan_batch, **_writes_new(idempotent=True))
 mcp.add_tool(extract_lesion_volume, **_writes_new(idempotent=True))
 # Writes <output_dir>/<cohort stem>_merged.h5ad (never the input's own name).
 mcp.add_tool(merge_biomarkers, **_writes_new(idempotent=True))
+# Writes <output_path>.csv and <output_path>.transform.json; an existing output is
+# refused unless overwrite=True. The input tables are only read.
+mcp.add_tool(transform_table, **_writes_new(idempotent=True))
 
 
 def server_config() -> dict[str, object]:
