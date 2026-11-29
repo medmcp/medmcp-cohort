@@ -9,6 +9,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- `transform_table` is easier to find: its description and the cohort skill lead with merging, combining, pivoting and computing columns, and `index_dataset` points to it for a folder's tables. Before, the assistant searched for those tasks, missed the tool and wrote scripts.
+- `transform_table` join: `steps` runs steps on the other table first, e.g. derive its key from a code or a manifest. Before, that took a separate call.
+- `transform_table` derive: `parse_date`, `days_between`, `add_days` and `year` for dates and intervals. Before, follow-up times needed a script.
+- `transform_table`: `source_file` is the file's absolute path, plus `source_name` for the file name. Before, `source_file` was relative to the glob's common folder.
 - `ingest_table` reads JSON, JSON Lines, `Key: value` files, gzipped tables and MAF-style files, and numbers written as text (or with `'--` for missing) count as numbers. Before, it read only CSV/TSV/Excel and misread a one-column CSV.
 - `transform_table` join: `reduce` cuts the other table to one row per key in the same step (first, last, or aggregates). Before, a clinical table with several rows per patient needed a separate call.
 - Cohort skill: a worked example from per-label volumes to a ratio per subject, and neutral example names. Before, the examples named one specific study's organs and gene.

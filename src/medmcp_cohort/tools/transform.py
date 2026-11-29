@@ -45,10 +45,15 @@ def transform_table(
     source_columns: bool | None = None,
     overwrite: bool = False,
 ) -> TransformResult:
-    r"""Read one or many tables and reshape them with named steps, into one CSV.
+    r"""Merge, combine, reshape or pivot tables (CSV, TSV, JSON, MAF, .cfg) into one CSV.
 
-    Use it whenever tables need combining or reshaping before a merge or a test,
-    instead of writing a Python, awk or bash script: stacking per-file tables
+    The table tool for anything a script would otherwise do with tables: merge
+    or join tables, combine many CSV/per-patient files into one, pivot long to
+    wide, compute a new column (a ratio, a difference, an ejection fraction,
+    days between dates, an id cut from a longer code), filter rows, group by and
+    count or summarise per patient (e.g. count mutations per patient), and pair
+    rows such as two time points or two labels of one case. Use it instead of
+    writing a Python, awk or bash script: stacking per-file tables
     (one ``Info.cfg`` per patient, one mutation file per sample), keeping some
     rows, turning a long table wide (one row per case and label → one row per
     case), computing a column from others (a ratio, a difference, an id taken
@@ -59,8 +64,9 @@ def transform_table(
     medmcp-stats tools on the CSV.
 
     Inputs are paths or glob patterns (``**`` allowed); several files are
-    stacked, and each row then gets ``source_file``, ``source_folder`` (its
-    folder name, e.g. the patient) and ``source_stem``. Formats by suffix:
+    stacked, and each row then gets ``source_file`` (absolute path),
+    ``source_name`` (file name), ``source_folder`` (its folder name, e.g. the
+    patient) and ``source_stem``. Formats by suffix:
     CSV (``;`` and decimal commas too), TSV/TXT, Excel (``sheet``), JSON (a list
     of records, an object of records, or one record list inside an object;
     ``record_path`` picks a nested list, e.g. ``"training"``), JSON Lines,
@@ -84,7 +90,10 @@ def transform_table(
       extract(col, "regex with one (group)"), concat(a, b, ...); comparisons
       ``== != < <= > >=``, ``and or not``, ``if_else(test, a, b)`` and
       ``is_null(col)``, e.g. ``"high_grade": "number(grade) >= 3"`` or
-      ``if_else(number(frame) == number(ED), "ED", "ES")``. A division by zero
+      ``if_else(number(frame) == number(ED), "ED", "ES")``; for dates
+      ``parse_date(col[, "%Y%m%d"])``, ``days_between(start, end)``,
+      ``add_days(date, n)`` and ``year(date)``, e.g. follow-up in years:
+      ``days_between(scan_date, last_visit) / 365.25``. A division by zero
       gives an empty value and is counted.
     - ``{"op": "pivot", "index": "case_id", "columns": ["frame", "label"], "values": "mm3"}``
       long → wide, one column per combination (joined with ``separator``,
@@ -101,7 +110,10 @@ def transform_table(
       ``columns`` keeps only some of it). Repeated keys in it and unmatched rows
       are reported. ``"reduce": "first"`` (or ``"last"``, or a mapping like
       ``aggregate.values``) first cuts the other table to one row per key, e.g.
-      a clinical table with several rows per patient.
+      a clinical table with several rows per patient. ``"steps": [...]`` runs
+      steps on the other table before joining (any op but join), e.g. derive
+      its key: ``{"op": "derive", "column": "patient", "expression":
+      "substr(barcode, 0, 12)"}``.
     - ``{"op": "concat", "tables": [...]}`` appends more tables;
       ``{"op": "sort", "by": [...]}``; ``{"op": "distinct", "columns": [...]}``.
 
@@ -113,8 +125,8 @@ def transform_table(
         header_row: Zero-based header row for CSV/TSV/Excel.
         sheet: Excel sheet name.
         record_path: Dotted key of the record list inside a JSON document.
-        source_columns: Add source_file/source_folder/source_stem (default: when
-            several files are read).
+        source_columns: Add source_file/source_name/source_folder/source_stem
+            (default: when several files are read).
         overwrite: Replace an existing output (and its log).
 
     Returns:
