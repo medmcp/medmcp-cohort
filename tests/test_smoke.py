@@ -22,6 +22,7 @@ EXPECTED_TOOLS = {
     "plan_batch",
     "extract_lesion_volume",
     "merge_biomarkers",
+    "transform_table",
 }
 
 

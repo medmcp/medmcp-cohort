@@ -1,0 +1,208 @@
+"""Tool: reshape tables with named steps instead of a script."""
+
+from __future__ import annotations
+
+import json
+from pathlib import Path
+from typing import Any, TypedDict
+
+
+class TransformResult(TypedDict):
+    """Result of a table transform.
+
+    Attributes:
+        output_path: The written ``.csv``.
+        log_path: The JSON record next to it: inputs (with SHA-256), every step,
+            rows before and after each step.
+        rows: Rows in the result.
+        columns: Column names of the result (the first 60).
+        n_columns: Number of columns.
+        inputs: Files read (count; each one is in the log).
+        steps: Per step: op, rows before and after, notes.
+        tell_the_user: Short findings to say first (warnings, empty columns).
+        _render: Mandatory display instructions for this result.
+    """
+
+    output_path: str
+    log_path: str
+    rows: int
+    columns: list[str]
+    n_columns: int
+    inputs: int
+    steps: list[dict[str, Any]]
+    tell_the_user: list[str]
+    _render: str
+
+
+def transform_table(
+    inputs: list[str],
+    output_path: Path,
+    steps: list[dict[str, Any]] | None = None,
+    format: str = "auto",
+    header_row: int = 0,
+    sheet: str | None = None,
+    record_path: str | None = None,
+    source_columns: bool | None = None,
+    overwrite: bool = False,
+) -> TransformResult:
+    r"""Read one or many tables and reshape them with named steps, into one CSV.
+
+    Use it whenever tables need combining or reshaping before a merge or a test,
+    instead of writing a Python, awk or bash script: stacking per-file tables
+    (one ``Info.cfg`` per patient, one mutation file per sample), keeping some
+    rows, turning a long table wide (one row per case and label → one row per
+    case), computing a column from others (a ratio, a difference, an id taken
+    from a longer code), summarising per subject (count, mean, any), and joining
+    onto another table. Every step and every input file (with its SHA-256) is
+    written to ``<output>.transform.json``, so the result can be checked and
+    replayed. It computes no statistics: tests, models and figures are
+    medmcp-stats tools on the CSV.
+
+    Inputs are paths or glob patterns (``**`` allowed); several files are
+    stacked, and each row then gets ``source_file``, ``source_folder`` (its
+    folder name, e.g. the patient) and ``source_stem``. Formats by suffix:
+    CSV (``;`` and decimal commas too), TSV/TXT, Excel (``sheet``), JSON (a list
+    of records, an object of records, or one record list inside an object;
+    ``record_path`` picks a nested list, e.g. ``"training"``), JSON Lines,
+    ``Key: value`` files (``.cfg``/``.ini``; one row per file), tab-separated
+    files with leading ``#`` lines (``.maf``); each may be ``.gz``.
+    ``format`` forces one of: csv, tsv, excel, json, jsonl, key_value,
+    commented_tsv.
+
+    Steps, applied in order (each an object with ``op``):
+
+    - ``{"op": "filter", "where": [{"column": "gene", "op": "in", "value": ["IDH1", "TP53"]}]}``
+      keeps rows meeting every condition (a list: all must hold). Ops: ``== != > >= < <= in not_in
+      between contains is_null not_null``.
+    - ``{"op": "select", "columns": [...]}``, ``{"op": "drop", "columns": [...]}``,
+      ``{"op": "rename", "columns": {"old": "new"}}``.
+    - ``{"op": "derive", "column": "EF", "expression": "(LV_ED - LV_ES) / LV_ED"}``
+      adds a column: ``+ - * /``, parentheses, numbers, column names (in
+      backticks when they hold spaces, dots or dashes: ``\`cases.submitter_id\```),
+      and the functions abs, round, log, sqrt, min, max, coalesce, number, text,
+      lower, upper, strip, substr(col, start, length), split(col, sep, index),
+      extract(col, "regex with one (group)"), concat(a, b, ...); comparisons
+      ``== != < <= > >=``, ``and or not``, ``if_else(test, a, b)`` and
+      ``is_null(col)``, e.g. ``"high_grade": "number(grade) >= 3"`` or
+      ``if_else(number(frame) == number(ED), "ED", "ES")``. A division by zero
+      gives an empty value and is counted.
+    - ``{"op": "pivot", "index": "case_id", "columns": ["frame", "label"], "values": "mm3"}``
+      long → wide, one column per combination (joined with ``separator``,
+      default ``_``). Rows that share a cell are an error unless ``aggregate``
+      (first, mean, sum, ...) says how to combine them.
+    - ``{"op": "aggregate", "by": "patient", "values": {"IDH1_mut": {"func": "any",
+      "where": {"column": "Hugo_Symbol", "op": "==", "value": "IDH1"}}}}`` one row
+      per group. Funcs: count, sum, mean, median, min, max, any, all, first,
+      last, nunique; ``column`` names the column to summarise (count/any/all
+      need none: they count or test the rows meeting ``where``). Adds
+      ``n_rows`` (rows per group) unless ``"rows_column": false``.
+    - ``{"op": "join", "table": "/data/clinical.tsv", "left_on": "patient",
+      "right_on": "case_id", "how": "left"}`` joins another table (same readers;
+      ``columns`` keeps only some of it). Repeated keys in it and unmatched rows
+      are reported.
+    - ``{"op": "concat", "tables": [...]}`` appends more tables;
+      ``{"op": "sort", "by": [...]}``; ``{"op": "distinct", "columns": [...]}``.
+
+    Args:
+        inputs: Absolute paths or glob patterns of the tables to read.
+        output_path: Absolute path of the ``.csv`` to write.
+        steps: The steps, in order; none just stacks the inputs.
+        format: Reader for every input: ``auto`` (by suffix) or one of the listed.
+        header_row: Zero-based header row for CSV/TSV/Excel.
+        sheet: Excel sheet name.
+        record_path: Dotted key of the record list inside a JSON document.
+        source_columns: Add source_file/source_folder/source_stem (default: when
+            several files are read).
+        overwrite: Replace an existing output (and its log).
+
+    Returns:
+        A :class:`TransformResult`: the CSV, its log, rows and columns, and a
+        line per step.
+
+    Raises:
+        FileNotFoundError: An input or pattern matches no file.
+        FileExistsError: The output exists and ``overwrite`` is false.
+        ValueError: A malformed step (the message names it), an unknown column
+            or format, or an output that is not a ``.csv``.
+    """
+    from medmcp_cohort.engine.anndata_io import save_table
+    from medmcp_cohort.engine.drafts import refuse_draft
+    from medmcp_cohort.engine.transform import apply_steps, expand_inputs, read_inputs
+
+    out = Path(output_path)
+    if out.suffix.lower() != ".csv":
+        raise ValueError(f"output_path must end in .csv: {out}")
+    log_path = out.with_name(out.name[: -len(".csv")] + ".transform.json")
+    if not overwrite and (out.exists() or log_path.exists()):
+        raise FileExistsError(
+            f"{out if out.exists() else log_path} already exists; pass overwrite=True to "
+            "replace it, or choose another output_path"
+        )
+    refuse_draft(expand_inputs(inputs), what="transform_table")
+    frame, records, read_warnings = read_inputs(
+        inputs,
+        fmt=format,
+        header_row=header_row,
+        sheet=sheet,
+        record_path=record_path,
+        source_columns=source_columns,
+    )
+    if out.resolve() in {Path(r["path"]).resolve() for r in records}:
+        raise ValueError("output_path is one of the inputs; choose another name")
+    run = apply_steps(frame, list(steps or []))
+    run.inputs[:0] = [{**r, "role": "input"} for r in records]
+    run.warnings[:0] = read_warnings
+    save_table(run.frame, out)
+    empty = [str(c) for c in run.frame.columns if bool(run.frame[c].isna().all())]
+    if empty and len(run.frame):
+        run.warnings.append(
+            f"{len(empty)} column(s) are empty in every row: {', '.join(empty[:10])}"
+        )
+    if len(run.frame) == 0:
+        run.warnings.append("the result has no rows: check the filter values and join keys")
+    log = {
+        "tool": "medmcp-cohort transform_table",
+        "output": str(out),
+        "rows": len(run.frame),
+        "columns": [str(c) for c in run.frame.columns],
+        "inputs": run.inputs,
+        "options": {
+            "format": format,
+            "header_row": header_row,
+            "sheet": sheet,
+            "record_path": record_path,
+            "source_columns": source_columns,
+        },
+        "steps": run.steps,
+        "warnings": run.warnings,
+    }
+    log_path.write_text(json.dumps(log, indent=1, default=str))
+    columns = [str(c) for c in run.frame.columns]
+    return TransformResult(
+        output_path=str(out),
+        log_path=str(log_path),
+        rows=len(run.frame),
+        columns=columns[:60],
+        n_columns=len(columns),
+        inputs=len([r for r in run.inputs if r.get("role") == "input"]),
+        steps=[
+            {
+                "step": s["step"],
+                "op": s["op"],
+                "rows_before": s["rows_before"],
+                "rows_after": s["rows_after"],
+                "notes": s["notes"],
+            }
+            for s in run.steps
+        ],
+        tell_the_user=run.warnings[:8],
+        _render=(
+            "DISPLAY RULES — follow exactly:\n"
+            "Say tell_the_user first. Then one line per step (op, rows before → after) "
+            "and the output_path. Do NOT display subject identifiers or row values.\n"
+            "NEXT ACTION: pass output_path to the next tool (merge_biomarkers, "
+            "ingest_table, or a medmcp-stats tool as table_path). If a step did not do "
+            "what was asked, fix the step and call again with overwrite=True; do not "
+            "switch to a script."
+        ),
+    )

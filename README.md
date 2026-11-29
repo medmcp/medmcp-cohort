@@ -59,6 +59,7 @@ survival, imputation, plots — is a tool of
 | `export_cohort` | Materialize a cohort as a directory: filtered clinical CSV + the matching imaging folders (id-resolved). The CSV alone is the hand-off to medmcp-stats. |
 | `extract_lesion_volume` | Voxel-spacing-aware lesion volume (mL) + lesion count from NIfTI masks; longitudinal via `session_pattern`. |
 | `merge_biomarkers` | Join a biomarker table onto the cohort by auto-resolved subject (and session) id; reports coverage + unmatched ids. |
+| `transform_table` | Read one table or a glob of many (CSV/TSV/Excel, JSON, JSON Lines, `Key: value` files such as `Info.cfg`, `#`-commented TSV such as a GDC MAF, each optionally `.gz`) and reshape it with named steps: filter, select/drop/rename, derive (arithmetic and string functions over columns, no free code), pivot long → wide, aggregate per group (count/sum/mean/any …, optionally over rows meeting a condition), join, concat, sort, distinct → one CSV + `<name>.transform.json` (inputs with SHA-256, every step, rows before/after). Use it instead of a script; it computes no statistics. |
 | `plan_batch` | Plan a per-subject (and session) pipeline roll-out over the cohort: id-resolve each subject to its imaging folder, glob each input role, write a reviewable `batch_plan.csv`, flag missing or ambiguous rows. |
 
 `qc_report`, `summarize_cohort`, `regress`, `survival` and `impute` moved to
