@@ -99,7 +99,9 @@ def transform_table(
     - ``{"op": "join", "table": "/data/clinical.tsv", "left_on": "patient",
       "right_on": "case_id", "how": "left"}`` joins another table (same readers;
       ``columns`` keeps only some of it). Repeated keys in it and unmatched rows
-      are reported.
+      are reported. ``"reduce": "first"`` (or ``"last"``, or a mapping like
+      ``aggregate.values``) first cuts the other table to one row per key, e.g.
+      a clinical table with several rows per patient.
     - ``{"op": "concat", "tables": [...]}`` appends more tables;
       ``{"op": "sort", "by": [...]}``; ``{"op": "distinct", "columns": [...]}``.
 

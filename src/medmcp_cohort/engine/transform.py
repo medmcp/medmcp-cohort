@@ -864,6 +864,29 @@ def _step_aggregate(frame: pd.DataFrame, step: Mapping[str, Any]) -> tuple[pd.Da
     return out, notes
 
 
+def _reduce_by_key(other: pd.DataFrame, keys: list[str], spec: Any) -> tuple[pd.DataFrame, str]:
+    """One row per key of the table being joined: its first/last row, or aggregates.
+
+    Raises:
+        ValueError: *spec* is neither "first"/"last" nor a mapping of aggregates.
+    """
+    rows = len(other)
+    if isinstance(spec, str) and spec in {"first", "last"}:
+        reduced = other.drop_duplicates(subset=keys, keep=cast("Literal['first', 'last']", spec))
+        how = f"its {spec} row per key"
+    elif isinstance(spec, Mapping) and spec:
+        reduced, _ = _step_aggregate(other, {"by": keys, "values": spec, "rows_column": False})
+        how = "aggregates per key (" + ", ".join(map(str, cast("Mapping[str, Any]", spec))) + ")"
+    else:
+        raise ValueError(
+            'join.reduce must be "first", "last", or a mapping like aggregate.values, e.g. '
+            '{"age": {"func": "first", "column": "age_at_index"}}'
+        )
+    return reduced.reset_index(drop=True), (
+        f"the joined table was reduced from {rows} to {len(reduced)} row(s), {how}"
+    )
+
+
 def _step_join(
     frame: pd.DataFrame,
     step: Mapping[str, Any],
@@ -902,6 +925,10 @@ def _step_join(
         _need_columns(other, keep, "join.columns")
         other = other[list(dict.fromkeys([*right_on, *keep]))]
     notes = list(warnings)
+    reduce_spec = step.get("reduce")
+    if reduce_spec is not None:
+        other, note = _reduce_by_key(cast("pd.DataFrame", other), right_on, reduce_spec)
+        notes.append(note)
     left_keys = frame[left_on].astype("string")
     right_keys = other[right_on].astype("string")
     left_view = frame.assign(**{f"__k{i}": left_keys[c] for i, c in enumerate(left_on)})
@@ -911,8 +938,8 @@ def _step_join(
     if dups:
         notes.append(
             f"the joined table has {dups} repeated key(s) in {right_on}; matching rows were "
-            "repeated. If each key should appear once, reduce that table first (a "
-            "transform_table call with distinct or aggregate by the key) and join its output."
+            "repeated. If each key should appear once, add reduce to this join step "
+            '("first", "last", or {"new_column": {"func": ..., "column": ...}}).'
         )
     suffix = str(step.get("suffix", "_joined"))
     merged = left_view.merge(right_view, on=keys, how=how, suffixes=("", suffix), indicator=True)
