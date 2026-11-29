@@ -2,7 +2,9 @@
 name: cohort-analysis
 description: >
   Assemble a clinical cohort from tabular data (clinical scores, demographics):
-  ingest it, merge imaging biomarkers (e.g. lesion volumes from masks), select
+  ingest it, merge, join, combine or pivot tables and compute new columns
+  (transform_table: ratios, per-patient counts, days between dates, pairing two
+  time points), merge imaging biomarkers (e.g. lesion volumes from masks), select
   patients by inclusion/exclusion criteria, plan a batch roll-out, and export the
   cohort as a CSV (and its imaging folders). Selecting and assembling only: every
   test, model, Table 1 or figure is a medmcp-stats tool on the exported CSV.
@@ -27,7 +29,7 @@ those calls just fail, and a tool call is recorded and replayable.
 | To turn a table into a cohort (to filter, merge or model it) | `ingest_table`. **Start here** for cohort work; do not `ls`/`cat`/`python` for an `.h5ad` first. |
 | Lesion volumes from masks | `extract_lesion_volume`, then `merge_biomarkers` |
 | To filter a cohort (sex, age, …) | `define_cohort`, not pandas or `awk` |
-| To combine, reshape or summarise tables before a merge or a test (many per-file tables, long → wide, a ratio of two columns, any/count per patient, a join) | `transform_table`, not a script (see below) |
+| To merge, join, combine, reshape or pivot tables, or compute a new column, before a merge or a test: many per-file tables (one `.cfg`/CSV/MAF per patient), long → wide (volumes per label or per time point → one row per case), a ratio or difference of two columns (e.g. an ejection fraction from two volumes), days between dates, any/count per patient (e.g. mutations per patient), a join of two tables | `transform_table`, not a script (see below). This includes the volume tables tptbox `label_statistics_cohort` writes. |
 | To find or loop a per-subject imaging file across many subjects | `plan_batch`, not `find` or a bash loop; flagged as ambiguous across timepoint folders → re-run with `session="<timepoint>"`, do not switch to bash |
 | Any test, model, Table 1 or figure on the cohort | `export_cohort` without `scans_dir`, then the medmcp-stats tool on its `clinical_path` |
 | A sub-cohort copied into a folder | `export_cohort` with `scans_dir` |
@@ -110,6 +112,13 @@ records) and writes one CSV plus a JSON log of every step. Typical chains:
   to the join step.
 - **Per-subject metadata files**: glob `*/Info.cfg` → one row per file, with the
   folder in `source_folder` → `join` onto the volumes by case id.
+- **A join key the other table lacks** (a manifest naming files, a code holding
+  the id): give the join step its own `"steps"`, run on the other table first,
+  e.g. `[{"op": "derive", "column": "patient", "expression": "split(cases, ';', 0)"}]`.
+- **Dates and intervals**: `days_between(start, end)` (in days; `/ 365.25` for
+  years), `parse_date(col, "%Y%m%d")`, `add_days`, `year`; e.g. time from the
+  first scan per subject: `aggregate` min date by subject, `join` it back, then
+  `derive` `days_between(first_scan, scan_date)`.
 
 Worked example, a ratio from two time points (e.g. an ejection fraction from
 end-diastolic and end-systolic masks). `label_statistics_cohort` (tptbox)

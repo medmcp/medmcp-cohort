@@ -65,7 +65,11 @@ def ingest_table(
     record_path: str | None = None,
     format: str = "auto",
 ) -> IngestResult:
-    """Ingest a clinical/biomarker table into an AnnData cohort (.h5ad).
+    """Load a clinical or biomarker table (CSV, Excel, JSON) as a cohort (.h5ad) to filter.
+
+    For building a cohort from one table: read it, then select subjects with
+    ``define_cohort``. To merge, combine, reshape or pivot tables, or compute new
+    columns first, use ``transform_table`` and ingest its CSV.
 
     Reads CSV/TSV/XLSX/XLS, JSON (a list or object of records), JSON Lines,
     ``Key: value`` files, tab-separated files with leading ``#`` lines (e.g. MAF),

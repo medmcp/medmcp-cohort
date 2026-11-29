@@ -483,3 +483,68 @@ class TestTool:
             steps=[{"op": "filter", "where": {"column": "a", "op": ">", "value": 5}}],
         )
         assert result["rows"] == 0 and any("no rows" in t for t in result["tell_the_user"])
+
+
+# ── dates, join steps, source paths ─────────────────────────────────────────────
+
+
+class TestDatesJoinStepsSources:
+    """Date arithmetic, steps on the joined table, absolute source paths."""
+
+    def test_days_between_add_days_year_and_parse_formats(self) -> None:
+        """Dates in two formats; unreadable dates stay empty."""
+        frame = _frame(
+            [
+                {"a": "2020-01-01", "b": "20200111"},
+                {"a": "2020-03-01", "b": "20200229"},
+                {"a": "not a date", "b": "20200101"},
+            ]
+        )
+        days, _ = evaluate(
+            parse_expression("days_between(a, parse_date(b, '%Y%m%d'))", frame.columns), frame
+        )
+        assert days.iloc[0] == 10 and days.iloc[1] == -1 and pd.isna(days.iloc[2])
+        year, _ = evaluate(parse_expression("year(add_days(a, 366))", frame.columns), frame)
+        assert year.iloc[0] == 2021 and pd.isna(year.iloc[2])
+        years, _ = evaluate(
+            parse_expression("days_between(a, '2021-01-01') / 365.25", frame.columns), frame
+        )
+        assert round(float(years.iloc[0]), 3) == round(366 / 365.25, 3)
+
+    def test_join_steps_derive_the_key_on_the_other_table(self, tmp_path: Path) -> None:
+        """A manifest naming the patient inside a code joins in one call."""
+        manifest = _write(
+            tmp_path / "manifest.tsv",
+            "file_name\tcases\nf1.tsv\tP-001;S-1\nf2.tsv\tP-002;S-9\n",
+        )
+        frame = _frame([{"file": "f1.tsv", "amp": 1}, {"file": "f2.tsv", "amp": 0}])
+        step = {
+            "op": "join",
+            "table": str(manifest),
+            "left_on": "file",
+            "right_on": "file_name",
+            "steps": [
+                {"op": "derive", "column": "patient", "expression": "split(cases, ';', 0)"},
+                {"op": "select", "columns": ["file_name", "patient"]},
+            ],
+        }
+        run = apply_steps(frame, [step])
+        assert list(run.frame["patient"]) == ["P-001", "P-002"]
+        assert run.steps[0]["rows_after"] == 2
+
+    def test_join_steps_reject_a_nested_join_and_name_the_step(self, tmp_path: Path) -> None:
+        """A join inside join.steps is refused with the step number."""
+        other = _write(tmp_path / "o.csv", "id,x\n1,2\n")
+        step = {"op": "join", "table": str(other), "on": "id", "steps": [{"op": "join"}]}
+        with pytest.raises(ValueError, match=r"step 1 \(join\).*cannot contain another join"):
+            apply_steps(_frame([{"id": 1}]), [step])
+
+    def test_source_file_is_absolute_and_source_name_is_the_file(self, tmp_path: Path) -> None:
+        """Rows keep the absolute path and the file name of the file they came from."""
+        for pid in ("p1", "p2"):
+            _write(tmp_path / "deep" / pid / "Info.cfg", "ED: 1\n")
+        frame, _, _ = read_inputs(str(tmp_path / "deep" / "*" / "Info.cfg"))
+        assert list(frame["source_file"]) == [
+            str((tmp_path / "deep" / p / "Info.cfg").resolve()) for p in ("p1", "p2")
+        ]
+        assert list(frame["source_name"]) == ["Info.cfg", "Info.cfg"]
