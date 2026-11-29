@@ -4319,7 +4319,7 @@ def build_series_index(dataset_dir: str | Path) -> IndexBuild:
         csv_name = key_value_csv_name(name)
         key_values[csv_name] = records
         tables.append(describe_key_values(name, records, csv_name))
-    # JSON clinical tables (KiTS23 kits23.json: a list of per-case records). Sidecars
+    # JSON clinical tables (a list of per-case records). Sidecars
     # (BIDS names, or an image of the same stem next to it) are never tables.
     for path in sorted(found.json_files):
         if path.name.startswith("sub-") or path in sidecars.used or len(tables) >= MAX_TABLES:

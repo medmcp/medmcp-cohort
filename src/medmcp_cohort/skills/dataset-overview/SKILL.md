@@ -402,7 +402,7 @@ flow_diagram(sources=[{"kind": "selection", "path": "<criteria_path of select_se
   tractography files are listed as `unsupported_image_format`, not indexed.
 - Per-subject key-value files (ACDC `Info.cfg`) appear in `tables` as one
   table `key_values_<name>.csv` next to the index (subject = folder name); a
-  JSON list of records (KiTS23 `kits23.json`) as `json_table_<path>.csv`.
+  JSON list of records (e.g. a per-case metadata `.json`) as `json_table_<path>.csv`.
 - Files named by a DICOM UID (LUNA16) are one scan and one subject each: the
   patient behind them is unknown, so do not call them patients. Masks stored as
   PNG slice stacks are `mask_slice_stack` problems, not series.

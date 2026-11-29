@@ -444,8 +444,8 @@ def _flatten(record: dict[str, Any], prefix: str = "") -> dict[str, str]:
 def read_json_records(path: Path) -> list[dict[str, str]] | None:
     """The records of a JSON clinical table (a list of 2+ objects), or None.
 
-    KiTS23 keeps its clinical data in ``kits23.json``: one object per case,
-    some fields nested. Nested objects become ``parent.child`` columns, lists
+    Some datasets keep their clinical data in one JSON file: one object per
+    case, some fields nested. Nested objects become ``parent.child`` columns, lists
     stay JSON text. Anything else (a sidecar, a config object) is None.
     """
     try:
