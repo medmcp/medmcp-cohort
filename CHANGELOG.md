@@ -7,45 +7,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.1.0] - 2026-11-29
+
 ### Added
 
 - Releases: pushing `vX.Y.Z` checks the tag against `pyproject.toml` and CHANGELOG, publishes `:X.Y.Z`, `:X.Y` and `:latest` (signed, with a GitHub Release); the image and the MCP handshake report the stack's version. Before, only `:main` existed and the server reported the mcp library's version.
-
-### Changed
-
-- `ingest_table` reads JSON, JSON Lines, `Key: value` files, gzipped tables and MAF-style files, and numbers written as text (or with `'--` for missing) count as numbers. Before, it read only CSV/TSV/Excel and misread a one-column CSV.
-- `transform_table` join: `reduce` cuts the other table to one row per key in the same step (first, last, or aggregates). Before, a clinical table with several rows per patient needed a separate call.
-- Cohort skill: a worked example from per-label volumes to a ratio per subject, and neutral example names. Before, the examples named one specific study's organs and gene.
-- Dataset index: a DICOM session is one exam, so a study stored twice or a one-image fragment counts once, two different exams on one day are two sessions on one visit day, and high-b diffusion, CT kernel, head-foot coverage, BIDS runs, MP2RAGE inversion images and T1 maps and a gradient echo named T2 are told apart. Before, all studies of a day were merged into one session and these facts were missing or read as plain T1/T2.
-- Series review: only you decide the open questions, and you can ask for all parts together, run-01, or the best value from a table; true repeat runs and partial coverage are named as such. Before, the assistant's own rule could decide open rows, and a reply that missed the question was accepted.
-- Series review: each series says which side of the body it shows (left, right or both sides, from where the image lies), and a name that says another side is flagged; leaving out a subject or keeping one part instead of all needs your words for it. Before, the side was only in the series name, and the assistant could exclude a subject you never asked to drop.
-- `review_selection` describes and decides alone only where nothing is lost
-  (localizers and masks, a reformat next to its original, the requested plane
-  or CT kernel, identical copies). Every other row with several candidates is
-  `needs_decision` with a facts line per candidate (slices, thickness, plane,
-  coverage along the slice normal, 3D overlap and time gap to the others,
-  kernel, derived flag, study and series) and a *suggestion* with its reason.
-  Quality preferences decide only when passed: `prefer=["most_slices"]` (new),
-  `full_coverage`, `prefer_3d`, `thinnest_slices`, `highest_inplane_resolution`,
-  `latest_series`, `earliest_series` (new). Rule version 4.
-- Parts of the body are found in 3D for any orientation (coverage boxes from
-  centre, extent along the normal and field of view): sagittal or coronal slabs
-  side by side are `multiple_stations`, not alternatives.
-- Same-day studies of one subject that the index keeps as separate sessions
-  (timepoint descriptions, other scanners, or no date at all) are compared:
-  their rows are `needs_decision` marked `same_visit?` (`check_same_visit=False`
-  once the user said they are separate visits).
-- The review is a DRAFT on disk: `<name>_review_DRAFT.csv/.json/.html`, a
-  `draft_status` column, `draft: true` / `confirmed: false` in the result with
-  the exact `confirm_selection` call as `next_step`. Only `confirm_selection`
-  writes the final list (confirmation record unchanged). Reviews written by
-  rule version 3 are refused at confirmation (review again).
-- `confirm_selection`: override `series: "suggested"` and `take_suggestions=True`.
-- `ingest_table`, `merge_biomarkers`, `define_cohort`, `export_cohort`,
-  `plan_batch` and `flow_diagram` refuse a draft review (also renamed copies,
-  recognised by content) and name the `confirm_selection` call.
-
-### Added
 
 - `transform_table`: stack many tables (CSV, Excel, JSON, JSON Lines, `Key: value` files, `.maf.gz`) and reshape them with named steps (filter, derive, pivot, aggregate, join), with a log of every step. Before, combining or reshaping tables meant the assistant wrote a script.
 - Every tool declares its effect (read-only, writes new files, destructive) for MedMCP's approval card.
@@ -68,52 +34,6 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `"requires_user_reply": ["confirm_selection"]` so a plan's approval never
   stands in for the user's reply. `tests/test_tool_annotations.py` pins every
   value as an MCP client lists it; the image workflow checks the label.
-
-### Fixed
-
-- Dataset tools only move or delete files they wrote themselves; a file of yours with a matching name is left alone.
-- Tool results: what you need to hear (a study stored twice, b-values to split, partial coverage, a file name the image contradicts) now comes first as a few short lines the assistant passes on. Before, these facts were buried in long outputs and often not mentioned.
-- Workbook date columns and columns mixing numbers and text (`1.5` next to
-  `<1`) no longer stop `ingest_table`/`merge_biomarkers` with an `.h5ad` write
-  error; they are kept as text, as the CSV path gives them, and decimal-comma
-  columns in a workbook become numbers as in the CSV path.
-
-- `define_cohort` never overwrites its input cohort. The default output name
-  is `<input name>_filtered` (it was `cohort`, which in the input's own folder
-  replaced `cohort.h5ad` with its filtered subset), and a `name` whose `.h5ad`
-  is the input (or a link to it) is refused with the alternative.
-- The selection tools steer the model instead of relying on a plan-first core.
-  Every result that is not a confirmation carries `confirmed: false`
-  (`confirm_selection`: `true`); `select_series` and `review_selection` end
-  with a `next_step` (the exact `review_selection` / `confirm_selection` call
-  and "nothing is confirmed until confirm_selection returns confirmed_path"),
-  and their `_render` says NOT CONFIRMED. Rehearsal answers had said
-  "Confirmed" without calling `confirm_selection`.
-- Questions instead of silent filters: `select_series` returns `questions`
-  when one filter alone (description / visit text, `exclude_derived`, plane,
-  3D, slice thickness) removes every match of sessions the other criteria
-  keep (e.g. an angiogram whose description lacks the text asked for), with
-  the session ids, the removed series and the options. `review_selection`
-  returns `questions` too: one per row to decide with its series and
-  `exclude`, one for sessions a filter left without a series, one for
-  derived-only picks.
-- A `missing` review row names the series a selection filter removed and the
-  filter ("only #201 'T2 COR MPR' (derived/reformatted, coronal, 3D), removed
-  by exclude_derived") instead of "no T2 series"; the `confirm_selection`
-  exclusion reason (and so the flow diagram) says "no T2 series left: only one
-  removed by exclude_derived".
-- `query_index` accepts `session_date`, `days_since_first_session`,
-  `acquisition_time`, `series_number` and `series_uid` (and reads
-  `acquisition_date` / `study_date` as `session_date`), takes up to four
-  `group_by` fields, and an unknown field's error points per-session picks to
-  `select_series` + `review_selection`; a per-session grouping says it is no
-  pick.
-- `notice`, `confirmed`, `summary`, `questions`, `next_step` and `_render`
-  lead every result (text and structured output), so truncated outputs keep
-  them.
-- Every index-reading tool failed over MCP with "Output validation error: None is not of type 'string'": `notice` now allows null, and a test checks all output schemas for fields that default to None.
-
-### Added
 
 - Compatibility with the MedMCP core's stack-agnostic contract (medmcp#179):
   the image label declares `dataset_index` (summary
@@ -322,37 +242,68 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `text_encoding`, `raw_dicom`, `unrecognised_file`, `symlink_not_followed`
   (info). `unreadable_*` problems now give the error message, not only its type.
 
-### Changed (stale index)
+- `flow_diagram`: the participant flow diagram that CONSORT 2025, STARD 2015,
+  STROBE and CLAIM ask for, with the imaging exclusions that never reached
+  `define_cohort`'s flow. It chains, in the order given, the `select_series`
+  flow (all series → localizers → plane / sequence → same-session
+  requirement), exclusion lists the user exports (subject / session / series
+  UID or path + reason: failed QC, failed segmentation), the `check_dataset`
+  findings of the kinds the user chose, and a `define_cohort` flow (ids matched
+  to the imaging subjects as `merge_biomarkers` does). Each step is counted
+  against what the previous steps left, in subjects, sessions and series; a
+  unit listed under several reasons counts under the first. Writes PNG, SVG and
+  PDF (matplotlib, CONSORT layout: main boxes down, exclusion boxes to the
+  side, source file tags) and `<name>_counts.csv` per step and reason; the
+  result carries the counts and the source of every box. Exclusion rows that
+  match nothing still in the flow are reported, not counted. No STARD layout:
+  its index-test branches need test results no source records.
+- `identify_body_regions`: which body region each series shows, from its pixels (BiomedCLIP,
+  MIT, zero-shot on 1–3 slices, CPU, offline). Kept only at ≥ 0.8 confidence (95 % right on
+  159 open-data series); otherwise "unsure". `check_dataset` then reports series whose
+  header or description says one region while the image clearly (≥ 0.9) shows another.
+- `check_dataset`: finds discrepancies in an indexed dataset (names vs image headers, folder subject vs PatientID, session order and dates, sex and age across sessions, protocol outliers and drift, missing scans and sidecars, broken and duplicate series, NIfTI header vs sidecar) and writes `discrepancies.csv` with a severity and a suggested action per finding. The index stores the raw header fields it needs (schema version 3). `index_dataset` and `summarize_dataset` offer the check; new skill `dataset-audit`.
+- Dataset index: `index_dataset` walks a DICOM / NIfTI / BIDS folder (headers only) and writes `series_index.csv` — one row per series with subject, session and date, sequence, contrast and plane, each derived label with an evidence column — plus `dataset_summary.json` in `<dataset_dir>/.medmcp/`. `summarize_dataset` reports sessions, an availability table, intervals between sessions (pandas statistics) and missing sequences from it; `select_series` filters it by structured criteria and writes a manifest with per-criterion counts. The index reports separate collections inside one folder, lists clinical tables found next to the images, and marks multi-plane localizers as `mixed`; selection keeps reformatted series and holds back localizers, masks and non-image objects. New skill `dataset-overview`. Adds `pydicom` as a dependency; the three tools carry MCP tool annotations (non-destructive, idempotent, closed-world).
+- Container scaffold: `Dockerfile` + `.dockerignore` + `.devcontainer` + `just docker-build`; `org.medmcp.stack` label; `rename.sh` also renames the Dockerfile and devcontainer.json; dev-container-first contributor docs.
 
-- A query tool (`summarize_dataset`, `select_series`, `query_index`,
-  `check_dataset`, `identify_body_regions`, `pixel_second_opinion`,
-  `review_selection`, `confirm_selection`) that finds a stale index rebuilds it
-  in the same call when the folder holds at most 20,000 files
-  (`MEDMCP_COHORT_AUTO_REINDEX_MAX_FILES`) and says so in a new `notice` key
-  (said first via `_render`); above that it still refuses with the exact
-  `index_dataset` call. Rehearsal R3/U5: after a refusal the model read the old
-  `.medmcp/dataset_summary.json` and an old `<name>_confirmed.csv` instead.
-- The old index, its summary and side files, the files computed from it and
-  every selection, review and confirmation whose recorded index hash no longer
-  matches are moved to `<index folder>/archive/<UTC time>_<what>/` with an
-  `ARCHIVED.txt`, on a rebuild, on a refusal and on an `index_dataset` call
-  whose rows changed (an unchanged re-index keeps everything). Archived
-  summaries get `stale: true`, an "OUT OF DATE" `note` and description;
-  archived confirmations lose `medmcp_selection_confirmation`, so the core
-  refuses to roll them out.
-- `select_series`, `review_selection` and `confirm_selection` writing a name
-  that exists from an earlier run archive the earlier files (a new manifest
-  supersedes its review and confirmation) and say so, instead of overwriting
-  them or leaving them beside the new ones.
-- `review_selection` and `confirm_selection` refuse a selection made against
-  another version of the index, archive it and name the `select_series` call
-  (with its criteria) that makes it again; `confirm_selection` did not check
-  the index before.
-- A stale `<dataset>/.medmcp` index is rebuilt from `<dataset>` even when the
-  folder was moved or copied since; `index_problems.csv` of an earlier index no
-  longer outlives a re-index without problems.
+- Initial template scaffold: pyproject + uv, ruff + pyright strict, pytest, just, pre-commit
+- GitHub Actions CI workflow (lint, format-check, pyright, pytest on py3.12 / 3.13)
+- Contributor docs: README, CONTRIBUTING, CODE_OF_CONDUCT, SECURITY
+- Issue and PR templates with medical-context PHI warnings
+- Rename helper script for one-shot placeholder replacement
 
 ### Changed
+
+- `ingest_table` reads JSON, JSON Lines, `Key: value` files, gzipped tables and MAF-style files, and numbers written as text (or with `'--` for missing) count as numbers. Before, it read only CSV/TSV/Excel and misread a one-column CSV.
+- `transform_table` join: `reduce` cuts the other table to one row per key in the same step (first, last, or aggregates). Before, a clinical table with several rows per patient needed a separate call.
+- Cohort skill: a worked example from per-label volumes to a ratio per subject, and neutral example names. Before, the examples named one specific study's organs and gene.
+- Dataset index: a DICOM session is one exam, so a study stored twice or a one-image fragment counts once, two different exams on one day are two sessions on one visit day, and high-b diffusion, CT kernel, head-foot coverage, BIDS runs, MP2RAGE inversion images and T1 maps and a gradient echo named T2 are told apart. Before, all studies of a day were merged into one session and these facts were missing or read as plain T1/T2.
+- Series review: only you decide the open questions, and you can ask for all parts together, run-01, or the best value from a table; true repeat runs and partial coverage are named as such. Before, the assistant's own rule could decide open rows, and a reply that missed the question was accepted.
+- Series review: each series says which side of the body it shows (left, right or both sides, from where the image lies), and a name that says another side is flagged; leaving out a subject or keeping one part instead of all needs your words for it. Before, the side was only in the series name, and the assistant could exclude a subject you never asked to drop.
+- `review_selection` describes and decides alone only where nothing is lost
+  (localizers and masks, a reformat next to its original, the requested plane
+  or CT kernel, identical copies). Every other row with several candidates is
+  `needs_decision` with a facts line per candidate (slices, thickness, plane,
+  coverage along the slice normal, 3D overlap and time gap to the others,
+  kernel, derived flag, study and series) and a *suggestion* with its reason.
+  Quality preferences decide only when passed: `prefer=["most_slices"]` (new),
+  `full_coverage`, `prefer_3d`, `thinnest_slices`, `highest_inplane_resolution`,
+  `latest_series`, `earliest_series` (new). Rule version 4.
+- Parts of the body are found in 3D for any orientation (coverage boxes from
+  centre, extent along the normal and field of view): sagittal or coronal slabs
+  side by side are `multiple_stations`, not alternatives.
+- Same-day studies of one subject that the index keeps as separate sessions
+  (timepoint descriptions, other scanners, or no date at all) are compared:
+  their rows are `needs_decision` marked `same_visit?` (`check_same_visit=False`
+  once the user said they are separate visits).
+- The review is a DRAFT on disk: `<name>_review_DRAFT.csv/.json/.html`, a
+  `draft_status` column, `draft: true` / `confirmed: false` in the result with
+  the exact `confirm_selection` call as `next_step`. Only `confirm_selection`
+  writes the final list (confirmation record unchanged). Reviews written by
+  rule version 3 are refused at confirmation (review again).
+- `confirm_selection`: override `series: "suggested"` and `take_suggestions=True`.
+- `ingest_table`, `merge_biomarkers`, `define_cohort`, `export_cohort`,
+  `plan_batch` and `flow_diagram` refuse a draft review (also renamed copies,
+  recognised by content) and name the `confirm_selection` call.
 
 - `summarize_dataset` lists `participants.tsv` / `*_sessions.tsv` columns such as
   `months_time1_time2`, `days_*`, `*_interval*` or `age_at_*` (and dates in
@@ -368,7 +319,88 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   name every dropped subject or session and why; answer per collection; re-request
   a truncated result with a narrower call instead of parsing it by shell.
 
+- `select_series` also writes its per-criterion flow into `<name>_criteria.json`;
+  `flow_diagram` recomputes it from the index for older files.
+
+- `define_cohort` also writes `<name>_flow.json` (`flow_path`): each
+  criterion's count and the subject (and session) ids it excluded.
+
+- The cohort-analysis and dataset-overview skills say which stack does what:
+  selecting and assembling data here, any test, model, table or figure in
+  medmcp-stats, with `export_cohort` as the hand-off. Tool results point to the
+  stats tools by name.
+
+- `correlate`, `correlate_many`, `compare_groups` and `plot` are no longer
+  registered as tools: group comparisons, correlations and figures moved to
+  medmcp-stats. `export_cohort` (without `scans_dir`) writes the CSV that stats
+  works on; the skill hands off to it. The engine code stays for the
+  validation scripts.
+- Licensed GPL-3.0-or-later, because the stack builds on pingouin (GPL-3.0).
+- Analysis dependencies (ehrapy, anndata, pandas, statsmodels) now load on first use instead of at import. Starting the MCP server no longer pays for them, cutting `import medmcp_cohort.server` from ~8.5s to ~0.8s and the stack-discovery handshake from ~9.3s to ~1.2s on aarch64. `medmcp_cohort.engine` resolves its exports lazily (PEP 562), so its public API is unchanged.
+
+### Removed
+
+- `summarize_cohort`, `qc_report`, `regress`, `survival` and `impute`: moved to
+  medmcp-stats, so every statistic, table and figure is in one stack. They work
+  there on the CSV that `export_cohort` writes: `table_one` (Table 1),
+  `describe_table` (missingness and data quality, with skewness), `regress`
+  (mixed models take `subject`), `survival_analysis` (Kaplan-Meier; Cox with
+  `covariates` or `cox=True`) and `impute` (writes an imputed CSV). Their engine
+  code and tests went with them (history imported into medmcp-stats). The
+  non-binding ordinal/skew advisories of `qc_report` are replaced by
+  `describe_table`'s type and skewness columns and the advisories of stats'
+  `compare_groups` and `correlate`.
+
+- Dependencies ehrapy, lifelines, tableone and scikit-learn (direct): nothing
+  imports them any more (ehrapy only computed `qc_report`'s metrics). Without
+  ehrapy the lock no longer contains scikit-misc, which has no aarch64 wheel, so
+  the arm64 image no longer installs a C/Fortran toolchain and `uv sync` works on
+  aarch64 hosts without gfortran. scipy, imported by `extract_lesion_volume`, is
+  now declared directly.
+
 ### Fixed
+
+- Dataset tools only move or delete files they wrote themselves; a file of yours with a matching name is left alone.
+- Tool results: what you need to hear (a study stored twice, b-values to split, partial coverage, a file name the image contradicts) now comes first as a few short lines the assistant passes on. Before, these facts were buried in long outputs and often not mentioned.
+- Workbook date columns and columns mixing numbers and text (`1.5` next to
+  `<1`) no longer stop `ingest_table`/`merge_biomarkers` with an `.h5ad` write
+  error; they are kept as text, as the CSV path gives them, and decimal-comma
+  columns in a workbook become numbers as in the CSV path.
+
+- `define_cohort` never overwrites its input cohort. The default output name
+  is `<input name>_filtered` (it was `cohort`, which in the input's own folder
+  replaced `cohort.h5ad` with its filtered subset), and a `name` whose `.h5ad`
+  is the input (or a link to it) is refused with the alternative.
+- The selection tools steer the model instead of relying on a plan-first core.
+  Every result that is not a confirmation carries `confirmed: false`
+  (`confirm_selection`: `true`); `select_series` and `review_selection` end
+  with a `next_step` (the exact `review_selection` / `confirm_selection` call
+  and "nothing is confirmed until confirm_selection returns confirmed_path"),
+  and their `_render` says NOT CONFIRMED. Rehearsal answers had said
+  "Confirmed" without calling `confirm_selection`.
+- Questions instead of silent filters: `select_series` returns `questions`
+  when one filter alone (description / visit text, `exclude_derived`, plane,
+  3D, slice thickness) removes every match of sessions the other criteria
+  keep (e.g. an angiogram whose description lacks the text asked for), with
+  the session ids, the removed series and the options. `review_selection`
+  returns `questions` too: one per row to decide with its series and
+  `exclude`, one for sessions a filter left without a series, one for
+  derived-only picks.
+- A `missing` review row names the series a selection filter removed and the
+  filter ("only #201 'T2 COR MPR' (derived/reformatted, coronal, 3D), removed
+  by exclude_derived") instead of "no T2 series"; the `confirm_selection`
+  exclusion reason (and so the flow diagram) says "no T2 series left: only one
+  removed by exclude_derived".
+- `query_index` accepts `session_date`, `days_since_first_session`,
+  `acquisition_time`, `series_number` and `series_uid` (and reads
+  `acquisition_date` / `study_date` as `session_date`), takes up to four
+  `group_by` fields, and an unknown field's error points per-session picks to
+  `select_series` + `review_selection`; a per-session grouping says it is no
+  pick.
+- `notice`, `confirmed`, `summary`, `questions`, `next_step` and `_render`
+  lead every result (text and structured output), so truncated outputs keep
+  them.
+- Every index-reading tool failed over MCP with "Output validation error: None is not of type 'string'": `notice` now allows null, and a test checks all output schemas for fields that default to None.
 
 - `check_dataset` crashed (`ValueError: could not convert string to float:
   ''`) on copies with an AcquisitionTime but no SeriesNumber (IDC
@@ -513,74 +545,33 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   derived (cmb-mml `COR T1 MPR`, ORIGINAL\PRIMARY\PROJECTION IMAGE). Names with
   `MPR`, `MIP`, `reformat` or `Processed_CaPTk` now mark a series derived.
 
-### Removed
+### Changed (stale index)
 
-- `summarize_cohort`, `qc_report`, `regress`, `survival` and `impute`: moved to
-  medmcp-stats, so every statistic, table and figure is in one stack. They work
-  there on the CSV that `export_cohort` writes: `table_one` (Table 1),
-  `describe_table` (missingness and data quality, with skewness), `regress`
-  (mixed models take `subject`), `survival_analysis` (Kaplan-Meier; Cox with
-  `covariates` or `cox=True`) and `impute` (writes an imputed CSV). Their engine
-  code and tests went with them (history imported into medmcp-stats). The
-  non-binding ordinal/skew advisories of `qc_report` are replaced by
-  `describe_table`'s type and skewness columns and the advisories of stats'
-  `compare_groups` and `correlate`.
+- A query tool (`summarize_dataset`, `select_series`, `query_index`,
+  `check_dataset`, `identify_body_regions`, `pixel_second_opinion`,
+  `review_selection`, `confirm_selection`) that finds a stale index rebuilds it
+  in the same call when the folder holds at most 20,000 files
+  (`MEDMCP_COHORT_AUTO_REINDEX_MAX_FILES`) and says so in a new `notice` key
+  (said first via `_render`); above that it still refuses with the exact
+  `index_dataset` call. Rehearsal R3/U5: after a refusal the model read the old
+  `.medmcp/dataset_summary.json` and an old `<name>_confirmed.csv` instead.
+- The old index, its summary and side files, the files computed from it and
+  every selection, review and confirmation whose recorded index hash no longer
+  matches are moved to `<index folder>/archive/<UTC time>_<what>/` with an
+  `ARCHIVED.txt`, on a rebuild, on a refusal and on an `index_dataset` call
+  whose rows changed (an unchanged re-index keeps everything). Archived
+  summaries get `stale: true`, an "OUT OF DATE" `note` and description;
+  archived confirmations lose `medmcp_selection_confirmation`, so the core
+  refuses to roll them out.
+- `select_series`, `review_selection` and `confirm_selection` writing a name
+  that exists from an earlier run archive the earlier files (a new manifest
+  supersedes its review and confirmation) and say so, instead of overwriting
+  them or leaving them beside the new ones.
+- `review_selection` and `confirm_selection` refuse a selection made against
+  another version of the index, archive it and name the `select_series` call
+  (with its criteria) that makes it again; `confirm_selection` did not check
+  the index before.
+- A stale `<dataset>/.medmcp` index is rebuilt from `<dataset>` even when the
+  folder was moved or copied since; `index_problems.csv` of an earlier index no
+  longer outlives a re-index without problems.
 
-- Dependencies ehrapy, lifelines, tableone and scikit-learn (direct): nothing
-  imports them any more (ehrapy only computed `qc_report`'s metrics). Without
-  ehrapy the lock no longer contains scikit-misc, which has no aarch64 wheel, so
-  the arm64 image no longer installs a C/Fortran toolchain and `uv sync` works on
-  aarch64 hosts without gfortran. scipy, imported by `extract_lesion_volume`, is
-  now declared directly.
-
-### Changed
-
-- `select_series` also writes its per-criterion flow into `<name>_criteria.json`;
-  `flow_diagram` recomputes it from the index for older files.
-
-- `define_cohort` also writes `<name>_flow.json` (`flow_path`): each
-  criterion's count and the subject (and session) ids it excluded.
-
-- The cohort-analysis and dataset-overview skills say which stack does what:
-  selecting and assembling data here, any test, model, table or figure in
-  medmcp-stats, with `export_cohort` as the hand-off. Tool results point to the
-  stats tools by name.
-
-- `correlate`, `correlate_many`, `compare_groups` and `plot` are no longer
-  registered as tools: group comparisons, correlations and figures moved to
-  medmcp-stats. `export_cohort` (without `scans_dir`) writes the CSV that stats
-  works on; the skill hands off to it. The engine code stays for the
-  validation scripts.
-- Licensed GPL-3.0-or-later, because the stack builds on pingouin (GPL-3.0).
-- Analysis dependencies (ehrapy, anndata, pandas, statsmodels) now load on first use instead of at import. Starting the MCP server no longer pays for them, cutting `import medmcp_cohort.server` from ~8.5s to ~0.8s and the stack-discovery handshake from ~9.3s to ~1.2s on aarch64. `medmcp_cohort.engine` resolves its exports lazily (PEP 562), so its public API is unchanged.
-
-### Added
-
-- `flow_diagram`: the participant flow diagram that CONSORT 2025, STARD 2015,
-  STROBE and CLAIM ask for, with the imaging exclusions that never reached
-  `define_cohort`'s flow. It chains, in the order given, the `select_series`
-  flow (all series → localizers → plane / sequence → same-session
-  requirement), exclusion lists the user exports (subject / session / series
-  UID or path + reason: failed QC, failed segmentation), the `check_dataset`
-  findings of the kinds the user chose, and a `define_cohort` flow (ids matched
-  to the imaging subjects as `merge_biomarkers` does). Each step is counted
-  against what the previous steps left, in subjects, sessions and series; a
-  unit listed under several reasons counts under the first. Writes PNG, SVG and
-  PDF (matplotlib, CONSORT layout: main boxes down, exclusion boxes to the
-  side, source file tags) and `<name>_counts.csv` per step and reason; the
-  result carries the counts and the source of every box. Exclusion rows that
-  match nothing still in the flow are reported, not counted. No STARD layout:
-  its index-test branches need test results no source records.
-- `identify_body_regions`: which body region each series shows, from its pixels (BiomedCLIP,
-  MIT, zero-shot on 1–3 slices, CPU, offline). Kept only at ≥ 0.8 confidence (95 % right on
-  159 open-data series); otherwise "unsure". `check_dataset` then reports series whose
-  header or description says one region while the image clearly (≥ 0.9) shows another.
-- `check_dataset`: finds discrepancies in an indexed dataset (names vs image headers, folder subject vs PatientID, session order and dates, sex and age across sessions, protocol outliers and drift, missing scans and sidecars, broken and duplicate series, NIfTI header vs sidecar) and writes `discrepancies.csv` with a severity and a suggested action per finding. The index stores the raw header fields it needs (schema version 3). `index_dataset` and `summarize_dataset` offer the check; new skill `dataset-audit`.
-- Dataset index: `index_dataset` walks a DICOM / NIfTI / BIDS folder (headers only) and writes `series_index.csv` — one row per series with subject, session and date, sequence, contrast and plane, each derived label with an evidence column — plus `dataset_summary.json` in `<dataset_dir>/.medmcp/`. `summarize_dataset` reports sessions, an availability table, intervals between sessions (pandas statistics) and missing sequences from it; `select_series` filters it by structured criteria and writes a manifest with per-criterion counts. The index reports separate collections inside one folder, lists clinical tables found next to the images, and marks multi-plane localizers as `mixed`; selection keeps reformatted series and holds back localizers, masks and non-image objects. New skill `dataset-overview`. Adds `pydicom` as a dependency; the three tools carry MCP tool annotations (non-destructive, idempotent, closed-world).
-- Container scaffold: `Dockerfile` + `.dockerignore` + `.devcontainer` + `just docker-build`; `org.medmcp.stack` label; `rename.sh` also renames the Dockerfile and devcontainer.json; dev-container-first contributor docs.
-
-- Initial template scaffold: pyproject + uv, ruff + pyright strict, pytest, just, pre-commit
-- GitHub Actions CI workflow (lint, format-check, pyright, pytest on py3.12 / 3.13)
-- Contributor docs: README, CONTRIBUTING, CODE_OF_CONDUCT, SECURITY
-- Issue and PR templates with medical-context PHI warnings
-- Rename helper script for one-shot placeholder replacement
