@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- Releases: pushing `vX.Y.Z` checks the tag against `pyproject.toml` and CHANGELOG, publishes `:X.Y.Z`, `:X.Y` and `:latest` (signed, with a GitHub Release); the image and the MCP handshake report the stack's version. Before, only `:main` existed and the server reported the mcp library's version.
+
 ### Changed
 
 - `ingest_table` reads JSON, JSON Lines, `Key: value` files, gzipped tables and MAF-style files, and numbers written as text (or with `'--` for missing) count as numbers. Before, it read only CSV/TSV/Excel and misread a one-column CSV.

@@ -20,6 +20,15 @@ FROM ${BASE_IMAGE} AS runtime
 # the core). tests/test_core_contract.py and tests/test_tool_annotations.py check it.
 LABEL org.medmcp.stack='{"name": "medmcp-cohort", "gpu": false, "tool_timeout_sec": 1800, "skills_path": "/app/src/medmcp_cohort/skills", "dataset_index": {"summary": ".medmcp/dataset_summary.json", "build": "index_dataset", "query": ["summarize_dataset", "select_series", "query_index", "check_dataset"]}, "requires_user_reply": ["confirm_selection"]}'
 
+# What this image is: the stack version (pyproject's, passed in by the image workflow)
+# and the commit it was built from, as the standard OCI labels. A local build without
+# the build args says so instead of claiming a version.
+ARG STACK_VERSION=0.0.0+local
+ARG VCS_REF=unknown
+LABEL org.opencontainers.image.version="${STACK_VERSION}" \
+      org.opencontainers.image.revision="${VCS_REF}" \
+      org.opencontainers.image.source="https://github.com/medmcp/medmcp-cohort"
+
 WORKDIR /app
 
 # Frozen install from the committed lock (build-time network; runtime offline).
