@@ -9,6 +9,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- `ingest_table` reads JSON, JSON Lines, `Key: value` files, gzipped tables and MAF-style files, and numbers written as text (or with `'--` for missing) count as numbers. Before, it read only CSV/TSV/Excel and misread a one-column CSV.
+- `transform_table` join: `reduce` cuts the other table to one row per key in the same step (first, last, or aggregates). Before, a clinical table with several rows per patient needed a separate call.
+- Cohort skill: a worked example from per-label volumes to a ratio per subject, and neutral example names. Before, the examples named one specific study's organs and gene.
 - Dataset index: a DICOM session is one exam, so a study stored twice or a one-image fragment counts once, two different exams on one day are two sessions on one visit day, and high-b diffusion, CT kernel, head-foot coverage, BIDS runs, MP2RAGE inversion images and T1 maps and a gradient echo named T2 are told apart. Before, all studies of a day were merged into one session and these facts were missing or read as plain T1/T2.
 - Series review: only you decide the open questions, and you can ask for all parts together, run-01, or the best value from a table; true repeat runs and partial coverage are named as such. Before, the assistant's own rule could decide open rows, and a reply that missed the question was accepted.
 - Series review: each series says which side of the body it shows (left, right or both sides, from where the image lies), and a name that says another side is flagged; leaving out a subject or keeping one part instead of all needs your words for it. Before, the side was only in the series name, and the assistant could exclude a subject you never asked to drop.

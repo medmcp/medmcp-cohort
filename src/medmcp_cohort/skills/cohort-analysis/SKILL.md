@@ -100,14 +100,33 @@ records) and writes one CSV plus a JSON log of every step. Typical chains:
 
 - **Volumes per label → one row per case**: a segmentation tool's long table
   (case, label, volume) → `pivot` (index case, columns label, values volume) →
-  `derive` a ratio, e.g. `{"column": "ratio", "expression": "tumour / kidney"}`
+  `derive` a ratio, e.g. `{"column": "lesion_share", "expression": "lesion / organ"}`
   → `merge_biomarkers` onto the cohort.
 - **Mutations per patient**: glob of MAF files → `derive` the patient id
   (`substr(Tumor_Sample_Barcode, 0, 12)` or `extract(col, "regex (group)")`) →
   `aggregate` by patient with `{"func": "any", "where": {"column":
-  "Hugo_Symbol", "op": "==", "value": "BAP1"}}` → `join` the clinical table.
+  "Hugo_Symbol", "op": "==", "value": "<GENE>"}}` → `join` the clinical table.
+  If the clinical table has several rows per patient, add `"reduce": "first"`
+  to the join step.
 - **Per-subject metadata files**: glob `*/Info.cfg` → one row per file, with the
   folder in `source_folder` → `join` onto the volumes by case id.
+
+Worked example, a ratio from two time points (e.g. an ejection fraction from
+end-diastolic and end-systolic masks). `label_statistics_cohort` (tptbox)
+writes one row per case and label with `mm3`; its `label` column is text,
+because each case also has an `all` row:
+
+1. `filter` `{"column": "label", "op": "!=", "value": "all"}`.
+2. `derive` the subject and the frame from the case id, e.g.
+   `split(case_id, '_', 0)` and `number(extract(case_id, 'frame(\\d+)'))`.
+3. `join` the per-subject metadata files (`"table": "<dir>/*/Info.cfg"`,
+   `"left_on": "subject"`, `"right_on": "source_folder"`) to get each subject's
+   end-diastolic frame `ED`.
+4. `derive` `{"column": "phase", "expression": "if_else(frame == number(ED), 'ED', 'ES')"}`.
+5. `pivot` index `subject`, columns `[phase, label]`, values `mm3`, giving
+   columns like `ED_3`, `ES_3`.
+6. `derive` `{"column": "ef", "expression": "(ED_3 - ES_3) / ED_3"}`, then pass
+   the CSV to medmcp-stats (`compare_groups`, `make_figure`).
 
 It never computes statistics; pass its CSV to medmcp-stats. If a step does not
 do what is needed, change the step and call again (`overwrite=True`); do not

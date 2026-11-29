@@ -3,7 +3,10 @@
 from __future__ import annotations
 
 from pathlib import Path
-from typing import TypedDict
+from typing import TYPE_CHECKING, TypedDict, cast
+
+if TYPE_CHECKING:
+    import pandas as pd
 
 
 class IngestResult(TypedDict):
@@ -24,6 +27,34 @@ class IngestResult(TypedDict):
     _render: str
 
 
+def _numbers_from_text(frame: pd.DataFrame, keep: set[str]) -> pd.DataFrame:
+    """Columns whose every value is a number written as text become numeric.
+
+    JSON and ``Key: value`` files often hold ``"180.0"``; without this they would
+    land in ``.obs`` as text. ``'--`` and ``--`` (how GDC and similar exports write
+    a missing value) count as missing. The id and session columns, and any column
+    with a leading-zero value such as ``"007"``, stay as they are.
+    """
+    import pandas as pd
+
+    for col in frame.columns:
+        if col in keep or frame[col].dtype != object:
+            continue
+        text = frame[col].dropna().astype(str).str.strip()
+        text = text[~text.isin(_MISSING_TOKENS)]
+        if text.empty or text.str.match(r"^-?0\d").any():
+            continue
+        numbers = cast("pd.Series", pd.to_numeric(text, errors="coerce"))
+        if bool(numbers.notna().all()):
+            cleaned = frame[col].where(~frame[col].astype(str).str.strip().isin(_MISSING_TOKENS))
+            frame[col] = pd.to_numeric(cleaned, errors="coerce")
+    return frame
+
+
+# How some exports write a missing value; treated as missing when a column is numeric.
+_MISSING_TOKENS = frozenset({"'--", "--"})
+
+
 def ingest_table(
     table_path: Path,
     output_dir: Path,
@@ -31,14 +62,20 @@ def ingest_table(
     header_row: int = 0,
     session_col: str | None = None,
     sheet: str | None = None,
+    record_path: str | None = None,
+    format: str = "auto",
 ) -> IngestResult:
-    """Ingest a clinical/biomarker CSV/TSV/XLSX/XLS into an AnnData cohort (.h5ad).
+    """Ingest a clinical/biomarker table into an AnnData cohort (.h5ad).
+
+    Reads CSV/TSV/XLSX/XLS, JSON (a list or object of records), JSON Lines,
+    ``Key: value`` files, tab-separated files with leading ``#`` lines (e.g. MAF),
+    each optionally gzipped, the same readers as ``transform_table``.
 
     Patients (or patient-visits) become observations; numeric columns become the
     feature matrix and every column is retained for grouping and analysis.
 
     Args:
-        table_path: Absolute path to the input ``.csv``/``.tsv``/``.xlsx``/``.xls`` table.
+        table_path: Absolute path to the input table (any format above).
         output_dir: Workspace directory for the output ``.h5ad``. Writing
             outside this directory is not permitted.
         index_col: Optional column to use as the subject identifier/index.
@@ -48,6 +85,10 @@ def ingest_table(
             observations are then keyed by subject and session.
         sheet: Excel sheet name (default: the first sheet). The dataset's table
             inventory names a workbook's sheets.
+        record_path: For JSON, the dotted key holding the records (e.g.
+            ``"training"``) when the file is not itself a list of records.
+        format: ``auto`` (from the file name) or a reader name, as in
+            ``transform_table``.
 
     Returns:
         An :class:`IngestResult` describing the written cohort.
@@ -59,9 +100,17 @@ def ingest_table(
     refuse_draft([table_path], what="ingest_table")
     # Imported here, not at module scope: this pulls in anndata/pandas, and
     # importing it eagerly makes every stack-discovery handshake pay the full cost.
-    from medmcp_cohort.engine import dataframe_to_anndata, read_table, save_anndata
+    from medmcp_cohort.engine import dataframe_to_anndata, save_anndata
+    from medmcp_cohort.engine.transform import read_one
 
-    frame = read_table(table_path, header_row=header_row, sheet=sheet)
+    path = Path(table_path)
+    if not path.is_file():
+        raise FileNotFoundError(f"table not found: {path}")
+    frame, _how = read_one(
+        path, fmt=format, header_row=header_row, sheet=sheet, record_path=record_path
+    )
+    frame.columns = [str(c) for c in frame.columns]
+    frame = _numbers_from_text(frame, keep={c for c in (index_col, session_col) if c})
     adata = dataframe_to_anndata(frame, index_col=index_col, session_col=session_col)
     dest = save_anndata(adata, Path(output_dir) / f"{Path(table_path).stem}.h5ad")
 

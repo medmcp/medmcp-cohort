@@ -373,6 +373,41 @@ class TestSteps:
         assert len(run.frame) == 3 and "repeated key" in notes and "no match" in notes
         assert run.inputs and run.inputs[0]["role"] == "join (step 1)"
 
+    def test_join_reduce_first_last_and_aggregate(self, tmp_path: Path) -> None:
+        """Reduce cuts the other table to one row per key in the same step."""
+        clinical = _write(tmp_path / "clin.csv", "case_id,age,visit\nc1,50,1\nc1,51,2\nc2,60,1\n")
+        left = _frame([{"case": "c1"}, {"case": "c2"}])
+        join = {"op": "join", "table": str(clinical), "left_on": "case", "right_on": "case_id"}
+        first = apply_steps(left, [{**join, "reduce": "first"}])
+        assert list(first.frame["age"]) == [50, 60]
+        notes = " ".join(first.steps[0]["notes"])
+        assert "reduced from 3 to 2" in notes and "repeated key" not in notes
+        last = apply_steps(left, [{**join, "reduce": "last"}])
+        assert list(last.frame["age"]) == [51, 60]
+        agg = apply_steps(
+            left,
+            [
+                {
+                    **join,
+                    "reduce": {
+                        "n_visits": {"func": "count"},
+                        "age": {"func": "max", "column": "age"},
+                    },
+                }
+            ],
+        )
+        assert list(agg.frame["n_visits"]) == [2, 1] and list(agg.frame["age"]) == [51, 60]
+        assert "visit" not in agg.frame.columns
+
+    def test_join_reduce_rejects_an_unknown_spec(self, tmp_path: Path) -> None:
+        """A reduce that is neither first/last nor aggregates is refused, naming the choices."""
+        other = _write(tmp_path / "o.csv", "id,v\n1,a\n")
+        with pytest.raises(ValueError, match=r"join\.reduce"):
+            apply_steps(
+                _frame([{"id": "1"}]),
+                [{"op": "join", "table": str(other), "on": "id", "reduce": "median"}],
+            )
+
     def test_join_matches_numbers_and_text_ids(self, tmp_path: Path) -> None:
         """Join matches numbers and text ids."""
         other = _write(tmp_path / "o.csv", "id,v\n1,a\n2,b\n")
