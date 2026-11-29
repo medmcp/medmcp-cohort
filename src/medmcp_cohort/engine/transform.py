@@ -1012,6 +1012,8 @@ def apply_steps(
         ValueError: A step is malformed; the message names the step number.
     """
     run = TransformRun(frame=frame)
+    # Columns an earlier step removed, and which step: named when a later step asks for one.
+    dropped: dict[str, str] = {}
     for number, step in enumerate(steps, 1):
         if not isinstance(cast("object", step), Mapping):
             raise ValueError(f"step {number} must be an object with an 'op'")
@@ -1084,9 +1086,20 @@ def apply_steps(
                 if cols:
                     _need_columns(current, cols, "distinct")
                 current = current.drop_duplicates(subset=cols).reset_index(drop=True)
+            for name in set(map(str, run.frame.columns)) - set(map(str, current.columns)):
+                dropped[name] = f"step {number} ({op})"
+            for name in map(str, current.columns):
+                dropped.pop(name, None)
             run.frame = current
         except (ValueError, KeyError, TypeError) as exc:
-            raise ValueError(f"step {number} ({op}): {exc}") from None
+            text = str(exc)
+            hints = [f"{c!r} was removed by {by}" for c, by in dropped.items() if repr(c) in text]
+            if hints:
+                text += (
+                    "; " + "; ".join(hints) + ": keep it in that step (e.g. add it to select) "
+                    "or move this step before it"
+                )
+            raise ValueError(f"step {number} ({op}): {text}") from None
         after = (len(run.frame), len(run.frame.columns))
         run.steps.append(
             {
