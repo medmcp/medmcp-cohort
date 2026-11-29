@@ -7,6 +7,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+
+- `transform_table` is easier to find: its description and the cohort skill lead with merging, combining, pivoting and computing columns, and `index_dataset` points to it for a folder's tables. Before, the assistant searched for those tasks, missed the tool and wrote scripts.
+- `transform_table` join: `steps` runs steps on the other table first, e.g. derive its key from a code or a manifest. Before, that took a separate call.
+- `transform_table` derive: `parse_date`, `days_between`, `add_days` and `year` for dates and intervals. Before, follow-up times needed a script.
+- `transform_table`: `source_file` is the file's absolute path, plus `source_name` for the file name. Before, `source_file` was relative to the glob's common folder.
+
 ## [0.1.0] - 2026-11-29
 
 ### Added

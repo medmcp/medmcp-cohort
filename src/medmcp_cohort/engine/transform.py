@@ -236,16 +236,15 @@ def read_inputs(
     """Read and stack every input file; record each file (path, how read, rows, SHA-256).
 
     With several files (or ``source_columns=True``), each row gets ``source_file``
-    (path below the files' common folder), ``source_folder`` (its folder name) and
-    ``source_stem`` (file name without suffixes), so a per-file record such as
-    ``patient001/Info.cfg`` keeps its subject.
+    (the file's absolute path), ``source_name`` (its file name), ``source_folder``
+    (its folder name) and ``source_stem`` (file name without suffixes), so a
+    per-file record such as ``patient001/Info.cfg`` keeps its subject.
     """
     files = expand_inputs(inputs)
     frames: list[pd.DataFrame] = []
     records: list[dict[str, Any]] = []
     warnings: list[str] = []
     many = len(files) > 1 if source_columns is None else source_columns
-    common = Path(_common_dir(files))
     column_sets: list[set[str]] = []
     for path in files:
         frame, how = read_one(
@@ -254,7 +253,8 @@ def read_inputs(
         frame.columns = [str(c) for c in frame.columns]
         if many:
             frame = frame.copy()
-            frame["source_file"] = str(path.relative_to(common)) if common != path else path.name
+            frame["source_file"] = str(path.resolve())
+            frame["source_name"] = path.name
             frame["source_folder"] = path.parent.name
             frame["source_stem"] = path.name.split(".")[0]
         column_sets.append(set(frame.columns))
@@ -284,13 +284,6 @@ def read_inputs(
             f"empty in: {shown}"
         )
     return pd.concat(frames, ignore_index=True, sort=False), records, warnings
-
-
-def _common_dir(files: list[Path]) -> str:
-    parents = [str(p.parent) for p in files]
-    import os
-
-    return os.path.commonpath(parents) if parents else ""
 
 
 # ── expressions (derive) ────────────────────────────────────────────────────────
@@ -381,7 +374,9 @@ def parse_expression(text: str, columns: Iterable[str]) -> _Expr:
     Allowed: column names, numbers, quoted strings, ``+ - * /``, unary minus,
     parentheses, comparisons ``== != < <= > >=`` (one per pair), ``and or not``,
     and the functions ``abs, round, log, sqrt, min, max, coalesce, substr, split,
-    lower, upper, strip, extract, concat, number, text, if_else, is_null``.
+    lower, upper, strip, extract, concat, number, text, if_else, is_null`` and,
+    for dates, ``parse_date(value[, format]), days_between(start, end),
+    add_days(date, n), year(date)``.
 
     Raises:
         ValueError: The expression uses anything else, or an unknown column.
@@ -554,6 +549,40 @@ def _fn_round(value: Any, digits: Any = 0) -> Any:
     return v.round(int(digits)) if isinstance(v, pd.Series) else round(v, int(digits))
 
 
+def _dates(value: Any, fmt: Any = None) -> Any:
+    """Dates from text, numbers or dates; anything unreadable becomes empty (NaT)."""
+    kwargs: dict[str, Any] = {"errors": "coerce"}
+    if fmt is not None:
+        kwargs["format"] = str(fmt)
+    if isinstance(value, pd.Series):
+        return pd.to_datetime(value, **kwargs)
+    return pd.to_datetime(pd.Series([value]), **kwargs).iloc[0]
+
+
+def _fn_parse_date(value: Any, fmt: Any = None) -> Any:
+    return _dates(value, fmt)
+
+
+def _fn_days_between(start: Any, end: Any) -> Any:
+    """Days from *start* to *end* (negative when end is earlier); empty when either is."""
+    delta = _dates(end) - _dates(start)
+    if isinstance(delta, pd.Series):
+        return delta.dt.total_seconds() / 86400.0
+    return math.nan if pd.isna(delta) else delta.total_seconds() / 86400.0
+
+
+def _fn_add_days(value: Any, days: Any) -> Any:
+    offset = pd.to_timedelta(_num(days), unit="D")
+    return _dates(value) + offset
+
+
+def _fn_year(value: Any) -> Any:
+    dates = _dates(value)
+    if isinstance(dates, pd.Series):
+        return dates.dt.year.astype("float")
+    return math.nan if pd.isna(dates) else float(dates.year)
+
+
 def _text_fn(method: str) -> Callable[[Any], Any]:
     def run(value: Any) -> Any:
         v = _txt(value)
@@ -583,6 +612,10 @@ _FUNCTIONS: dict[str, Callable[..., Any]] = {
     "text": _txt,
     "if_else": _fn_if_else,
     "is_null": _fn_is_null,
+    "parse_date": _fn_parse_date,
+    "days_between": _fn_days_between,
+    "add_days": _fn_add_days,
+    "year": _fn_year,
 }
 
 
@@ -903,6 +936,20 @@ def _step_join(
         record_path=step.get("record_path"),
     )
     other.columns = [str(c) for c in other.columns]
+    notes = list(warnings)
+    table_steps = step.get("steps")
+    if table_steps:
+        # Steps on the joined table first (derive its key, filter, aggregate …).
+        if not isinstance(table_steps, list):
+            raise ValueError("join.steps must be a list of steps for the joined table")
+        if any(
+            isinstance(t, Mapping) and t.get("op") == "join" for t in cast("list[Any]", table_steps)
+        ):
+            raise ValueError("join.steps cannot contain another join")
+        sub = apply_steps(other, cast("list[Mapping[str, Any]]", table_steps), read=read)
+        other = sub.frame
+        notes.extend(f"joined table: {w}" for w in sub.warnings)
+        records = [*records, *sub.inputs]
     on = step.get("on")
     left_on = _as_list(step.get("left_on") or on, "join.left_on/on")
     right_on = _as_list(step.get("right_on") or on, "join.right_on/on")
@@ -924,7 +971,6 @@ def _step_join(
         keep = _as_list(step.get("columns"), "join.columns")
         _need_columns(other, keep, "join.columns")
         other = other[list(dict.fromkeys([*right_on, *keep]))]
-    notes = list(warnings)
     reduce_spec = step.get("reduce")
     if reduce_spec is not None:
         other, note = _reduce_by_key(cast("pd.DataFrame", other), right_on, reduce_spec)
