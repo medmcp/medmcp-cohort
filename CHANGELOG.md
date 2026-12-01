@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.2.0] - 2026-12-01
+
 ### Changed
 
 - `transform_table`: a step that needs a column an earlier step removed says which step removed it. Before, it only said the column was unknown, and the assistant gave up on the tool.
