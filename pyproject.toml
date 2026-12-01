@@ -4,7 +4,7 @@ build-backend = "uv_build"
 
 [project]
 name = "medmcp-cohort"
-version = "0.1.0"
+version = "0.2.0"
 description = "MedMCP stack for imaging datasets and clinical cohort assembly: index, select, merge biomarkers, define and export cohorts."
 readme = "README.md"
 license = { file = "LICENSE" }
