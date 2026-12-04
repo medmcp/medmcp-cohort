@@ -19,7 +19,8 @@ survival, imputation, plots — is a tool of
 `export_cohort` writes.
 
 > [!WARNING]
-> Research software, **not licensed for clinical use**.
+> MedMCP and its ecosystem are research software under active development and are
+> **not licensed for clinical use**.
 
 ---
 
@@ -41,7 +42,7 @@ survival, imputation, plots — is a tool of
 - **Longitudinal aware.** Subject × session (timepoint) is first-class across
   ingestion, extraction, and merging.
 
-## Tools
+## Tool inventory
 
 | Tool | Description |
 |---|---|
@@ -52,6 +53,7 @@ survival, imputation, plots — is a tool of
 | `review_selection` | Before a roll-out of a pipeline that reads several series per session: a DRAFT table, one row per subject × session × role (e.g. `T1`, `T1+contrast`, `FLAIR`), that describes every candidate (slices, thickness, plane, coverage along the slice normal, 3D overlap and time gap to the others, kernel, derived flag, study and series). It decides alone only where nothing is lost (localizers and masks, a reformat next to its original, the requested plane or CT kernel, identical copies); quality preferences (`most_slices`, `full_coverage`, `prefer_3d`, `thinnest_slices`, `highest_inplane_resolution`, `latest_series`, `earliest_series`) decide only when passed as `prefer`, else they make a suggestion. Statuses — `ok`, `only_derived` (only a reformat / processed copy exists), `needs_decision` (alternatives with a suggestion, complementary AP/PA or b0 + b-value series, file name vs header conflict, unconfirmable contrast, CT kernels to choose, a 3D series in another plane to reslice, same-day studies kept as separate sessions: `same_visit?`), `multiple_stations` (different parts of the body — slabs or stations in any orientation: not alternatives) or `missing` → `<name>_review_DRAFT.csv` + `.html` + `.json`. Sessions with radiographs only (CR/DX) are set aside as "no cross-sectional imaging", not counted as missing an MR/CT role; sessions whose every image series is also stored in another session (dcm2niix `Ref/` NIfTI next to its `In/` DICOM, a study exported twice) are set aside as repository copies and counted once. |
 | `confirm_selection` | Only with the user's reply quoted verbatim (`user_reply`; self-written notes such as "User approved" or "Automatic confirmation" and calls seconds after the review are refused). Apply the user's overrides (a series, or `exclude`), refuse an `exclude` or a single part of a `multiple_stations` row the reply does not ask for (no sentence that leaves out that subject, session, series or side), refuse while a `needs_decision` / `multiple_stations` row is open, write `<name>_confirmed.csv` (exactly one series per role per subject-session, the layout the core's roll-out binds by role) and `<name>_confirmed.json` (the core's confirmation record, `medmcp_selection_confirmation: 1` with `confirmed_csv` and `role_labels`, plus this stack's provenance: SHA-256 of the manifest, source selection and index, rule version and order, every decision and override with time, the user's reply, note, counts). |
 | `check_dataset` | Find discrepancies from the index: names vs image headers, folder subject vs PatientID, session order and dates, sex/age across sessions, protocol outliers and drift, missing scans and sidecars, broken series, series stored twice (same SeriesNumber + AcquisitionTime under other UIDs, listed per session in `stored_twice`) apart from repeated acquisitions, NIfTI header vs sidecar → `discrepancies.csv` with severities. |
+| `identify_body_regions` | Ask an image model (BiomedCLIP, CPU, local; the `pixels` extra) which body region each series shows (head, neck, chest, heart, breast, abdomen, pelvis, spine or extremity), from one to three slices per series. A guess is kept only at probability ≥ 0.8, otherwise the series is `unsure`; afterwards `check_dataset` reports series whose header names another region than the image shows. |
 | `pixel_second_opinion` | Ask an image model (BiomedCLIP, CPU, local; the `pixels` extra) about series whose headers say nothing: for brain MR with an `unknown` or low-confidence sequence a T1 / T2 / FLAIR hint (only at probability ≥ 0.71: on 1,658 open brain MR series 837 of 842 such hints were right, 57 % of T1/T2/FLAIR series got one; DWI/ADC/STIR/PD looks get none), and a body region where the header names none → `pixel_hints.csv` (`pixel_source = "pixels, unverified"`). Header labels are never changed and selection never uses hints; `summarize_dataset`, `review_selection` (missing rows) and `check_dataset` (`pixel_hint`, info) quote them as "header: unknown; pixels suggest FLAIR (0.91), unverified". `index_dataset(pixel_hints=True)` runs it after indexing (off by default). |
 | `ingest_table` | Read a CSV/TSV/XLSX (clinical scores, demographics) into an AnnData cohort; optional `session_col` for longitudinal data. |
 | `define_cohort` | Select a sub-cohort by inclusion/exclusion criteria (e.g. females 40–50) → filtered cohort + a CONSORT-style flow. |
@@ -565,9 +567,49 @@ stays with the tools that wrote it. The engine functions behind the former `corr
 `correlate_many`, `compare_groups` and `plot` tools remain for the validation
 scripts.
 
-### Hardware
+### Bundled tools
 
-CPU-only. No GPU, no pretrained weights.
+| Tool / weights | Used by | Source | License |
+|---|---|---|---|
+| BiomedCLIP weights | `identify_body_regions`, `pixel_second_opinion` | [microsoft/BiomedCLIP-PubMedBERT_256-vit_base_patch16_224](https://huggingface.co/microsoft/BiomedCLIP-PubMedBERT_256-vit_base_patch16_224), baked into the image | MIT |
+| open_clip | `identify_body_regions`, `pixel_second_opinion` | [mlfoundations/open_clip](https://github.com/mlfoundations/open_clip), package dependency (`pixels` extra) | MIT |
+| AnnData | the cohort file every cohort tool reads and writes | [scverse/anndata](https://github.com/scverse/anndata), package dependency | BSD-3-Clause |
+| pingouin | validation scripts (partial correlation) | [raphaelvallat/pingouin](https://github.com/raphaelvallat/pingouin), package dependency | GPL-3.0 |
+| pydicom | `index_dataset`, `check_dataset` | [pydicom](https://github.com/pydicom/pydicom), package dependency | MIT |
+| nibabel | `index_dataset`, `extract_lesion_volume` | [nipy/nibabel](https://github.com/nipy/nibabel), package dependency | MIT |
+
+### Citation
+
+Results produced with these methods should cite the underlying work, not this package:
+
+- **BiomedCLIP** — Zhang S, et al. A Multimodal Biomedical Foundation Model Trained from
+  Fifteen Million Image–Text Pairs. *NEJM AI* (2025).
+  [doi:10.1056/AIoa2400640](https://doi.org/10.1056/AIoa2400640)
+- **AnnData** — Virshup I, et al. anndata: Access and store annotated data matrices.
+  *J Open Source Softw* (2024). [doi:10.21105/joss.04371](https://doi.org/10.21105/joss.04371)
+- **pingouin** — Vallat R. Pingouin: statistics in Python. *J Open Source Softw* (2018).
+  [doi:10.21105/joss.01026](https://doi.org/10.21105/joss.01026)
+
+### Hardware requirements
+
+CPU only, no GPU. `identify_body_regions` and `pixel_second_opinion` run BiomedCLIP on
+the CPU (about half a second per series); every other tool reads headers, masks and tables.
+
+---
+
+## Skill inventory
+
+| Skill | What it is for |
+|---|---|
+| `dataset-overview` | Answer what an imaging folder contains (subjects, sessions, dates, sequences, contrast, orientation, missing scans) and select, review and confirm series. |
+| `dataset-audit` | Check an imaging dataset for discrepancies: names against image headers, subject against PatientID, session dates and order, protocol outliers, missing or duplicated scans, broken files. |
+| `cohort-analysis` | Assemble a clinical cohort from tables: ingest, merge and reshape, add imaging biomarkers, select patients by criteria, plan a batch roll-out, and export the cohort. |
+
+Skills live in `src/medmcp_cohort/skills/<task-name>/SKILL.md`: the workflow steps and
+the gotchas for a task, not a description of the tools. The `name:` field must
+match the directory name.
+
+---
 
 ## Validation
 
@@ -584,26 +626,46 @@ The pipeline is validated end-to-end on fully-open datasets (scripts in `scripts
 Access-gated cohorts (BraTS, iDPP/BRAINTEASER) are reserved for external paper
 validation, not development.
 
-## Develop
+## Development
 
-Recommended via the dev container (`.devcontainer/`, same toolchain as deploy):
-build the shared base once (`just docker-base` in the core repo), then "Reopen in
-Container"; `uv sync` runs on first start.
+### Develop in the dev container (recommended)
+
+This repo ships a dev container (`.devcontainer/`) with the full toolchain
+(Python 3.12 + uv, `just`, git, Docker CLI). It derives from the shared
+`medmcp-base` image, so build that once from the core repo first (`just docker-base`
+in a `medmcp` checkout). Then open the repo with the **Dev Container** action in
+PyCharm (2024.2+) or **Reopen in Container** in VS Code — `uv sync` runs on first
+start. See the core repo's [CONTRIBUTING](https://github.com/medmcp/medmcp/blob/main/CONTRIBUTING.md)
+for IDE specifics.
+
+### Local install (alternative)
 
 ```bash
-just check     # ruff lint + format-check + pyright (strict) + pytest
-just test      # pytest
-just fix       # ruff --fix + format
+just setup     # install uv, sync dev environment, register pre-commit hooks
+just check     # lint + format-check + typecheck + tests
+just fix       # auto-fix lint and format
 ```
 
-`uv` is the package manager (`uv sync`, `uv run <cmd>`). CI runs the gate on Python
-3.12 + 3.13 and builds/smoke-tests the container image.
+For local agent use, install the stack into its own uv tool environment:
 
-## Ship as a container
+```bash
+uv tool install --editable .
+```
 
-`just docker-build` builds the stack image (`FROM medmcp-base`, a stdio MCP
-server). The core launches it via a `stacks.d/medmcp-cohort.toml` manifest
-(`docker run -i …`). The `org.medmcp.stack` image label drives one-click install.
+The package registers itself via the `[medmcp.stacks]` entry point. The local
+agent autodiscovers it on the next session — no manual config needed.
+
+### Container image (deployment)
+
+```bash
+just docker-build           # build the stack image (FROM medmcp-base)
+```
+
+It is a stdio MCP server. The medmcp **core** launches it on demand via a
+`stacks.d/medmcp-cohort.toml` manifest (`docker run -i …`), so deployment nodes
+need no host Python install. CI builds and smoke-tests the image.
+
+The `org.medmcp.stack` image label drives one-click install.
 Its `dataset_index` entry tells the core where `index_dataset` leaves
 `dataset_summary.json` and which tools build and answer from the index, so the core
 can quote the summary's `description` when a chat names an indexed folder.
@@ -617,6 +679,21 @@ figure), none uses the network, and none is destructive: no tool writes into or
 deletes from the data it reads (`define_cohort` refuses an output that is its
 input). Re-creating a tool's own result files is not destructive; the core asks
 before overwriting an existing output path.
+
+---
+
+## Contributing
+
+See [CONTRIBUTING.md](CONTRIBUTING.md). Short version: fork, `just setup`, `just check`, open a PR against `main`.
+
+### Contributors
+
+<!-- ALL-CONTRIBUTORS-LIST:START - Do not remove or modify this section -->
+<!-- prettier-ignore-start -->
+<!-- markdownlint-disable -->
+<!-- ALL-CONTRIBUTORS-LIST:END -->
+
+This project follows the [all-contributors](https://allcontributors.org) specification — contributions of any kind are welcome!
 
 ## License
 
