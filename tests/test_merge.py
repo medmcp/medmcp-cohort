@@ -88,3 +88,18 @@ def test_merged_biomarker_is_usable_in_correlation(tmp_path: Path) -> None:
     result = correlate(Path(merged["anndata_path"]), x="lesion_volume_ml", y="edss")
     assert result["n"] == 30
     assert -1.0 <= result["r"] <= 1.0
+
+
+def test_pattern_that_matches_nothing_is_reported_not_a_crash(tmp_path: Path) -> None:
+    """An id_pattern that matches no subject writes empty columns and asks to confirm."""
+    cohort = ingest_table(_clinical_csv(tmp_path), tmp_path / "w", index_col="subject_id")
+    result = merge_biomarkers(
+        Path(cohort["anndata_path"]),
+        _biomarker_csv(tmp_path),
+        "scan_id",
+        tmp_path / "w",
+        id_pattern=r"scan(\d+)",
+    )
+    assert result["coverage"] == 0.0
+    assert result["needs_confirmation"]
+    assert Path(result["anndata_path"]).is_file()
