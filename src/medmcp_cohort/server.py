@@ -24,6 +24,7 @@ from medmcp_cohort.tools.dataset import (
     select_series,
     summarize_dataset,
 )
+from medmcp_cohort.tools.disability import ms_disability_events
 from medmcp_cohort.tools.export import export_cohort
 from medmcp_cohort.tools.flow import flow_diagram
 from medmcp_cohort.tools.imaging import extract_lesion_volume
@@ -138,6 +139,9 @@ mcp.add_tool(merge_biomarkers, **_writes_new(idempotent=True))
 # and <output_path>.transform.json; an existing output is refused unless
 # overwrite=True. The input tables are only read.
 mcp.add_tool(transform_table, **_writes_new(idempotent=True))
+# Writes <output_path>.csv and <output_path>.events.json; an existing output is
+# refused unless overwrite=True. The visits and baseline tables are only read.
+mcp.add_tool(ms_disability_events, **_writes_new(idempotent=True))
 
 
 def server_config() -> dict[str, object]:

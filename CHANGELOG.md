@@ -7,6 +7,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- `ms_disability_events`: one row per subject from a long EDSS visits table and a baseline date per subject: baseline EDSS, visits, follow-up span, largest gap, time to the first EDSS at or above a milestone (or censoring), eligibility flags. Before, time to an EDSS milestone needed a script.
+
+### Changed
+
+- `transform_table` join: `left_date`/`right_date` match each row to the other table's row with the same key and the nearest (or last before, first after) date within `within_days`, with the matched date and the distance in days. Before, scan dates and visit dates could only be joined on equal values.
+
 ## [0.3.0] - 2026-12-09
 
 ### Changed
