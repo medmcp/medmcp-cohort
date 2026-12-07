@@ -10,6 +10,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Added
 
 - `ms_disability_events`: one row per subject from a long EDSS visits table and a baseline date per subject: baseline EDSS, visits, follow-up span, largest gap, time to the first EDSS at or above a milestone (or censoring), eligibility flags. Before, time to an EDSS milestone needed a script.
+- `ms_disability_events` with `cda=True`: time to the first confirmed disability accrual, first PIRA and first RAW per subject (roving or fixed baseline, confirmation and relapse windows), from the R package msprog run with Rscript. Before, confirmed progression and PIRA needed R by hand.
+- The image carries R and msprog 1.0.1 (MIT; NOTICE lists both). Before, it had no R.
 
 ### Changed
 
