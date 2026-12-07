@@ -119,6 +119,22 @@ def transform_table(
       steps on the other table before joining (any op but join), e.g. derive
       its key: ``{"op": "derive", "column": "patient", "expression":
       "substr(barcode, 0, 12)"}``.
+    - Date join: match each row to the other table's row with the same key and
+      the nearest date: ``{"op": "join", "table": "/data/visits.csv", "on":
+      "patient", "left_date": "scan_date", "right_date": "visit_date",
+      "direction": "nearest", "within_days": 90}`` (``date`` when both columns
+      share a name). ``direction``: ``nearest`` (a tie goes to the earlier
+      date), ``before`` (last on or before) or ``after`` (first on or after);
+      ``"same_day": false`` skips a same-day match. Adds the matched date and
+      ``<right_date>_days`` (matched date minus this row's date; negative =
+      before). Rows with no match within the window stay, empty, and are
+      counted (``"how": "inner"`` drops them). Number columns (weeks, days
+      since baseline) are matched as numbers (``<right_date>_offset``, in
+      their unit); ``date_format`` reads e.g.
+      ``%d.%m.%Y``. To exclude rows with an event within N days before a date
+      (e.g. steroids within 30 days before the scan): join with
+      ``"direction": "before", "within_days": 30``, then ``filter``
+      ``<right_date>_days`` ``is_null``.
     - ``{"op": "concat", "tables": [...]}`` appends more tables;
       ``{"op": "sort", "by": [...]}``; ``{"op": "distinct", "columns": [...]}``.
 

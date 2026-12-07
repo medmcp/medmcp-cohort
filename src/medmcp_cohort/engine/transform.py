@@ -34,6 +34,7 @@ import numpy as np
 import pandas as pd
 
 from medmcp_cohort.engine.anndata_io import read_table
+from medmcp_cohort.engine.date_match import match_by_date
 
 FORMATS = ("auto", "csv", "tsv", "excel", "json", "jsonl", "key_value", "commented_tsv")
 _KEY_VALUE_SUFFIXES = {".cfg", ".conf", ".ini", ".properties"}
@@ -967,11 +968,44 @@ def _step_join(
     if how_text not in hows:
         raise ValueError("join.how must be left, inner, outer or right")
     how = hows[how_text]
+    keep: list[str] = []
     if step.get("columns"):
         keep = _as_list(step.get("columns"), "join.columns")
         _need_columns(other, keep, "join.columns")
-        other = other[list(dict.fromkeys([*right_on, *keep]))]
     reduce_spec = step.get("reduce")
+    date = step.get("date")
+    left_date = step.get("left_date") or date
+    right_date = step.get("right_date") or date
+    if left_date or right_date:
+        if reduce_spec is not None:
+            raise ValueError("a date join picks one row per key and date; leave out reduce")
+        if how not in {"left", "inner"}:
+            raise ValueError("a date join keeps this table's rows: how must be left or inner")
+        if not (left_date and right_date):
+            raise ValueError("a date join needs date (both tables) or left_date and right_date")
+        if keep:
+            other = other[list(dict.fromkeys([*right_on, str(right_date), *keep]))]
+        within = step.get("within_days")
+        result = match_by_date(
+            frame,
+            cast("pd.DataFrame", other),
+            left_on=left_on,
+            right_on=right_on,
+            left_date=str(left_date),
+            right_date=str(right_date),
+            direction=str(step.get("direction", "nearest")),
+            within=None if within is None else float(within),
+            same_day=bool(step.get("same_day", True)),
+            axis=str(step.get("axis", "auto")),
+            date_format=step.get("date_format"),
+            suffix=str(step.get("suffix", "_joined")),
+            distance_column=step.get("distance_column"),
+            keep_unmatched=how == "left",
+        )
+        notes.extend(result.notes)
+        return result.frame, notes, records
+    if keep:
+        other = other[list(dict.fromkeys([*right_on, *keep]))]
     if reduce_spec is not None:
         other, note = _reduce_by_key(cast("pd.DataFrame", other), right_on, reduce_spec)
         notes.append(note)
