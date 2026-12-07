@@ -163,5 +163,12 @@ def merge_biomarker_table(
     merged = adata.copy()
     for column in columns:
         values = {obs: biomarkers.at[row_id, column] for row_id, obs in row_to_obs.items()}
-        merged.obs[column] = pd.Series(values).reindex(merged.obs_names)
+        series = pd.Series(values, dtype=object).reindex(merged.obs_names)
+        if pd.api.types.is_numeric_dtype(biomarkers[column]):
+            # Keep numbers numeric even when few or no rows matched (an all-missing
+            # object column cannot be written to .h5ad).
+            series = pd.to_numeric(series, errors="coerce")
+        elif series.isna().all():
+            series = pd.Series(pd.Categorical(series), index=merged.obs_names)
+        merged.obs[column] = series
     return merged, MergeReport(added_columns=list(columns), match=match)
