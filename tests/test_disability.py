@@ -187,3 +187,28 @@ class TestTool:
         assert [i["role"] for i in log["inputs"]] == ["visits", "baselines"]
         with pytest.raises(FileExistsError):
             ms_disability_events(**kw)
+
+
+def test_two_visits_apart_is_a_pairwise_check() -> None:
+    """Two visits 210 days apart pass, though follow-up from the scan is only 150 days."""
+    visits = pd.DataFrame(
+        {
+            "pid": ["x", "x", "y", "y"],
+            "visit": ["2019-11-02", "2020-05-30", "2020-01-01", "2020-06-01"],
+        }
+        | {"edss": [2, 2, 2, 2]}
+    )
+    base = pd.DataFrame({"pid": ["x", "y"], "scan": ["2020-01-01", "2020-01-01"]})
+    run = disability_events(
+        visits,
+        subject="pid",
+        date="visit",
+        edss="edss",
+        baselines=base,
+        baseline_date="scan",
+        min_visits_apart_days=182,
+    )
+    rows = _by_subject(run.frame)
+    assert rows["x"]["visit_span_days"] == 210 and rows["x"]["eligible"] == 1
+    assert rows["y"]["visit_span_days"] == 152
+    assert rows["y"]["excluded_reason"] == "no two EDSS visits 182 days apart"
