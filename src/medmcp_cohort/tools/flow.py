@@ -6,6 +6,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Literal, NotRequired, TypedDict, cast
 
 from medmcp_cohort.tools import _files
+from medmcp_cohort.tools.workspace import check_output_inside
 
 if TYPE_CHECKING:
     import pandas as pd
@@ -142,6 +143,7 @@ def flow_diagram(
             says (the message says which).
         FileNotFoundError: If a source file is missing.
     """
+    check_output_inside(output_dir, "output_dir")
     # Imported here, not at module scope: this pulls in pandas and matplotlib,
     # and importing them eagerly would slow every startup handshake.
     import re

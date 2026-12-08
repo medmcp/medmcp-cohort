@@ -6,6 +6,7 @@ from pathlib import Path
 from typing import TypedDict
 
 from medmcp_cohort.tools import _files
+from medmcp_cohort.tools.workspace import check_output_inside
 
 _MAX_REPORTED_IDS = 20
 
@@ -79,6 +80,7 @@ def merge_biomarkers(
     Returns:
         A :class:`MergeResult` including a sample mapping and match coverage.
     """
+    check_output_inside(output_dir, "output_dir")
     from medmcp_cohort.engine.drafts import refuse_draft
 
     # A DRAFT review is not a selection or a data table: refuse it with the

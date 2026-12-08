@@ -6,6 +6,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any, Literal, NotRequired, TypedDict, cast
 
 from medmcp_cohort.tools.notice import SelectionState, announce, tell
+from medmcp_cohort.tools.workspace import check_output_inside
 
 if TYPE_CHECKING:
     import pandas as pd
@@ -395,6 +396,7 @@ def review_selection(
         FileNotFoundError: If the manifest does not exist.
         ValueError: On an unknown sequence, plane or preference, or overlapping roles.
     """
+    check_output_inside(output_dir, "output_dir")
     # Imported here, not at module scope: this pulls in pandas, and importing it
     # eagerly would slow every startup handshake.
     import json

@@ -7,6 +7,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Literal, TypedDict, cast
 
 from medmcp_cohort.tools.notice import SelectionState, announce, tell
+from medmcp_cohort.tools.workspace import check_output_inside
 
 if TYPE_CHECKING:
     import pandas as pd
@@ -289,6 +290,7 @@ def index_dataset(
         NotADirectoryError: If ``dataset_dir`` is not a folder.
         PermissionError: If the index cannot be written; pass ``output_dir``.
     """
+    check_output_inside(output_dir, "output_dir")
     # Imported here, not at module scope: this pulls in pandas, pydicom and
     # nibabel, and importing them eagerly would slow every startup handshake.
     from medmcp_cohort.engine.dataset_index import INDEX_DIRNAME
@@ -564,6 +566,7 @@ def summarize_dataset(
             does not exist or ``group_by`` is not a valid field (valid names
             are listed).
     """
+    check_output_inside(output_dir, "output_dir")
     # Imported here, not at module scope: this pulls in pandas, and importing it
     # eagerly would slow every startup handshake.
     from medmcp_cohort.engine.dataset_query import (
@@ -1002,6 +1005,7 @@ def select_series(
         FileNotFoundError: If there is no index yet; run ``index_dataset`` first.
         ValueError: On an invalid criterion; the message names the valid values.
     """
+    check_output_inside(output_dir, "output_dir")
     # Imported here, not at module scope: this pulls in pandas, and importing it
     # eagerly would slow every startup handshake.
     import json
@@ -1275,6 +1279,7 @@ def query_index(
     Raises:
         ValueError: On an unknown field or an invalid pattern.
     """
+    check_output_inside(output_dir, "output_dir")
     from medmcp_cohort.engine.dataset_query import (
         filter_collection,
         load_index,
@@ -1446,6 +1451,7 @@ def check_dataset(
         FileNotFoundError: If there is no index yet; run ``index_dataset`` first.
         ValueError: If ``collection`` does not exist (valid names are listed).
     """
+    check_output_inside(output_dir, "output_dir")
     # Imported here, not at module scope: this pulls in pandas, and importing it
     # eagerly would slow every startup handshake.
     import json

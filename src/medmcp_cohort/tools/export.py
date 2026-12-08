@@ -6,6 +6,7 @@ from pathlib import Path
 from typing import Literal, TypedDict
 
 from medmcp_cohort.tools import _files
+from medmcp_cohort.tools.workspace import check_output_inside
 
 _MAX_REPORTED = 20
 
@@ -66,6 +67,7 @@ def export_cohort(
     Returns:
         An :class:`ExportResult`.
     """
+    check_output_inside(output_dir, "output_dir")
     from medmcp_cohort.engine.drafts import refuse_draft
 
     # A DRAFT review is not a selection or a data table: refuse it with the

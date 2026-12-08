@@ -39,6 +39,10 @@ survival, imputation, plots — is a tool of
   by inferring the extraction that yields a clean 1:1 match. Confident cases match
   automatically; ambiguous ones are **escalated to the user** (with a sample
   mapping + an `id_pattern` override), never guessed.
+- **Outputs stay in the workspace.** An `output_dir` / `output_path` outside the
+  workspace (`MEDMCP_WORKSPACE`, or the one bind mount of the stack container) is
+  refused before anything runs; without either (a development install) nothing is
+  enforced.
 - **Longitudinal aware.** Subject × session (timepoint) is first-class across
   ingestion, extraction, and merging.
 
