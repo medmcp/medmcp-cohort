@@ -758,7 +758,14 @@ class SeriesCriteria(TypedDict, total=False):
         is_3d: True for 3D acquisitions, False for 2D.
         min_slice_thickness_mm: Smallest slice thickness to keep.
         max_slice_thickness_mm: Largest slice thickness to keep.
-        session_index: Keep these sessions per subject; 1 is the first session.
+        session_index: Keep these sessions per subject: numbers (1 is the first
+            session) or ``"first"`` / ``"last"``, the subject's own first and
+            last session, e.g. ``["first", "last"]`` for "first and last
+            session per subject". Sessions are ordered by date when every
+            session of the subject has one, else by session label; the result
+            says which (``session_order``). The manifest, and the confirmed
+            list after review, then has ``session_position`` (``first``,
+            ``last``, or ``first+last`` for a subject's only session).
         subjects: Keep only these subject ids.
         collection: Keep only this collection, when the folder holds several.
         run: Keep BIDS images with these ``run-`` labels, e.g. ``["01"]``
@@ -798,7 +805,7 @@ class SeriesCriteria(TypedDict, total=False):
     is_3d: bool
     min_slice_thickness_mm: float
     max_slice_thickness_mm: float
-    session_index: list[int]
+    session_index: list[int | Literal["first", "last"]]
     subjects: list[str]
     collection: str
     run: list[str]
@@ -877,6 +884,9 @@ class SelectSeriesResult(SelectionState):
             ``n_subjects_without``; empty without that criterion.
         n_subjects_meeting_all_visit_requirements: Subjects meeting every item,
             or None.
+        session_order: Only with ``session_index``: how the sessions of the
+            selected subjects were ordered (by date, or by session label when a
+            subject has a session without a date), or None.
         notice: Only when the stack rebuilt an out-of-date index or archived
             earlier results in this call: what to tell the user first.
         _render: Mandatory display instructions for this result.
@@ -905,6 +915,49 @@ class SelectSeriesResult(SelectionState):
     selected_table_markdown: str
     visit_requirements: list[dict[str, object]]
     n_subjects_meeting_all_visit_requirements: int | None
+    session_order: str | None
+
+
+def _session_order(index_frame: pd.DataFrame, selected: pd.DataFrame, wanted: object) -> str:
+    """How the sessions behind a ``session_index`` selection were ordered, as one sentence."""
+    from medmcp_cohort.engine.dataset_index import col, rows
+
+    subjects = set(col(selected, "subject_id").astype(str))
+    numbered = rows(
+        index_frame,
+        col(index_frame, "subject_id").astype(str).isin(subjects)
+        & col(index_frame, "session_index").notna(),
+    )
+    dated = (
+        (col(numbered, "session_date").astype(str) != "")
+        .groupby(col(numbered, "subject_id").astype(str))
+        .all()
+    )
+    n_dated = int(dated.sum())
+    n_label = len(dated) - n_dated
+    parts = [
+        f"{count} subject(s) by {basis}"
+        for count, basis in (
+            (n_dated, "session date"),
+            (
+                n_label,
+                "session label (no date for every session; a time in the label such as "
+                "week-12 or baseline / follow-up counts, else label order)",
+            ),
+        )
+        if count
+    ]
+    text = "Sessions ordered per subject: " + "; ".join(parts or ["no subject selected"]) + "."
+    positions = {str(item) for item in wanted} if isinstance(wanted, list) else set()  # pyright: ignore[reportUnknownVariableType, reportUnknownArgumentType]
+    if {"first", "last"} <= positions:
+        sessions = numbered.groupby(col(numbered, "subject_id").astype(str))["session_id"].nunique()
+        single = int((sessions == 1).sum())
+        if single:
+            text += (
+                f" {single} subject(s) have only one session, so their first and last "
+                "session are the same session."
+            )
+    return text
 
 
 def _review_roles(criteria: SeriesCriteria) -> str:
@@ -962,8 +1015,9 @@ def select_series(
 
     Examples: "only the coronal ones", "select the axial / sagittal series",
     "only FLAIR", "T1 with contrast", "who has T1 with contrast and FLAIR in one
-    session", "only the first session / baseline", "thin slices only", "3D only",
-    "which subjects have both ...", "series called 'tumor seg'", "the pre-op
+    session", "only the first session / baseline", "first and last session per
+    subject" (``session_index: ["first", "last"]``), "thin slices only", "3D
+    only", "which subjects have both ...", "series called 'tumor seg'", "the pre-op
     study only", "who has a tumour segmentation pre-op and a residual
     segmentation intra-op". Filters the series index by structured criteria
     (sequence, contrast, plane / orientation, modality, 3D, slice thickness,
@@ -1121,6 +1175,13 @@ def select_series(
         for item in selection.questions
     ]
     next_step = _selection_next_step(str(manifest.resolve()), criteria, len(questions))
+    session_order = (
+        _session_order(index_frame, selected, selection.criteria["session_index"])
+        if "session_index" in selection.criteria
+        else None
+    )
+    if session_order:
+        sentence += " " + session_order
     result = SelectSeriesResult(
         confirmed=False,
         summary=sentence,
@@ -1149,6 +1210,7 @@ def select_series(
         n_subjects_meeting_all_visit_requirements=(
             selection.n_subjects_meeting_all_visit_requirements
         ),
+        session_order=session_order,
         _render=(
             "DISPLAY RULES — follow exactly. NOT CONFIRMED: this is a selection (all "
             "matching series), not a pick of one series per session and not a "

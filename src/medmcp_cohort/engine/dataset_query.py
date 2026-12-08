@@ -1218,12 +1218,7 @@ def validate_criteria(criteria: Mapping[str, object]) -> dict[str, Any]:
             except (TypeError, ValueError) as exc:
                 raise ValueError(f"min_b_value must be a number in s/mm², got {value!r}") from exc
         elif key == "session_index":
-            try:
-                clean[key] = [int(item) for item in _as_list(value, key)]
-            except (TypeError, ValueError) as exc:
-                raise ValueError(
-                    f"session_index must be whole numbers (1 = first session), got {value!r}"
-                ) from exc
+            clean[key] = [_session_position(item, value) for item in _as_list(value, key)]
         elif key in {"min_slice_thickness_mm", "max_slice_thickness_mm"}:
             try:
                 clean[key] = float(cast("float", value))
@@ -1256,6 +1251,71 @@ def validate_criteria(criteria: Mapping[str, object]) -> dict[str, Any]:
                 ]
             clean[key] = policy
     return clean
+
+
+#: Relative session positions ``session_index`` takes besides numbers.
+SESSION_POSITIONS: Final = ("first", "last")
+
+
+def _session_position(item: object, value: object) -> int | str:
+    """One ``session_index`` item: a session number, or ``"first"`` / ``"last"``."""
+    if isinstance(item, str) and item.strip().lower() in SESSION_POSITIONS:
+        return item.strip().lower()
+    try:
+        if isinstance(item, bool):
+            raise TypeError
+        return int(cast("int", item))
+    except (TypeError, ValueError) as exc:
+        raise ValueError(
+            "session_index must be session numbers (1 = first session) or 'first' / "
+            f"'last' (each subject's first / last session), got {value!r}"
+        ) from exc
+
+
+def session_position_mask(
+    current: pd.DataFrame, sessions_of: pd.DataFrame, wanted: Sequence[int | str]
+) -> pd.Series:
+    """Rows of *current* in the wanted sessions of their subject.
+
+    ``"first"`` / ``"last"`` are the lowest / highest ``session_index`` of the
+    subject in *sessions_of* (every series of the subject, so the subject's
+    own first and last session, whatever they hold).
+    """
+    index = col(current, "session_index")
+    numbers = [item for item in wanted if isinstance(item, int)]
+    mask = index.isin(numbers).fillna(False).astype(bool)
+    positions = [item for item in wanted if isinstance(item, str)]
+    if positions:
+        numbered = pd.DataFrame(
+            {
+                "subject": col(sessions_of, "subject_id").astype(str),
+                "index": col(sessions_of, "session_index").astype("Float64"),
+            }
+        )
+        grouped = numbered.groupby("subject")["index"]
+        subjects = col(current, "subject_id").astype(str)
+        for position in positions:
+            bound = cast("pd.Series", grouped.min() if position == "first" else grouped.max())
+            mapped = subjects.map(bound)
+            mask |= (index.astype("Float64") == mapped).fillna(False).astype(bool)
+    return mask
+
+
+def session_positions(current: pd.DataFrame, sessions_of: pd.DataFrame) -> pd.Series:
+    """Per row of *current*: ``first``, ``last``, ``first+last`` or ``""``.
+
+    ``first+last`` is a subject's only session. Judged on the subject's sessions
+    in *sessions_of*, as :func:`session_position_mask`.
+    """
+    index = col(current, "session_index")
+    first = session_position_mask(current, sessions_of, ["first"]).to_numpy(dtype=bool)
+    last = session_position_mask(current, sessions_of, ["last"]).to_numpy(dtype=bool)
+    known = index.notna().to_numpy(dtype=bool)
+    labels = [
+        "+".join(name for name, hit in (("first", f), ("last", t)) if hit) if k else ""
+        for f, t, k in zip(first, last, known, strict=True)
+    ]
+    return pd.Series(labels, index=current.index, dtype=object)
 
 
 def _entity_key(label: object) -> str:
@@ -1400,7 +1460,7 @@ def _run_selection(frame: pd.DataFrame, criteria: dict[str, Any]) -> _Run:
         apply(
             f"session_index in {_listed(criteria['session_index'])}",
             "session_index",
-            col(current, "session_index").isin(criteria["session_index"]).fillna(False),
+            session_position_mask(current, base, criteria["session_index"]),
             col(current, "session_index").isna(),
             key="session_index",
         )
@@ -1772,6 +1832,10 @@ def select_from_index(frame: pd.DataFrame, criteria: Mapping[str, object]) -> Se
     clean = validate_criteria(criteria)
     run = _run_selection(frame, clean)
     selected = run.selected
+    positions = [item for item in clean.get("session_index", []) if isinstance(item, str)]
+    if positions:
+        scope = filter_collection(frame, clean["collection"]) if clean.get("collection") else frame
+        selected = selected.assign(session_position=session_positions(selected, scope))
     with_localizers = len(_run_selection(frame, {**clean, "include_localizers": True}).selected)
     with_masks = len(_run_selection(frame, {**clean, "include_masks": True}).selected)
     not_found = (

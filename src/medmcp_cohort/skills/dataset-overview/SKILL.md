@@ -106,6 +106,7 @@ archived, say so; only the new one counts.
 | "Who has which scans?" / "What is missing?" | `summarize_dataset(require=[...])` → `availability_path`, `missing_path` |
 | "How many subjects in the cross-sectional part?" (folder with several collections) | `index_dataset` → `collections`; `summarize_dataset(collection=...)` |
 | "Only the coronal ones" / "only FLAIR" / "only the first session" | `select_series` |
+| "First and last session per subject" / "baseline and latest scan" | `select_series` with `session_index: ["first", "last"]`; never pick session numbers yourself |
 | "Who has T1 with contrast and FLAIR in one session?" | `select_series` with `require_in_session` |
 | "How many have both a pre-op and an intra-op study?" / "per visit type" | `summarize_dataset(group_by="study_description")` → `group_combinations` |
 | "Series called 'tumor seg'" / "only the pre-op study" | `select_series` with `description` / `study_description` |
@@ -204,7 +205,9 @@ sentence says both. These are subjects, not series. An item takes
 
 Other criteria: `sequence`, `contrast` (`"yes"`/`"no"`), `modality`, `is_3d`,
 `min_slice_thickness_mm` / `max_slice_thickness_mm`, `session_index` (1 = first
-session), `subjects`, `collection`, `include_localizers`, `include_masks`,
+session; `"first"` / `"last"` = each subject's own first / last session, ordered
+by date when every session has one, else by session label; `session_order` in
+the result says which), `subjects`, `collection`, `include_localizers`, `include_masks`,
 `exclude_derived`, `unknown_policy`.
 
 ## Before a roll-out that reads several series: review, then confirm
