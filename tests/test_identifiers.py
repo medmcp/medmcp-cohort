@@ -64,6 +64,24 @@ def test_explicit_pattern_override_bridges_zero_padding() -> None:
     match = resolve_id_mapping(
         ["sub-001", "sub-002"], ["sub-1", "sub-2"], pattern=r"sub-(?P<subject>\d+)"
     )
-    assert match.strategy == "explicit"
+    assert match.strategy == "explicit (ids compared as integers)"
     assert match.coverage == 1.0
     assert match.mapping["sub-001"] == "sub-1"  # 001 and 1 reconcile
+
+
+def test_pattern_on_one_side_and_integer_ids_on_the_other() -> None:
+    r"""``patient(\d+)`` extracts ``01``; cohort ids ``1`` are taken as written; 01 == 1."""
+    match = resolve_id_mapping(
+        [1, 2, 10], ["patient01", "patient02", "patient10"], pattern=r"patient(\d+)"
+    )
+    assert match.coverage == 1.0
+    assert match.mapping == {"1": "patient01", "2": "patient02", "10": "patient10"}
+    assert "ids compared as integers" in match.strategy
+    assert "pattern matched no left id" in match.strategy
+
+
+def test_pattern_keys_that_are_not_all_digits_match_as_strings() -> None:
+    """Mixed keys stay strings: ``A01`` does not become ``A1``, ``01`` is not ``1``."""
+    match = resolve_id_mapping(["A01", "01"], ["x-A01", "x-1"], pattern=r"x-(\w+)")
+    assert match.mapping == {"A01": "x-A01"}
+    assert "integers" not in match.strategy

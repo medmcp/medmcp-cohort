@@ -19,7 +19,8 @@ class MergeResult(TypedDict):
         sidecar_path: Its ``.json`` sidecar (the cohort and the biomarker table,
             id settings).
         added_columns: Biomarker columns added to the cohort.
-        id_strategy: The id-resolution strategy chosen automatically.
+        id_strategy: The id-resolution strategy chosen automatically, or
+            ``explicit (...)`` for an ``id_pattern``, with how ids were compared.
         coverage: Fraction of cohort subjects that received biomarker values.
         n_matched: Number of subjects matched.
         unmatched_subjects: Cohort ids with no biomarker match (truncated).
@@ -73,6 +74,9 @@ def merge_biomarkers(
         header_row: Zero-based header row for the biomarker table (default 0).
         id_pattern: Optional regex override for id extraction, supplied after the
             user disambiguates a convention (e.g. ``r"sub-(?P<subject>\\d+)"``).
+            Applied to both tables; a table where it matches no id keeps its ids
+            as written. All-digit ids on both sides compare as integers
+            (``patient(\\d+)`` on ``patient01`` matches cohort id ``1``).
         session_column: Optional session column in the biomarker table for a
             longitudinal merge; the cohort must have been ingested with a session.
         sheet: Excel sheet name of the biomarker table (default: the first sheet).
