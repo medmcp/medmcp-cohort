@@ -13,6 +13,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- `transform_table` expressions take `null`, `true` and `false` (any case), `replace(text, old, new)` and `lpad(text, width, char)`; `extract` without a (group) returns the whole match; `number` reads a decimal comma (`1,5`); two dates compare as dates. Before, these were "unknown column" or "only these functions are allowed" errors.
+- `transform_table` refuses other spellings with the fix: `is null` / `is not null` → `is_null(x)` / `not is_null(x)`, `=` → `==`, `<>` → `!=`, `&&` / `||` / `!` / `&` / `|` → `and` / `or` / `not`, `if(...)`, `CASE WHEN` and `a if b else c` → `if_else`, `x in (...)`, and common function names (`isnull`, `datediff`, `trim`, `zfill` ...) → the function to use. Before, it only listed what is allowed.
+- `transform_table` filter: `value_column` compares two columns, and a date `value` (`"2015-01-31"`) compares with a date column; a column name given as `value` says to use `value_column`. Before, both were "compares numbers" errors.
 - The `cohort-analysis` skill says to start a long imaging batch first and build the tables while it runs. Before, it did not say.
 - `compare_groups`, `correlate_many` and `plot` (script-only) take `output_dir` as an optional keyword after the required arguments, default `<workspace>/results/medmcp/cohort/`, and write a `.json` sidecar like the other tools. Before, it was the second, required argument.
 - Every table tool says in `notice` when an explicitly given output folder is a data folder (the input's folder, inside an input folder, or inside a dataset with a `.medmcp` index) and writes there as asked. Before, nothing was said.
@@ -21,6 +24,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- `transform_table` aggregate `min` / `max` of a date column gives the earliest / latest date. Before, text dates gave empty values and parsed dates nanoseconds since 1970.
 - `transform_table` join: a joined column whose suffixed name is already taken (e.g. a second join by `Patient`) is numbered (`Patient_joined_2`). Before, the table got two columns of one name and the step after the join failed with "The truth value of a Series is ambiguous".
 - `transform_table` dates (date joins, `parse_date`, `days_between`, `add_days`, `year`): a `dd.mm.yyyy` column is read day-first for every value, a column whose numbers decide the order is read in that order, and an undecidable slashed column (`01/02/2020`) asks for `date_format`. Before, pandas guessed the order from the first value, so `06.05.2012` became 5 June and every day above 12 was dropped (8 of 16 therapy starts in the rehearsal).
 - `transform_table` join with `on` naming a column the other table lacks suggests `left_on` / `right_on`. Before, it only listed the other table's columns.
