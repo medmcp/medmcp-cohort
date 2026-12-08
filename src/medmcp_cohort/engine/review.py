@@ -96,10 +96,10 @@ def confirmed_role_labels(record: Mapping[str, Any]) -> list[str]:
 #: Rules that always run, in this order: they decide only where nothing is lost.
 AUTO_RULES: Final[dict[str, str]] = {
     "unenhanced_for_plain_role": (
-        "MR: a role without a contrast state ('T1', not 'T1+contrast') does not take a "
+        "T1: a T1 role without a contrast state ('T1', not 'T1+contrast') does not take a "
         "contrast-enhanced series when the session has one that is not (unenhanced or of "
         "unknown contrast); when only contrast-enhanced series are left the row is "
-        "needs_decision"
+        "needs_decision. Other roles (FLAIR, T2, CT ...) are not affected"
     ),
     "drop_localizers_derived": (
         "drop localizers and masks; drop derived or reformatted series when an original "
@@ -1008,26 +1008,28 @@ class _RuleContext:
     planes: list[str]
     kernel: str = ""
     rank: RankTable | None = None
-    #: The role is an MR role that names no contrast state (``"T1"``).
-    plain_mr: bool = False
+    #: The role is a T1 role that names no contrast state (``"T1"``).
+    plain_t1: bool = False
     #: The role's label, for the sentence of ``unenhanced_for_plain_role``.
     role_label: str = ""
 
 
-def _plain_mr(role: ReviewRole) -> bool:
-    """An MR role without a contrast state: a bare weighting name means the native scan.
+def _plain_t1(role: ReviewRole) -> bool:
+    """A T1 role without a contrast state: a bare "T1" means the native T1.
 
-    CT is left out: "CT" says nothing about the phase, and contrast-enhanced CT is
-    the usual scan.
+    Only T1: pre vs post contrast is the meaningful distinction there. Other
+    sequences keep any contrast state; their contrast flag is often inherited from
+    the study (a FLAIR of a study with a contrast agent in its header), and "CT"
+    says nothing about the phase.
     """
-    return role.contrast is None and "CT" not in role.sequences
+    return role.contrast is None and set(role.sequences) == {"T1"}
 
 
 def _unenhanced_rule(
     rule: str, candidates: list[_Candidate], context: _RuleContext
 ) -> _RuleOutcome:
-    """Drop contrast-enhanced series for an MR role that names no contrast state."""
-    if not context.plain_mr:
+    """Drop contrast-enhanced series for a T1 role that names no contrast state."""
+    if not context.plain_t1:
         return _RuleOutcome(candidates)
     enhanced = [c for c in candidates if c.facts["contrast"] == "yes"]
     if not enhanced:
@@ -2185,7 +2187,7 @@ def build_review(
                 planes,
                 kernel=role.kernel,
                 rank=rank,
-                plain_mr=_plain_mr(role),
+                plain_t1=_plain_t1(role),
                 role_label=role.label,
             )
             coverage_pool: list[_Candidate] = []
@@ -2193,7 +2195,7 @@ def build_review(
             for rule in DEFAULT_RULE_ORDER:
                 # The exclusion rules run even on a single candidate: a lone
                 # localizer is no candidate, a lone reformat is flagged, a lone
-                # contrast-enhanced series for a plain MR role is a question.
+                # contrast-enhanced series for a plain T1 role is a question.
                 if not remaining or (len(remaining) == 1 and rule not in _SINGLE_CANDIDATE_RULES):
                     continue
                 outcome = _apply_rule(rule, remaining, context)
