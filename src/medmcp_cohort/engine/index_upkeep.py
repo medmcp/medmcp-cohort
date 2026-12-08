@@ -43,8 +43,10 @@ from medmcp_cohort.engine.dataset_index import (
 )
 from medmcp_cohort.engine.index_freshness import (
     FINGERPRINT_BUDGET_S,
+    NOT_CHECKED,
+    STALE,
     folder_fingerprint,
-    index_staleness,
+    index_status,
 )
 from medmcp_cohort.engine.written import (
     forget,
@@ -684,6 +686,26 @@ class Refresh:
         return " ".join(part for part in parts if part)
 
 
+@dataclass
+class Unchecked:
+    """An index whose folder was too large to compare with it in this call."""
+
+    index_csv: Path
+    reason: str
+    call: str
+
+    @property
+    def notice(self) -> str:
+        """What to tell the user before the answer."""
+        return (
+            f"The index was not checked against its folder ({self.reason}), so it may be "
+            "out of date: files added, removed or changed since it was indexed are not in "
+            f"it. Tell the user and offer to re-index with {self.call} (it reads every file "
+            "header, which takes a while); the answer below comes from the index as it was "
+            "written."
+        )
+
+
 def kept_selections_note(index_csv: Path) -> str:
     """Name the selections next to *index_csv* that still match it, as earlier results.
 
@@ -734,7 +756,7 @@ def _target(index_csv: Path) -> tuple[Path | None, str]:
     return dataset_dir, f"index_dataset(dataset_dir='{shown}'{output})"
 
 
-def refresh_if_stale(index_csv: Path) -> Refresh | None:
+def refresh_if_stale(index_csv: Path) -> Refresh | Unchecked | None:
     """Rebuild a stale index in place when affordable; otherwise archive it and refuse.
 
     Args:
@@ -742,8 +764,9 @@ def refresh_if_stale(index_csv: Path) -> Refresh | None:
             a hand-made index without summary) are never touched.
 
     Returns:
-        None when the index is current (or not checked); a :class:`Refresh` when
-        it was rebuilt.
+        None when the index is current; a :class:`Refresh` when it was rebuilt;
+        an :class:`Unchecked` (with a notice for the user) when its folder was
+        too large to check.
 
     Raises:
         StaleIndexError: When it is stale and too large (or its folder is gone):
@@ -754,9 +777,12 @@ def refresh_if_stale(index_csv: Path) -> Refresh | None:
 
     if index_csv.name != INDEX_FILENAME:
         return None
-    reason = index_staleness(index_csv, SUMMARY_FILENAME, INDEX_SCHEMA_VERSION)
-    if not reason:
+    status = index_status(index_csv, SUMMARY_FILENAME, INDEX_SCHEMA_VERSION)
+    if status.state == NOT_CHECKED:
+        return Unchecked(index_csv, status.reason, _target(index_csv)[1])
+    if status.state != STALE:
         return None
+    reason = status.reason
     index_dir = index_csv.parent
     dataset_dir, call = _target(index_csv)
     limit = auto_reindex_limit()
@@ -827,3 +853,79 @@ def refresh_if_stale(index_csv: Path) -> Refresh | None:
         "header, which takes a while), then repeat this call with the new index_path. Say so "
         "to the user instead of answering from old files."
     )
+
+
+def _manifest_index(path: Path) -> tuple[str, str, str] | None:
+    """``(kind, index path, index sha256)`` for a selection or confirmed manifest.
+
+    A ``<name>_series.csv`` from ``select_series`` records its index in
+    ``<name>_criteria.json``; a ``<name>_confirmed.csv`` in
+    ``<name>_confirmed.json``. Any other file gives None.
+    """
+    name = path.name
+    if name.endswith("_confirmed.csv"):
+        record = _read_json(path.with_name(name.removesuffix(".csv") + ".json")) or {}
+        index = cast("dict[str, Any]", record.get("index") or {})
+        kind, where, digest = "confirmed selection", index.get("path"), index.get("sha256")
+    elif name.endswith("_series.csv"):
+        record = _read_json(path.with_name(name.removesuffix("_series.csv") + "_criteria.json"))
+        record = record or {}
+        kind, where, digest = "selection", record.get("index_path"), record.get("index_sha256")
+    else:
+        return None
+    if not where:
+        return None
+    return kind, str(where), str(digest or "")
+
+
+def check_manifest_index(paths: Iterable[Path | str | None], *, what: str) -> str:
+    """Refuse a selection or confirmed manifest made from an index that is out of date.
+
+    Args:
+        paths: The inputs of a tool call; only selection (``_series.csv``) and
+            confirmed (``_confirmed.csv``) manifests are checked.
+        what: The tool, for the message.
+
+    Returns:
+        A notice for the user when the index could not be checked (its folder
+        is too large), else ``""``.
+
+    Raises:
+        StaleIndexError: The index the manifest was made from is gone, was
+            rewritten since, or no longer matches its folder or these rules.
+    """
+    from medmcp_cohort.engine.dataset_query import StaleIndexError
+
+    notices: list[str] = []
+    for item in paths:
+        if item is None or not str(item).strip():
+            continue
+        path = Path(item)
+        found = _manifest_index(path) if path.is_file() else None
+        if found is None:
+            continue
+        kind, where, digest = found
+        index_csv = Path(where)
+        again = (
+            "Re-index the dataset if needed, select again with select_series, review and "
+            "confirm, then repeat this call with the new manifest. Say so to the user."
+        )
+        if not index_csv.is_file():
+            raise StaleIndexError(
+                f"{what}: the {kind} {path} was made from the index {index_csv}, which is no "
+                f"longer there (archived as stale, or moved). Nothing was computed. {again}"
+            )
+        if digest and sha256_path(index_csv) != digest:
+            raise StaleIndexError(
+                f"{what}: the {kind} {path} was made from an earlier version of the index "
+                f"{index_csv}. Nothing was computed. {again}"
+            )
+        status = index_status(index_csv, SUMMARY_FILENAME, INDEX_SCHEMA_VERSION)
+        if status.state == STALE:
+            raise StaleIndexError(
+                f"{what}: the {kind} {path} was made from the index {index_csv}, which is "
+                f"stale: {status.reason}. Nothing was computed. {again}"
+            )
+        if status.state == NOT_CHECKED:
+            notices.append(Unchecked(index_csv, status.reason, _target(index_csv)[1]).notice)
+    return " ".join(dict.fromkeys(notices))

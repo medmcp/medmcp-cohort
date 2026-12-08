@@ -193,7 +193,7 @@ def test_a_renamed_scan_makes_the_index_stale(
     write_nifti(root / "p1" / "FLAIR.nii.gz")
     index_dataset(root)
     (root / "p1" / "FLAIR.nii.gz").rename(root / "p1" / "T2_FLAIR.nii.gz")
-    with pytest.raises(StaleIndexError, match="renamed or moved"):
+    with pytest.raises(StaleIndexError, match="renamed"):
         load_index(root)
 
 

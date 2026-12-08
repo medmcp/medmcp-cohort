@@ -21,6 +21,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- An index whose folder is too large to check in 10 s is reported as not checked: the query, review and table tools say so in `notice` and offer the `index_dataset` call. Before, it was taken as current without a check.
+- The index fingerprint also records a digest of every file's relative path, size and modification time, so a file renamed, resized or rewritten with an older time (`cp -p`, a restore from backup) makes the index stale; an index recorded with the older fingerprint is rebuilt once (or refused with the `index_dataset` call above the auto-rebuild size). Before, only added or removed files and newer times were seen.
+- `plan_batch`, `ingest_table`, `transform_table` and `merge_biomarkers` refuse a selection (`_series.csv`) or confirmed (`_confirmed.csv`) manifest whose index is gone, was rewritten since, or is stale, as `review_selection` and `confirm_selection` already did. Before, they read it.
 - `check_dataset` reports a NIfTI mask whose shape, spacing, orientation or origin matches no image of its session (`mask_grid_mismatch`, warning), and its description and the `dataset-audit` skill say it checks headers only and send "which mask fits this image" to `qc_segmentation` (medmcp-tptbox). Before, a mask with another origin had no finding, and the assistant called a content-shifted mask usable after "no discrepancies".
 - `merge_biomarkers` with `id_pattern`: a table the pattern does not fit keeps its ids as written, and all-digit ids compare as integers (`patient(\d+)` on `patient01` matches cohort id `1`); `id_strategy` says so. Before, nothing matched.
 - Every tool refuses an `output_dir` / `output_path` (and `plan_batch` `output_root`) outside the workspace (`MEDMCP_WORKSPACE`, or the container's workspace mount), before reading anything. Before, the file was written into the container's own filesystem and lost.

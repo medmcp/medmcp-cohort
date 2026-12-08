@@ -111,6 +111,9 @@ def ingest_table(
     # A DRAFT review is not a selection or a data table: refuse it with the
     # confirm_selection call instead of reading it.
     refuse_draft([table_path], what="ingest_table")
+    from medmcp_cohort.engine.index_upkeep import check_manifest_index
+
+    unchecked = check_manifest_index([table_path], what="ingest_table")
     # Imported here, not at module scope: this pulls in anndata/pandas, and
     # importing it eagerly makes every stack-discovery handshake pay the full cost.
     from medmcp_cohort.engine import dataframe_to_anndata, save_anndata
@@ -161,5 +164,6 @@ def ingest_table(
             "selection can go to medmcp-stats directly."
         ),
     )
-    announce(reply, data_folder_warning(output_dir, [table_path]))
+    warning = data_folder_warning(output_dir, [table_path])
+    announce(reply, " ".join(part for part in (unchecked, warning) if part))
     return reply
