@@ -100,6 +100,9 @@ def plan_batch(
     # A DRAFT review is not a selection or a data table: refuse it with the
     # confirm_selection call instead of reading it.
     refuse_draft([cohort_path, scans_dir], what="plan_batch")
+    from medmcp_cohort.engine.index_upkeep import check_manifest_index
+
+    unchecked = check_manifest_index([cohort_path, scans_dir], what="plan_batch")
     # Imported here, not at module scope: this pulls in anndata/pandas, and
     # importing it eagerly makes every stack-discovery handshake pay the full cost.
     from medmcp_cohort.engine import load_anndata, save_table
@@ -177,5 +180,6 @@ def plan_batch(
             "deterministic run per row, no per-subject bash."
         ),
     )
-    announce(reply, data_folder_warning(output_dir, [cohort_path, scans_dir]))
+    warning = data_folder_warning(output_dir, [cohort_path, scans_dir])
+    announce(reply, " ".join(part for part in (unchecked, warning) if part))
     return reply

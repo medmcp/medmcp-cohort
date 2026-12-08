@@ -5,9 +5,11 @@ from __future__ import annotations
 import json
 import os
 from pathlib import Path
+from typing import cast
 
 import pytest
 
+from medmcp_cohort.engine.dataset_index import INDEX_SCHEMA_VERSION, SUMMARY_FILENAME
 from medmcp_cohort.engine.dataset_query import StaleIndexError, load_index
 from medmcp_cohort.engine.index_freshness import engine_id, folder_fingerprint
 from medmcp_cohort.engine.written import record_written
@@ -142,3 +144,102 @@ def test_hand_made_index_without_summary_is_not_checked(tmp_path: Path) -> None:
     (root / ".medmcp" / "dataset_summary.json").unlink()
     write_nifti(root / "sub-03" / "anat" / "sub-03_T1w.nii.gz")
     assert len(load_index(root)) == 2
+
+
+def test_file_rewritten_with_an_older_time_makes_the_index_stale(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Same count, no newer time (cp -p, a restore from backup): the digest sees it."""
+    monkeypatch.setenv("MEDMCP_COHORT_AUTO_REINDEX_MAX_FILES", "0")
+    root = _bids(tmp_path / "bids")
+    index_dataset(root)
+    target = root / "sub-01" / "anat" / "sub-01_T1w.nii.gz"
+    folder_times = target.parent.stat()
+    earlier = target.stat().st_mtime - 1000
+    target.write_bytes(target.read_bytes() + b"\0")
+    os.utime(target, (earlier, earlier))
+    os.utime(target.parent, ns=(folder_times.st_atime_ns, folder_times.st_mtime_ns))
+    with pytest.raises(StaleIndexError, match="renamed, resized or rewritten"):
+        load_index(root)
+
+
+def test_fingerprint_of_an_older_version_is_rebuilt_once(tmp_path: Path) -> None:
+    """An index recorded without the per-file digest is stale once, then current."""
+    root = _bids(tmp_path / "bids")
+    index_dataset(root)
+    summary_path = root / ".medmcp" / "dataset_summary.json"
+    summary = _summary(root / ".medmcp")
+    fingerprint = cast("dict[str, object]", summary["fingerprint"])
+    summary["fingerprint"] = {
+        key: value for key, value in fingerprint.items() if key not in ("version", "digest")
+    }
+    summary_path.write_text(json.dumps(summary), encoding="utf-8")
+    rebuilt = summarize_dataset(root)
+    assert "fingerprint was recorded by an older version" in (rebuilt.get("notice") or "")
+    assert not summarize_dataset(root).get("notice")
+
+
+def test_folder_too_large_to_check_is_said_not_taken_as_current(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """When the walk runs out of time the tools say the index was not checked."""
+    from medmcp_cohort.engine import index_freshness
+
+    root = _bids(tmp_path / "bids")
+    index_dataset(root)
+    monkeypatch.setattr(index_freshness, "FINGERPRINT_BUDGET_S", -1.0)
+    monkeypatch.setattr(index_freshness, "_NOT_CHECKED_RECENTLY", {})
+    status = index_freshness.index_status(
+        root / ".medmcp" / "series_index.csv", SUMMARY_FILENAME, INDEX_SCHEMA_VERSION
+    )
+    assert status.state == index_freshness.NOT_CHECKED
+    summary = summarize_dataset(root)
+    notice = summary.get("notice") or ""
+    assert "not checked against its folder" in notice
+    assert "too large to check" in notice
+    assert "index_dataset(dataset_dir=" in notice
+    assert summary["_render"].startswith("SAY THIS FIRST")
+    selected = select_series(root, {"sequence": ["T1"]})
+    assert "not checked" in (selected.get("notice") or "")
+
+
+def test_manifests_from_an_out_of_date_index_are_refused(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Table and batch tools refuse a selection made from a stale or rewritten index."""
+    from medmcp_cohort.tools.batch import plan_batch
+    from medmcp_cohort.tools.ingest import ingest_table
+    from medmcp_cohort.tools.transform import transform_table
+
+    monkeypatch.setenv("MEDMCP_COHORT_AUTO_REINDEX_MAX_FILES", "0")
+    root = _bids(tmp_path / "bids")
+    work = tmp_path / "work"
+    index_dataset(root)
+    manifest = Path(select_series(root, {"sequence": ["T1"]})["selection_path"])
+    assert transform_table([str(manifest)], output_path=work / "ok.csv")["rows"] == 2
+
+    index_csv = root / ".medmcp" / "series_index.csv"
+    original = index_csv.read_bytes()
+    index_csv.write_bytes(original + b"\n")  # the index was rewritten since the selection
+    with pytest.raises(StaleIndexError, match="earlier version of the index"):
+        transform_table([str(manifest)], output_path=work / "t.csv")
+    index_csv.write_bytes(original)
+
+    write_nifti(root / "sub-03" / "anat" / "sub-03_T1w.nii.gz")
+    with pytest.raises(StaleIndexError, match="which is stale: the folder held 2 files"):
+        ingest_table(manifest, output_dir=work)
+    with pytest.raises(StaleIndexError, match="plan_batch: the selection"):
+        plan_batch(manifest, root, {"t1": "*T1w*"}, output_dir=work)
+
+
+def test_confirmed_manifest_from_a_gone_index_is_refused(tmp_path: Path) -> None:
+    """A confirmed list names its index in <name>_confirmed.json; a missing one refuses."""
+    from medmcp_cohort.engine.index_upkeep import check_manifest_index
+
+    confirmed = tmp_path / "pick_confirmed.csv"
+    confirmed.write_text("subject_id,session_id,path,role\n", encoding="utf-8")
+    record = {"index": {"path": str(tmp_path / "gone" / "series_index.csv"), "sha256": "x"}}
+    (tmp_path / "pick_confirmed.json").write_text(json.dumps(record), encoding="utf-8")
+    with pytest.raises(StaleIndexError, match=r"confirmed selection .* no longer there"):
+        check_manifest_index([confirmed], what="plan_batch")
+    assert check_manifest_index([tmp_path / "other.csv", None], what="plan_batch") == ""

@@ -90,6 +90,9 @@ def merge_biomarkers(
     # A DRAFT review is not a selection or a data table: refuse it with the
     # confirm_selection call instead of reading it.
     refuse_draft([cohort_path, biomarker_table], what="merge_biomarkers")
+    from medmcp_cohort.engine.index_upkeep import check_manifest_index
+
+    unchecked = check_manifest_index([cohort_path, biomarker_table], what="merge_biomarkers")
     # Imported here, not at module scope: this pulls in anndata/pandas, and
     # importing it eagerly makes every stack-discovery handshake pay the full cost.
     from medmcp_cohort.engine import (
@@ -159,5 +162,6 @@ def merge_biomarkers(
             "adjust for confounders)."
         ),
     )
-    announce(reply, data_folder_warning(output_dir, [cohort_path, biomarker_table]))
+    warning = data_folder_warning(output_dir, [cohort_path, biomarker_table])
+    announce(reply, " ".join(part for part in (unchecked, warning) if part))
     return reply

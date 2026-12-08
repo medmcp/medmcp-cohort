@@ -183,7 +183,11 @@ def transform_table(
             f"{out if out.exists() else log_path} already exists; pass overwrite=True to "
             "replace it, or choose another output_path"
         )
-    refuse_draft(expand_inputs(inputs), what="transform_table")
+    input_files = expand_inputs(inputs)
+    refuse_draft(input_files, what="transform_table")
+    from medmcp_cohort.engine.index_upkeep import check_manifest_index
+
+    unchecked = check_manifest_index(input_files, what="transform_table")
     frame, records, read_warnings = read_inputs(
         inputs,
         fmt=format,
@@ -261,10 +265,8 @@ def transform_table(
             "switch to a script."
         ),
     )
-    announce(
-        reply,
-        data_folder_warning(
-            out.parent if output_path is not None else None, [str(r["path"]) for r in records]
-        ),
+    warning = data_folder_warning(
+        out.parent if output_path is not None else None, [str(r["path"]) for r in records]
     )
+    announce(reply, " ".join(part for part in (unchecked, warning) if part))
     return reply
