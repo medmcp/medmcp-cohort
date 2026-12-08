@@ -19,7 +19,8 @@ Severity:
 - ``warning`` — a label, date or series probably needs a human look: a name
   that contradicts the image header, sessions out of order or on one date,
   missing instances, mixed geometry in one series, duplicates, a sequence most
-  sessions have but this one lacks.
+  sessions have but this one lacks, a mask whose grid matches no image of its
+  session.
 - ``info`` — differences that are often legitimate: protocol outliers,
   placeholder dates, an empty contrast tag, missing or orphaned sidecars, empty
   folders.
@@ -84,6 +85,9 @@ MIN_SESSION_SHARE: Final = 0.8
 MIN_SESSIONS_FOR_COMPLETENESS: Final = 5
 #: Stacks whose centres lie further apart than this cover different anatomy.
 DUPLICATE_CENTER_MM: Final = 10.0
+#: Largest centre difference (mm) between a mask and its image that is still one
+#: grid; the index stores centres rounded to whole millimetres.
+MASK_CENTER_TOLERANCE_MM: Final = 1.0
 #: Share of rows whose folder name must match the header id before the layout
 #: counts as "folder = patient" and mismatches are reported.
 MIN_ID_LAYOUT_MATCH: Final = 0.8
@@ -279,6 +283,10 @@ _ACTIONS: Final[dict[str, str]] = {
     "mask_slice_stack": (
         "Pair the picture slices with their series by slice order (or convert them to one "
         "NIfTI mask) before using them as a segmentation."
+    ),
+    "mask_grid_mismatch": (
+        "Check which image the mask was drawn on; resample or re-export it onto that image's "
+        "grid before using it as a segmentation."
     ),
     "symlink_loop": "Remove or fix the symlink; it points back to a folder above it.",
     "symlink_not_followed": (
@@ -1293,6 +1301,94 @@ def _check_duplicates(frame: pd.DataFrame, images: pd.DataFrame, out: _Collector
         )
 
 
+def _grid(row: Row) -> tuple[str, float, float, float, float] | None:
+    """Matrix, slice count and voxel sizes of a row, or None when one is unknown."""
+    numbers = [
+        cast("float", pd.to_numeric(row[key], errors="coerce"))
+        for key in ("n_slices", "voxel_x_mm", "voxel_y_mm", "voxel_z_mm")
+    ]
+    matrix = str(row["matrix"] or "")
+    if not matrix or matrix == "nan" or any(math.isnan(n) for n in numbers):
+        return None
+    slices, x, y, z = numbers
+    return matrix, slices, x, y, z
+
+
+def _center(row: Row) -> tuple[float, ...] | None:
+    text = str(row["center_mm"] or "")
+    try:
+        point = tuple(float(part) for part in text.split(";"))
+    except ValueError:
+        return None
+    return point if len(point) == 3 else None
+
+
+def _grid_text(row: Row) -> str:
+    voxel = "x".join(f"{float(row[k]):g}" for k in ("voxel_x_mm", "voxel_y_mm", "voxel_z_mm"))
+    return f"{row['matrix']}x{int(float(row['n_slices']))} at {voxel} mm, centre {row['center_mm']}"
+
+
+def _same_grid(mask: Row, image: Row) -> bool:
+    a, b = _grid(mask), _grid(image)
+    if a is None or b is None or a[0] != b[0] or abs(a[1] - b[1]) > 0.5:
+        return False
+    pairs = zip(a[2:], b[2:], strict=True)
+    if any(not math.isclose(x, y, rel_tol=1e-3, abs_tol=1e-3) for x, y in pairs):
+        return False
+    if str(mask["plane_nearest"]) != str(image["plane_nearest"]):
+        return False
+    first, second = _center(mask), _center(image)
+    return (
+        first is not None
+        and second is not None
+        and max(abs(x - y) for x, y in zip(first, second, strict=True)) <= MASK_CENTER_TOLERANCE_MM
+    )
+
+
+def _check_mask_grids(frame: pd.DataFrame, out: _Collector) -> None:
+    """A NIfTI mask whose grid matches no image of its session.
+
+    A mask is drawn on one image: it shares that image's matrix, slice count,
+    voxel size, orientation and position. A mask that matches none of the
+    session's images (another origin, spacing or shape) does not overlay any
+    of them voxel by voxel. Only header geometry is compared: a mask on the
+    right grid can still be misplaced in content (``qc_segmentation`` of the
+    medmcp-tptbox stack checks that). DICOM masks (SEG objects store only the
+    frames that hold a segment) are skipped.
+    """
+    volumes = rows(frame, col(frame, "input_kind").astype(str) != "dicom")
+    for _, group in volumes.groupby(["subject_id", "session_id"], dropna=False):
+        kind = col(group, "object_kind").astype(str)
+        images = [r for r in _each(rows(group, kind == "image")) if _grid(r) and _center(r)]
+        if not images:
+            continue
+        for mask in _each(rows(group, kind == "mask")):
+            if _grid(mask) is None or _center(mask) is None:
+                continue
+            if any(_same_grid(mask, image) for image in images):
+                continue
+            nearest = min(
+                images,
+                key=lambda image: max(
+                    abs(x - y)
+                    for x, y in zip(
+                        cast("tuple[float, ...]", _center(mask)),
+                        cast("tuple[float, ...]", _center(image)),
+                        strict=True,
+                    )
+                ),
+            )
+            out.add(
+                "warning",
+                "mask_grid_mismatch",
+                "mask grid matches no image of its session (matrix, slices, voxel size, "
+                f"orientation and centre); nearest is {Path(str(nearest['path'])).name}",
+                row=mask,
+                value_a=_grid_text(mask),
+                value_b=_grid_text(nearest),
+            )
+
+
 def _check_row_notes(frame: pd.DataFrame, out: _Collector) -> None:
     """Findings for damage and header faults the index noted on a row (see :data:`_ROW_NOTES`)."""
     noted = rows(frame, col(frame, "problems") != "")
@@ -1449,6 +1545,7 @@ def check_index(
     _check_missing_sequences(images, out)
     _check_series_integrity(images, out)
     _check_duplicates(frame, images, out)
+    _check_mask_grids(frame, out)
     _check_files(frame, problems, out)
     _check_row_notes(frame, out)
     if deep_check:

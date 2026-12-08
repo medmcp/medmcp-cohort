@@ -7,7 +7,9 @@ description: >
   contradict the image headers, subject vs PatientID, session dates and order,
   sex or age changing between visits, protocol outliers, missing scans,
   duplicates, broken or damaged files, shared PatientIDs, NIfTI headers vs
-  sidecars. Uses check_dataset on the series index.
+  sidecars, masks on another grid than their image. Uses check_dataset on the
+  series index. Not for whether a mask fits its image in content: that is
+  qc_segmentation (medmcp-tptbox).
 license: GPL-3.0-or-later
 compatibility: Requires the medmcp-cohort MCP server (console script medmcp-cohort).
 ---
@@ -21,6 +23,17 @@ compatibility: Requires the medmcp-cohort MCP server (console script medmcp-coho
   when the user says yes.
 - Do not run it unasked on large datasets. On a small one you may run it
   unasked, if the user is about to select or analyse series.
+
+## Not for mask content
+
+`check_dataset` reads headers, metadata and consistency only, never voxel
+content. "Which of these masks can I use", "check the masks / segmentations
+against the image", "does the mask fit the FLAIR": whether a mask fits its image
+(shifted content, overlap, wrong structure, empty) is checked with
+`qc_segmentation` of the medmcp-tptbox stack, one call per mask and image. A
+mask with the image's exact header can still be shifted in content; never call
+a mask usable from `check_dataset` or `describe_image` alone. When tptbox is
+not installed, say that the content was not checked.
 
 ## How
 
@@ -81,7 +94,10 @@ sessions per kind that questions ask about (`stored_twice`,
 - Findings are not verdicts. Say that a person should look at the flagged
   series. Do not rename, relabel, move or delete anything, and do not pick
   between duplicates.
+- `mask_grid_mismatch`: the mask's shape, spacing, orientation or origin
+  matches no image of its session, so it does not overlay any of them voxel by
+  voxel. Name the mask and the nearest image.
 - Unknown values are never findings; "no findings" means none of the checks
-  fired, not that the data is correct.
+  fired, not that the data is correct (nor that masks fit their images).
 - Offer the next step: exclude flagged series with `select_series` (e.g. by
   `subjects`), or go through the errors one by one.

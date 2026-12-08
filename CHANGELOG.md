@@ -14,6 +14,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- `check_dataset` reports a NIfTI mask whose shape, spacing, orientation or origin matches no image of its session (`mask_grid_mismatch`, warning), and its description and the `dataset-audit` skill say it checks headers only and send "which mask fits this image" to `qc_segmentation` (medmcp-tptbox). Before, a mask with another origin had no finding, and the assistant called a content-shifted mask usable after "no discrepancies".
 - `merge_biomarkers` with `id_pattern`: a table the pattern does not fit keeps its ids as written, and all-digit ids compare as integers (`patient(\d+)` on `patient01` matches cohort id `1`); `id_strategy` says so. Before, nothing matched.
 - Every tool refuses an `output_dir` / `output_path` (and `plan_batch` `output_root`) outside the workspace (`MEDMCP_WORKSPACE`, or the container's workspace mount), before reading anything. Before, the file was written into the container's own filesystem and lost.
 - `merge_biomarkers` writes the cohort when no subject matches (e.g. an `id_pattern` that fits no id) and reports coverage 0 for confirmation. Before, it crashed with "Can't implicitly convert non-string objects to strings".

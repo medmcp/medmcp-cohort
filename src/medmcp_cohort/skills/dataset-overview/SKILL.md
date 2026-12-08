@@ -54,6 +54,10 @@ writing a script (`ls`, `find`, `cat`, Python, nibabel, pydicom). The tools read
 every header deterministically; a hand-written loop is how wrong tables get
 shown. If the tools cannot answer, say so and ask — do not fall back to a script.
 
+Whether a mask or segmentation fits its image ("which of these masks can I
+use?") is not a contents question: `qc_segmentation` (medmcp-tptbox) checks
+it; see the `dataset-audit` skill.
+
 **A folder that already has a table of its scans.** When the chat context says
 so (the MedMCP core quotes the folder's `dataset_summary.json` description),
 do not index it again: call `summarize_dataset`, `select_series`, `query_index`
