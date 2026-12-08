@@ -163,8 +163,11 @@ def test_file_rewritten_with_an_older_time_makes_the_index_stale(
         load_index(root)
 
 
-def test_fingerprint_of_an_older_version_is_rebuilt_once(tmp_path: Path) -> None:
-    """An index recorded without the per-file digest is stale once, then current."""
+def test_fingerprint_of_an_older_version_is_compared_on_its_old_fields(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A v1 index (no digest) of an unchanged folder stays current; a changed one is stale."""
+    monkeypatch.setenv("MEDMCP_COHORT_AUTO_REINDEX_MAX_FILES", "0")
     root = _bids(tmp_path / "bids")
     index_dataset(root)
     summary_path = root / ".medmcp" / "dataset_summary.json"
@@ -174,9 +177,34 @@ def test_fingerprint_of_an_older_version_is_rebuilt_once(tmp_path: Path) -> None
         key: value for key, value in fingerprint.items() if key not in ("version", "digest")
     }
     summary_path.write_text(json.dumps(summary), encoding="utf-8")
-    rebuilt = summarize_dataset(root)
-    assert "fingerprint was recorded by an older version" in (rebuilt.get("notice") or "")
+    current = summarize_dataset(root)
+    assert current["n_subjects"] == 2
+    assert not current.get("notice")
+    assert "digest" not in cast("dict[str, object]", _summary(root / ".medmcp")["fingerprint"])
+    write_nifti(root / "sub-03" / "anat" / "sub-03_T1w.nii.gz")
+    with pytest.raises(StaleIndexError, match="held 2 files when it was indexed and holds 3"):
+        summarize_dataset(root)
+
+
+def test_fingerprint_of_v030_is_compared_on_its_name_hash(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A v0.3.0 index (a name hash, no digest) still sees a renamed file."""
+    monkeypatch.setenv("MEDMCP_COHORT_AUTO_REINDEX_MAX_FILES", "0")
+    root = _bids(tmp_path / "bids")
+    index_dataset(root)
+    summary_path = root / ".medmcp" / "dataset_summary.json"
+    summary = _summary(root / ".medmcp")
+    fingerprint = cast("dict[str, object]", summary["fingerprint"])
+    summary["fingerprint"] = {
+        key: value for key, value in fingerprint.items() if key not in ("version", "digest")
+    }
+    summary_path.write_text(json.dumps(summary), encoding="utf-8")
     assert not summarize_dataset(root).get("notice")
+    scan = next((root / "sub-01" / "anat").glob("*.nii.gz"))
+    scan.rename(scan.with_name("sub-01_run-2_T1w.nii.gz"))
+    with pytest.raises(StaleIndexError, match="renamed or moved"):
+        summarize_dataset(root)
 
 
 def test_folder_too_large_to_check_is_said_not_taken_as_current(
@@ -243,3 +271,18 @@ def test_confirmed_manifest_from_a_gone_index_is_refused(tmp_path: Path) -> None
     with pytest.raises(StaleIndexError, match=r"confirmed selection .* no longer there"):
         check_manifest_index([confirmed], what="plan_batch")
     assert check_manifest_index([tmp_path / "other.csv", None], what="plan_batch") == ""
+
+
+def test_ingest_table_reads_a_select_series_manifest(tmp_path: Path) -> None:
+    """A manifest has its own subject_id column, one row per series: it ingests."""
+    from medmcp_cohort.tools.ingest import ingest_table
+
+    root = _bids(tmp_path / "bids")
+    index_dataset(root)
+    manifest = Path(select_series(root, {"sequence": ["T1"]})["selection_path"])
+    cohort = ingest_table(manifest, output_dir=tmp_path / "work")
+    assert cohort["n_subjects"] == 2
+    from medmcp_cohort.engine.anndata_io import load_anndata
+
+    adata = load_anndata(cohort["anndata_path"])
+    assert sorted(adata.obs["subject_id"].astype(str)) == ["sub-01", "sub-02"]
