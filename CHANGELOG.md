@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- `select_series` `session_index` takes `"first"` / `"last"` (e.g. `["first", "last"]`): each subject's own first and last session, ordered by date when every session has one, else by session label; `session_order` says which and how many subjects have one session only. Before, only session numbers worked, and the assistant guessed which number was each subject's last session.
+
 ### Changed
 
 - `review_selection` rules v6: a T1 role without a contrast state (`"T1"`) skips contrast-enhanced series when the session has another (`unenhanced_for_plain_role`); a session with only an enhanced one is `needs_decision`; other roles are unchanged. Before, `T1W` and `T1WKS` tied as "differ only in contrast certainty" and every such session needed a decision.
