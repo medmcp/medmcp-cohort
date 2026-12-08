@@ -219,7 +219,10 @@ review_selection(manifest_path="<selection_path>", roles=["T1", "T1+contrast", "
 - Select broadly (the sequences of all roles, no `contrast` criterion): the
   roles narrow per session. `roles` use the `require_in_session` notation;
   `@plane` narrows one role (`"T2@sagittal"`). A bare `T1` next to
-  `T1+contrast` means the unenhanced T1 (`T1-contrast`). Alternatives fill
+  `T1+contrast` means the unenhanced T1 (`T1-contrast`). An MR role without
+  a contrast state (`"T1"`) does not take a contrast-enhanced series when the
+  session has another; when it has only one, the row asks (write
+  `"T1+contrast"` if the pipeline wants it). Alternatives fill
   one role: `"T2|STIR"`, `"T2 or STIR"` or `["T2", "STIR"]` picks one series per
   session among both by the same rules; the role is then called `T2|STIR`
   (use that name in overrides and when assigning pipeline inputs).

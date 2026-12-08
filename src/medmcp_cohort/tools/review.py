@@ -361,7 +361,10 @@ def review_selection(
         roles: The pipeline's inputs, e.g. ``["T1", "T1+contrast", "FLAIR"]``
             (``+contrast`` / ``-contrast`` after the sequence, ``@plane`` for one
             plane, e.g. ``"T2@sagittal"``). A bare ``T1`` next to
-            ``T1+contrast`` means the unenhanced T1. Alternatives fill one
+            ``T1+contrast`` means the unenhanced T1. An MR role without a
+            contrast state (``"T1"``) skips contrast-enhanced series when the
+            session has another one; a session with only an enhanced one is
+            ``needs_decision``. Alternatives fill one
             role: ``"T2|STIR"``, ``"T2 or STIR"`` or ``["T2", "STIR"]`` picks
             one series per session among both sequences; the role is then
             called ``T2|STIR``.

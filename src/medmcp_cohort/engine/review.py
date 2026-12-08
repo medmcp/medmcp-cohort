@@ -68,7 +68,7 @@ from medmcp_cohort.engine.session_copies import (
 from medmcp_cohort.engine.written import record_written
 
 #: Bump when a rule's meaning changes; recorded in every review and confirmation.
-RULE_VERSION: Final = "5"
+RULE_VERSION: Final = "6"
 
 #: The MedMCP core's confirmation-record format (medmcp#179, ``docs/rollout.md``):
 #: a record carrying ``CONFIRMATION_MARKER: CONFIRMATION_VERSION`` with
@@ -95,6 +95,12 @@ def confirmed_role_labels(record: Mapping[str, Any]) -> list[str]:
 
 #: Rules that always run, in this order: they decide only where nothing is lost.
 AUTO_RULES: Final[dict[str, str]] = {
+    "unenhanced_for_plain_role": (
+        "MR: a role without a contrast state ('T1', not 'T1+contrast') does not take a "
+        "contrast-enhanced series when the session has one that is not (unenhanced or of "
+        "unknown contrast); when only contrast-enhanced series are left the row is "
+        "needs_decision"
+    ),
     "drop_localizers_derived": (
         "drop localizers and masks; drop derived or reformatted series when an original "
         "exists (when every candidate is derived the row is only_derived)"
@@ -186,6 +192,8 @@ def rule_text(name: str) -> str:
 
 #: The rules every review applies, in order (preferences only when passed).
 DEFAULT_RULE_ORDER: Final[tuple[str, ...]] = (*AUTO_RULES, *STOP_RULES)
+#: Rules that run even when one candidate is left.
+_SINGLE_CANDIDATE_RULES: Final = frozenset({"unenhanced_for_plain_role", "drop_localizers_derived"})
 
 Status = Literal["ok", "only_derived", "needs_decision", "multiple_stations", "missing"]
 STATUSES: Final[tuple[Status, ...]] = (
@@ -1000,6 +1008,49 @@ class _RuleContext:
     planes: list[str]
     kernel: str = ""
     rank: RankTable | None = None
+    #: The role is an MR role that names no contrast state (``"T1"``).
+    plain_mr: bool = False
+    #: The role's label, for the sentence of ``unenhanced_for_plain_role``.
+    role_label: str = ""
+
+
+def _plain_mr(role: ReviewRole) -> bool:
+    """An MR role without a contrast state: a bare weighting name means the native scan.
+
+    CT is left out: "CT" says nothing about the phase, and contrast-enhanced CT is
+    the usual scan.
+    """
+    return role.contrast is None and "CT" not in role.sequences
+
+
+def _unenhanced_rule(
+    rule: str, candidates: list[_Candidate], context: _RuleContext
+) -> _RuleOutcome:
+    """Drop contrast-enhanced series for an MR role that names no contrast state."""
+    if not context.plain_mr:
+        return _RuleOutcome(candidates)
+    enhanced = [c for c in candidates if c.facts["contrast"] == "yes"]
+    if not enhanced:
+        return _RuleOutcome(candidates)
+    rest = [c for c in candidates if c not in enhanced]
+    if rest:
+        return _RuleOutcome(
+            *_narrow(
+                rule,
+                candidates,
+                rest,
+                "not contrast-enhanced",
+                f"contrast-enhanced; the role {context.role_label} names no contrast",
+            )
+        )
+    label = context.role_label
+    return _RuleOutcome(
+        candidates,
+        f"{rule}: only contrast-enhanced series ({_names(enhanced)}) for {label}, which "
+        f"names no contrast: take it, or make the role '{label}+contrast' if the pipeline "
+        "wants the contrast-enhanced scan",
+        stop="needs_decision",
+    )
 
 
 @dataclass
@@ -1045,6 +1096,8 @@ def _kernel_rule(rule: str, candidates: list[_Candidate], context: _RuleContext)
 
 def _apply_rule(rule: str, candidates: list[_Candidate], context: _RuleContext) -> _RuleOutcome:
     """Apply one rule to the candidates; an empty sentence means it had no effect."""
+    if rule == "unenhanced_for_plain_role":
+        return _unenhanced_rule(rule, candidates, context)
     if rule == "drop_localizers_derived":
         localizers = [
             c
@@ -2128,13 +2181,20 @@ def build_review(
                 )
             stopped: Status | None = None
             only_derived = False
-            context = _RuleContext(planes, kernel=role.kernel, rank=rank)
+            context = _RuleContext(
+                planes,
+                kernel=role.kernel,
+                rank=rank,
+                plain_mr=_plain_mr(role),
+                role_label=role.label,
+            )
             coverage_pool: list[_Candidate] = []
             _relate(candidates)
             for rule in DEFAULT_RULE_ORDER:
-                # The exclusion rule runs even on a single candidate: a lone
-                # localizer is no candidate, a lone reformat is flagged.
-                if not remaining or (len(remaining) == 1 and rule != "drop_localizers_derived"):
+                # The exclusion rules run even on a single candidate: a lone
+                # localizer is no candidate, a lone reformat is flagged, a lone
+                # contrast-enhanced series for a plain MR role is a question.
+                if not remaining or (len(remaining) == 1 and rule not in _SINGLE_CANDIDATE_RULES):
                     continue
                 outcome = _apply_rule(rule, remaining, context)
                 remaining = outcome.kept

@@ -364,7 +364,10 @@ criterion of `select_series` restrict to one of them.
 several series per session needs exactly one per input; the core skips a
 session where a role is absent or present twice. `review_selection` applies,
 per subject × session × role, these named rules in order (configurable with
-`prefer`; rules v3): `drop_localizers_derived` (derived kept, flagged
+`prefer`; rules v6): `unenhanced_for_plain_role` (MR: a role without a
+contrast state, `"T1"`, skips contrast-enhanced series when the session has
+another; only enhanced ones left is `needs_decision`; CT roles are exempt) →
+`drop_localizers_derived` (derived kept, flagged
 `only_derived`, when nothing else exists) → `requested_plane` →
 `requested_kernel` (CT: a role such as `"CT@axial soft-tissue"` keeps ST / soft /
 standard / B30-B4x over LG / lung / bone / sharp reconstructions; without a

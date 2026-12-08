@@ -9,6 +9,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- `review_selection` rules v6: an MR role without a contrast state (`"T1"`) skips contrast-enhanced series when the session has another (`unenhanced_for_plain_role`); a session with only an enhanced one is `needs_decision`. Before, `T1W` and `T1WKS` tied as "differ only in contrast certainty" and every such session needed a decision.
 - `transform_table` join: `left_date`/`right_date` match each row to the other table's row with the same key and the nearest (or last before, first after) date within `within_days`, with the matched date and the distance in days. Before, scan dates and visit dates could only be joined on equal values.
 
 ### Fixed
