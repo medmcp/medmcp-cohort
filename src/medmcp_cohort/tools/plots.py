@@ -5,6 +5,8 @@ from __future__ import annotations
 from pathlib import Path
 from typing import Literal, TypedDict
 
+from medmcp_cohort.tools.workspace import check_output_inside
+
 
 class PlotResult(TypedDict):
     """Result of rendering a cohort plot.
@@ -55,6 +57,7 @@ def plot(
     Returns:
         A :class:`PlotResult` with the figure path.
     """
+    check_output_inside(output_dir, "output_dir")
     # Imported here, not at module scope: this pulls in anndata/pandas, and
     # importing it eagerly makes every stack-discovery handshake pay the full cost.
     from medmcp_cohort.engine import load_anndata, render_cohort_plot

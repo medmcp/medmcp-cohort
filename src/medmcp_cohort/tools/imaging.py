@@ -9,6 +9,7 @@ from typing import Literal, TypedDict
 from medmcp_cohort import _outputs
 from medmcp_cohort.engine.derivatives import derivative_source_stem
 from medmcp_cohort.tools import _files
+from medmcp_cohort.tools.workspace import check_output_inside
 
 _MAX_PREVIEW = 5
 #: Lesion masks under MedMCP's file convention (any method: lstai, flames, ...),
@@ -143,6 +144,7 @@ def extract_lesion_volume(
         ValueError: If a session pattern matches nothing, or two masks collide on
             (subject) / (subject, session).
     """
+    check_output_inside(output_dir, "output_dir")
     # Imported here, not at module scope: this pulls in anndata/pandas, and
     # importing it eagerly makes every stack-discovery handshake pay the full cost.
     import pandas as pd

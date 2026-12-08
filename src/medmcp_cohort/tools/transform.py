@@ -7,6 +7,7 @@ from pathlib import Path
 from typing import Any, TypedDict
 
 from medmcp_cohort.tools import _files
+from medmcp_cohort.tools.workspace import check_output_inside
 
 
 class TransformResult(TypedDict):
@@ -162,6 +163,7 @@ def transform_table(
         ValueError: A malformed step (the message names it), an unknown column
             or format, or an output that is not a ``.csv``.
     """
+    check_output_inside(output_path, "output_path")
     from medmcp_cohort.engine.anndata_io import save_table
     from medmcp_cohort.engine.drafts import refuse_draft
     from medmcp_cohort.engine.transform import apply_steps, expand_inputs, read_inputs

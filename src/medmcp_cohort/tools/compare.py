@@ -5,6 +5,8 @@ from __future__ import annotations
 from pathlib import Path
 from typing import Literal, TypedDict
 
+from medmcp_cohort.tools.workspace import check_output_inside
+
 
 class CompareResult(TypedDict):
     """Result of a between-group comparison.
@@ -59,6 +61,7 @@ def compare_groups(
     Returns:
         A :class:`CompareResult`.
     """
+    check_output_inside(output_dir, "output_dir")
     # Imported here, not at module scope: this pulls in anndata/pandas, and
     # importing it eagerly makes every stack-discovery handshake pay the full cost.
     from medmcp_cohort.engine import compare_groups as _compare_groups

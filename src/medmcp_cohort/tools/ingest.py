@@ -6,6 +6,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING, TypedDict, cast
 
 from medmcp_cohort.tools import _files
+from medmcp_cohort.tools.workspace import check_output_inside
 
 if TYPE_CHECKING:
     import pandas as pd
@@ -103,6 +104,7 @@ def ingest_table(
     Returns:
         An :class:`IngestResult` describing the written cohort.
     """
+    check_output_inside(output_dir, "output_dir")
     from medmcp_cohort.engine.drafts import refuse_draft
 
     # A DRAFT review is not a selection or a data table: refuse it with the

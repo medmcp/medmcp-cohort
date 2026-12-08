@@ -14,6 +14,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- Every tool refuses an `output_dir` / `output_path` (and `plan_batch` `output_root`) outside the workspace (`MEDMCP_WORKSPACE`, or the container's workspace mount), before reading anything. Before, the file was written into the container's own filesystem and lost.
 - `merge_biomarkers` writes the cohort when no subject matches (e.g. an `id_pattern` that fits no id) and reports coverage 0 for confirmation. Before, it crashed with "Can't implicitly convert non-string objects to strings".
 
 ## [0.3.0] - 2026-12-09
