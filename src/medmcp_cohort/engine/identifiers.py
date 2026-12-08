@@ -83,10 +83,19 @@ class IdMatch:
     coverage: float = 0.0
 
 
-def _evaluate(name: str, fn: Normalizer, left: list[str], right: list[str]) -> IdMatch:
-    """Score one strategy: match ids whose key is unique on both sides."""
+def _evaluate(
+    name: str,
+    fn: Normalizer,
+    left: list[str],
+    right: list[str],
+    right_fn: Normalizer | None = None,
+) -> IdMatch:
+    """Score one strategy: match ids whose key is unique on both sides.
+
+    *right_fn* keys the right ids when they need another rule than the left.
+    """
     left_key = {raw: fn(raw) for raw in left}
-    right_key = {raw: fn(raw) for raw in right}
+    right_key = {raw: (right_fn or fn)(raw) for raw in right}
     left_counts = Counter(k for k in left_key.values() if k is not None)
     right_counts = Counter(k for k in right_key.values() if k is not None)
     right_by_key = {
@@ -107,6 +116,61 @@ def _evaluate(name: str, fn: Normalizer, left: list[str], right: list[str]) -> I
     ambiguous = any(left_counts[k] > 1 or right_counts[k] > 1 for k in shared)
     coverage = len(mapping) / len(left) if left else 0.0
     return IdMatch(name, mapping, unmatched_left, unmatched_right, ambiguous, coverage)
+
+
+def _pattern_key(pattern: str) -> Normalizer:
+    """The id part a regex extracts, as written (no int normalisation)."""
+    compiled = re.compile(pattern)
+
+    def key(text: str) -> str | None:
+        match = compiled.search(text)
+        if match is None:
+            return None
+        if "subject" in match.groupdict():
+            found = match.group("subject")
+        else:
+            found = match.group(match.lastindex) if match.lastindex else match.group(0)
+        return None if found is None else found.strip() or None
+
+    return key
+
+
+def _raw_key(text: str) -> str | None:
+    return text.strip() or None
+
+
+def _as_integer(fn: Normalizer) -> Normalizer:
+    def key(text: str) -> str | None:
+        found = fn(text)
+        return None if found is None else str(int(found))
+
+    return key
+
+
+def _explicit_match(pattern: str, left: list[str], right: list[str]) -> IdMatch:
+    r"""Match two id sets with a user-supplied regex.
+
+    The regex is applied to each side; a side where it matches no id at all
+    (e.g. clinical ids ``1``, ``2`` against ``patient(\d+)``) is taken as
+    written. When every key on both sides is all digits, the keys are compared as
+    integers (``01`` == ``1``) and the strategy says so; otherwise as strings.
+    """
+    extract = _pattern_key(pattern)
+    fns: list[Normalizer] = []
+    notes: list[str] = []
+    for side, ids in (("left", left), ("right", right)):
+        if ids and all(extract(raw) is None for raw in ids):
+            fns.append(_raw_key)
+            notes.append(f"pattern matched no {side} id; {side} ids as written")
+        else:
+            fns.append(extract)
+    keys = [k for fn, ids in zip(fns, (left, right), strict=True) for k in map(fn, ids)]
+    present = [k for k in keys if k is not None]
+    if present and all(k.isdigit() for k in present):
+        fns = [_as_integer(fn) for fn in fns]
+        notes.append("ids compared as integers")
+    name = "explicit" + (f" ({'; '.join(notes)})" if notes else "")
+    return _evaluate(name, fns[0], left, right, right_fn=fns[1])
 
 
 def pattern_normalizer(pattern: str) -> Normalizer:
@@ -195,7 +259,7 @@ def resolve_id_mapping(
     right = [str(x) for x in right_ids]
 
     if normalizer is None and pattern is not None:
-        normalizer = pattern_normalizer(pattern)
+        return _explicit_match(pattern, left, right)
     if normalizer is not None:
         return _evaluate("explicit", normalizer, left, right)
 

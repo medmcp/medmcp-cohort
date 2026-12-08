@@ -103,3 +103,27 @@ def test_pattern_that_matches_nothing_is_reported_not_a_crash(tmp_path: Path) ->
     assert result["coverage"] == 0.0
     assert result["needs_confirmation"]
     assert Path(result["anndata_path"]).is_file()
+
+
+def test_pattern_with_zero_padded_ids_matches_integer_cohort_ids(tmp_path: Path) -> None:
+    r"""``patient(\d+)`` on patient01..patient30 matches cohort ids 1..30 as integers.
+
+    The shape of open_ms_data: patient_info.csv has patient_id 1, 2, ...; a
+    lesion-volume table has the folder names patient01, patient02, ...
+    """
+    cohort = ingest_table(_clinical_csv(tmp_path), tmp_path / "w", index_col="subject_id")
+    volumes = tmp_path / "lesion_volumes.csv"
+    pd.DataFrame(
+        {"subject": [f"patient{i:02d}" for i in range(1, 31)], "lesion_ml": np.arange(30.0)}
+    ).to_csv(volumes, index=False)
+    result = merge_biomarkers(
+        Path(cohort["anndata_path"]),
+        volumes,
+        "subject",
+        tmp_path / "w",
+        id_pattern=r"patient(\d+)",
+    )
+    assert result["n_matched"] == 30
+    assert result["coverage"] == 1.0
+    assert "ids compared as integers" in result["id_strategy"]
+    assert result["sample_mapping"]["1"] == "patient01"
