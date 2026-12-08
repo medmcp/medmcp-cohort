@@ -48,8 +48,9 @@ _ENGINE_MODULES: Final = (
 FINGERPRINT_BUDGET_S: Final = 10.0
 #: File systems round modification times; differences below this are equal.
 _MTIME_TOLERANCE_S: Final = 1e-3
-#: Version of the fingerprint layout; an index recorded with another one is
-#: rebuilt once instead of being compared field by field.
+#: Version of the fingerprint layout. Version 1 (no ``version`` key) has no
+#: digest; such an index is compared on its count, newest time and, where it has
+#: one, the hash of the file names (``names``, v0.3.0).
 FINGERPRINT_VERSION: Final = 2
 #: The digest is a sum of per-file hashes modulo this, so the walk order is irrelevant.
 _DIGEST_MODULUS: Final = 1 << 64
@@ -110,15 +111,18 @@ def folder_fingerprint(
         budget_s: Give up after this many seconds and return None.
 
     Returns:
-        ``{"version", "n_files", "newest_mtime", "digest"}``, or None when the
-        folder is missing or the budget ran out. ``digest`` sums a hash of
-        (relative path, size, modification time in ns) over the files.
+        ``{"version", "n_files", "newest_mtime", "digest", "names"}``, or None
+        when the folder is missing or the budget ran out. ``digest`` sums a hash
+        of (relative path, size, modification time in ns) over the files;
+        ``names`` hashes their relative paths (kept to compare indexes v0.3.0
+        recorded).
     """
     if not root.is_dir():
         return None
     start = time.monotonic()
     skipped = None if skip is None else os.path.realpath(skip)
     n_files, newest, digest = 0, 0.0, 0
+    names: list[str] = []
     base = str(root)
     stack = [base]
     while stack:
@@ -145,6 +149,7 @@ def folder_fingerprint(
                     n_files += 1
                     newest = max(newest, stat.st_mtime)
                     digest = (digest + _file_hash(base, entry.path, stat)) % _DIGEST_MODULUS
+                    names.append(os.path.relpath(entry.path, base))
         except OSError:
             continue
     return {
@@ -152,7 +157,14 @@ def folder_fingerprint(
         "n_files": n_files,
         "newest_mtime": newest,
         "digest": f"{digest:016x}",
+        "names": _names_hash(names),
     }
+
+
+def _names_hash(names: list[str]) -> str:
+    """The hash of the sorted relative file names, as v0.3.0 recorded it."""
+    text = "\n".join(sorted(names)).encode("utf-8", "surrogateescape")
+    return hashlib.sha256(text).hexdigest()[:16]
 
 
 def _file_hash(base: str, path: str, stat: os.stat_result) -> int:
@@ -227,12 +239,6 @@ def index_status(index_csv: Path, summary_name: str, schema_version: int) -> Ind
     dataset_dir = Path(str(summary.get("dataset_dir", "")))
     if not recorded or not str(summary.get("dataset_dir", "")) or not dataset_dir.is_dir():
         return IndexStatus(CURRENT)
-    if recorded.get("version") != FINGERPRINT_VERSION:
-        return IndexStatus(
-            STALE,
-            "its folder fingerprint was recorded by an older version of this stack, which "
-            "could not see files rewritten with an older time; it is rebuilt once",
-        )
     key = (str(index_csv.resolve()), summary_path.stat().st_mtime_ns)
     unchecked = _NOT_CHECKED_RECENTLY.get(key)
     if unchecked is not None and time.monotonic() - unchecked[0] < _NOT_CHECKED_REUSE_S:
@@ -253,10 +259,16 @@ def index_status(index_csv: Path, summary_name: str, schema_version: int) -> Ind
         )
     if float(current["newest_mtime"]) > float(recorded.get("newest_mtime", 0)) + _MTIME_TOLERANCE_S:
         return IndexStatus(STALE, "files in the folder changed after it was indexed")
-    if current["digest"] != recorded.get("digest"):
-        return IndexStatus(
-            STALE,
-            "files in the folder were renamed, resized or rewritten (also with an older "
-            "modification time) after it was indexed",
-        )
+    # An index recorded before the digest (fingerprint version 1) is compared on
+    # count, newest time and its name hash if it has one; the next index_dataset
+    # adds the digest.
+    if recorded.get("version") == FINGERPRINT_VERSION:
+        if current["digest"] != recorded.get("digest"):
+            return IndexStatus(
+                STALE,
+                "files in the folder were renamed, resized or rewritten (also with an older "
+                "modification time) after it was indexed",
+            )
+    elif recorded.get("names", current["names"]) != current["names"]:
+        return IndexStatus(STALE, "files in the folder were renamed or moved after it was indexed")
     return IndexStatus(CURRENT)

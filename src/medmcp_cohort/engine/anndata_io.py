@@ -180,7 +180,8 @@ def dataframe_to_anndata(
         df: The clinical/biomarker table. One row per patient (or patient-visit).
         index_col: Optional column to use as the observation index (subject id).
             If omitted, the existing DataFrame index is used and named
-            ``subject_id`` if unnamed.
+            ``subject_id`` if unnamed (``row`` when the table has its own
+            ``subject_id`` column, e.g. a ``select_series`` manifest).
         session_col: Optional session/timepoint column for **longitudinal** data.
             Requires ``index_col``; observations are keyed by ``"subject|session"``
             and both columns are kept in ``.obs``. The column names are recorded in
@@ -209,7 +210,15 @@ def dataframe_to_anndata(
         frame = frame.set_index(index_col)
     frame.index = frame.index.astype(str)
     if not frame.index.name:
-        frame.index.name = "subject_id"
+        # A table with its own subject_id column (a select_series manifest, one row
+        # per series) keeps it as a column; the row index then gets another name,
+        # since anndata refuses an index named like a column with other values.
+        frame.index.name = "subject_id" if "subject_id" not in frame.columns else "row"
+    if (
+        frame.index.name in frame.columns
+        and not (frame[frame.index.name].astype(str).to_numpy() == frame.index.to_numpy()).all()
+    ):
+        frame.index.name = f"{frame.index.name}_index"
 
     numeric = frame.select_dtypes(include="number")
     x = numeric.to_numpy(dtype=float) if numeric.shape[1] else np.empty((frame.shape[0], 0))
