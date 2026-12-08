@@ -28,7 +28,7 @@ from collections.abc import Callable, Iterable, Mapping
 from dataclasses import dataclass, field
 from glob import glob
 from pathlib import Path
-from typing import Any, Literal, cast
+from typing import Any, Final, Literal, cast
 
 import numpy as np
 import pandas as pd
@@ -306,9 +306,21 @@ def _is_number(value: Any) -> bool:
     return isinstance(value, int | float) and not isinstance(value, bool)
 
 
+def _is_date(value: Any) -> bool:
+    if isinstance(value, pd.Series):
+        return pd.api.types.is_datetime64_any_dtype(value)
+    return isinstance(value, pd.Timestamp)
+
+
 def _compare(op: type[ast.cmpop], left: Any, right: Any) -> Any:
-    """Numbers compare as numbers when either side is a number, else as text; missing → False."""
-    if _is_number(left) or _is_number(right):
+    """Compare two values; missing → False.
+
+    Dates compare as dates when either side is a date (``parse_date``), numbers
+    as numbers when either side is a number, else as text.
+    """
+    if _is_date(left) or _is_date(right):
+        a, b = _dates(left), _dates(right)
+    elif _is_number(left) or _is_number(right):
         a, b = _num(left), _num(right)
     else:
         a, b = _txt(left), _txt(right)
@@ -341,7 +353,8 @@ def _fn_if_else(test: Any, yes: Any, no: Any) -> Any:
         index = t.index
         a = yes if isinstance(yes, pd.Series) else pd.Series([yes] * len(index), index=index)
         b = no if isinstance(no, pd.Series) else pd.Series([no] * len(index), index=index)
-        return a.where(t, b)
+        picked = np.where(t.to_numpy(), a.astype(object).to_numpy(), b.astype(object).to_numpy())
+        return pd.Series(picked, index=index, dtype=object).infer_objects()
     return yes if t else no
 
 
@@ -391,6 +404,7 @@ def parse_expression(text: str, columns: Iterable[str]) -> _Expr:
         return key
 
     source = _BACKTICK.sub(_sub, text)
+    _spelling_hint(source, text)
     try:
         with warnings.catch_warnings():
             # A regex like "frame(\d+)" in a string is an invalid Python escape; keep it as typed.
@@ -398,6 +412,7 @@ def parse_expression(text: str, columns: Iterable[str]) -> _Expr:
             tree = ast.parse(source, mode="eval").body
     except SyntaxError as exc:
         raise ValueError(f"cannot parse the expression {text!r}: {exc.msg}") from None
+    tree = _Literals(set(known)).visit(tree)
     for node in ast.walk(tree):
         if isinstance(node, ast.Name):
             if node.id in names:
@@ -406,9 +421,18 @@ def parse_expression(text: str, columns: Iterable[str]) -> _Expr:
                 continue
             names[node.id] = node.id
         elif isinstance(node, ast.Call):
-            if not isinstance(node.func, ast.Name) or node.func.id not in _FUNCTIONS:
+            if not isinstance(node.func, ast.Name):
                 raise ValueError(
-                    f"only these functions are allowed: {', '.join(sorted(_FUNCTIONS))}"
+                    "functions are called by name, e.g. replace(col, ',', '.'), not as "
+                    "col.replace(...); allowed: " + ", ".join(sorted(_FUNCTIONS))
+                )
+            if node.func.id not in _FUNCTIONS:
+                name = node.func.id
+                instead = _FUNCTION_ALIASES.get(name.lower())
+                raise ValueError(
+                    f"there is no function {name}(); "
+                    + (f"use {instead}. " if instead else "")
+                    + f"Allowed: {', '.join(sorted(_FUNCTIONS))}"
                 )
             if node.keywords:
                 raise ValueError("functions take positional arguments only")
@@ -425,11 +449,15 @@ def parse_expression(text: str, columns: Iterable[str]) -> _Expr:
             | ast.BoolOp
             | ast.boolop,
         ):
+            if isinstance(node, ast.IfExp):
+                raise ValueError("use if_else(test, yes, no) instead of 'yes if test else no'")
             raise ValueError(
                 f"{type(node).__name__} is not allowed in an expression; use + - * /, "
                 "parentheses, numbers, column names and the listed functions"
             )
         if isinstance(node, ast.BinOp) and type(node.op) not in _BINARY:
+            if isinstance(node.op, ast.BitAnd | ast.BitOr):
+                raise ValueError("use and / or instead of & / |")
             raise ValueError("only + - * / are allowed between values")
         if isinstance(node, ast.UnaryOp) and not isinstance(node.op, ast.USub | ast.UAdd | ast.Not):
             raise ValueError("only a leading minus or not is allowed")
@@ -437,7 +465,7 @@ def parse_expression(text: str, columns: Iterable[str]) -> _Expr:
             if len(node.ops) != 1:
                 raise ValueError("compare two values at a time: (a < b) and (b < c)")
             if type(node.ops[0]) not in _COMPARE:
-                raise ValueError("comparisons allowed: == != < <= > >=")
+                raise ValueError(_comparison_hint(node.ops[0]))
     missing = sorted({c for c in names.values() if c not in known})
     if missing:
         raise ValueError(
@@ -447,18 +475,125 @@ def parse_expression(text: str, columns: Iterable[str]) -> _Expr:
     return _Expr(tree=tree, names=names)
 
 
+#: Names agents reach for, and what to write instead.
+_FUNCTION_ALIASES: Final[dict[str, str]] = {
+    "isnull": "is_null(x)",
+    "isna": "is_null(x)",
+    "is_na": "is_null(x)",
+    "notnull": "not is_null(x)",
+    "notna": "not is_null(x)",
+    "not_null": "not is_null(x)",
+    "is_not_null": "not is_null(x)",
+    "if": "if_else(test, yes, no)",
+    "iif": "if_else(test, yes, no)",
+    "ifelse": "if_else(test, yes, no)",
+    "where": "if_else(test, yes, no)",
+    "case": "if_else(test, yes, if_else(test2, yes2, no))",
+    "ifnull": "coalesce(x, fallback)",
+    "nvl": "coalesce(x, fallback)",
+    "fillna": "coalesce(x, fallback)",
+    "int": "number(x) (round(number(x), 0) for whole numbers)",
+    "float": "number(x)",
+    "to_number": "number(x)",
+    "str": "text(x)",
+    "string": "text(x)",
+    "trim": "strip(x)",
+    "substring": "substr(x, start, length)",
+    "regexp_extract": "extract(x, 'regex with one (group)')",
+    "regexp_replace": "replace(x, old, new) (plain text, not a pattern)",
+    "zfill": "lpad(x, width, '0')",
+    "pad": "lpad(x, width, char)",
+    "len": "the length is not available; filter or extract instead",
+    "datediff": "days_between(start, end)",
+    "date_diff": "days_between(start, end)",
+    "to_date": "parse_date(x[, format])",
+    "date": "parse_date(x[, format])",
+    "todate": "parse_date(x[, format])",
+    "dateadd": "add_days(date, n)",
+    "date_add": "add_days(date, n)",
+}
+
+
+class _Literals(ast.NodeTransformer):
+    """Bare null / true / false (any case) as values, unless a column has that name."""
+
+    _VALUES: Final[dict[str, bool | None]] = {
+        "null": None,
+        "none": None,
+        "true": True,
+        "false": False,
+    }
+
+    def __init__(self, columns: set[str]) -> None:
+        self.columns = columns
+
+    def visit_Name(self, node: ast.Name) -> ast.AST:
+        key = node.id.lower()
+        if key in self._VALUES and node.id not in self.columns:
+            return ast.copy_location(ast.Constant(self._VALUES[key]), node)
+        return node
+
+
+#: ``=`` not part of ``== != <= >=``.
+_SINGLE_EQUALS = re.compile(r"(?<![=!<>])=(?!=)")
+_QUOTED = re.compile(r"'[^']*'|\"[^\"]*\"")
+
+
+def _spelling_hint(source: str, text: str) -> None:
+    """Refuse SQL / C spellings with the expression's own spelling of the fix."""
+    bare = _QUOTED.sub("''", source)
+    hints = (
+        (re.compile(r"\bis\s+not\s+null\b", re.I), "use not is_null(x) instead of 'x is not null'"),
+        (re.compile(r"\bis\s+null\b", re.I), "use is_null(x) instead of 'x is null'"),
+        (re.compile(r"<>"), "use != instead of <>"),
+        (re.compile(r"&&"), "use and instead of &&"),
+        (re.compile(r"\|\|"), "use or instead of ||"),
+        (re.compile(r"!(?!=)"), "use not x instead of !x"),
+        (_SINGLE_EQUALS, "use == instead of = to compare"),
+        (re.compile(r"\bcase\s+when\b", re.I), "use if_else(test, yes, no) instead of CASE WHEN"),
+        (re.compile(r"\bif\s*\("), "use if_else(test, yes, no) instead of if(...)"),
+    )
+    for pattern, hint in hints:
+        if pattern.search(bare):
+            raise ValueError(f"cannot read the expression {text!r}: {hint}")
+
+
+def _comparison_hint(op: ast.cmpop) -> str:
+    if isinstance(op, ast.Is | ast.IsNot):
+        return "use is_null(x) or not is_null(x) instead of 'is' / 'is not'"
+    if isinstance(op, ast.In | ast.NotIn):
+        return (
+            "use (x == 'a') or (x == 'b') instead of 'in' in an expression; a filter step "
+            "has op 'in' with a list value"
+        )
+    return "comparisons allowed: == != < <= > >="
+
+
 def _is_called(tree: ast.expr, name: ast.Name) -> bool:
     return any(isinstance(n, ast.Call) and n.func is name for n in ast.walk(tree))
 
 
+#: ``1,5`` or ``0,125`` (a decimal comma); ``1,234`` could be a thousands
+#: separator and stays unread.
+_DECIMAL_COMMA = re.compile(r"^\s*[-+]?(?:0,\d+|\d+,(?:\d{1,2}|\d{4,}))\s*$")
+
+
 def _numeric(series: pd.Series) -> pd.Series:
-    """The series as numbers; what is not a number becomes empty."""
-    return cast("pd.Series", pd.to_numeric(series, errors="coerce"))
+    """The series as numbers (``1,5`` with a decimal comma too); the rest becomes empty."""
+    if pd.api.types.is_numeric_dtype(series) or pd.api.types.is_bool_dtype(series):
+        return cast("pd.Series", pd.to_numeric(series, errors="coerce"))
+    text = series.astype("string")
+    comma = text.str.match(_DECIMAL_COMMA).fillna(False).astype(bool)
+    if bool(comma.any()):
+        text = text.where(~comma, text.str.replace(",", ".", regex=False))
+    return cast("pd.Series", pd.to_numeric(text, errors="coerce"))
 
 
 def _num(value: Any) -> pd.Series | float:
     if isinstance(value, pd.Series):
         return _numeric(value)
+    if isinstance(value, str) and _DECIMAL_COMMA.match(value):
+        value = value.replace(",", ".")
     try:
         return float(value)
     except (TypeError, ValueError):
@@ -487,13 +622,38 @@ def _fn_split(value: Any, sep: Any, index: Any) -> Any:
 
 
 def _fn_extract(value: Any, pattern: Any) -> Any:
+    """The first match of *pattern*: its one (group), or the whole match without one."""
     s, rx = _txt(value), re.compile(str(pattern))
+    if rx.groups == 0:
+        rx = re.compile(f"({rx.pattern})")
     if rx.groups != 1:
-        raise ValueError("extract needs a regular expression with exactly one (group)")
+        raise ValueError(
+            "extract takes a regular expression with at most one (group); make the other "
+            "groups non-capturing: (?:...)"
+        )
     if isinstance(s, pd.Series):
         return s.str.extract(rx, expand=False)
     found = rx.search(s)
     return found.group(1) if found else None
+
+
+def _fn_replace(value: Any, old: Any, new: Any) -> Any:
+    """*value* with every *old* (plain text, not a pattern) replaced by *new*."""
+    s = _txt(value)
+    if isinstance(s, pd.Series):
+        return s.str.replace(str(old), str(new), regex=False)
+    return s.replace(str(old), str(new))
+
+
+def _fn_lpad(value: Any, width: Any, char: Any = " ") -> Any:
+    """*value* padded on the left with *char* to *width* characters (``lpad(7, 2, '0')`` → 07)."""
+    fill = str(char)
+    if len(fill) != 1:
+        raise ValueError("lpad(text, width, char) pads with one character, e.g. '0'")
+    s = _txt(value)
+    if isinstance(s, pd.Series):
+        return s.str.pad(int(width), side="left", fillchar=fill)
+    return s.rjust(int(width), fill)
 
 
 def _fn_minmax(func: str) -> Callable[..., Any]:
@@ -611,6 +771,8 @@ _FUNCTIONS: dict[str, Callable[..., Any]] = {
     "strip": _text_fn("strip"),
     "extract": _fn_extract,
     "concat": _fn_concat,
+    "replace": _fn_replace,
+    "lpad": _fn_lpad,
     "number": _num,
     "text": _txt,
     "if_else": _fn_if_else,
@@ -709,6 +871,9 @@ def condition_mask(frame: pd.DataFrame, cond: Mapping[str, Any]) -> pd.Series:
         raise ValueError(f"operator {op!r} is not one of {', '.join(_OPS)}")
     series = cast("pd.Series", frame[column])
     value = cond.get("value")
+    other_column = cond.get("value_column")
+    if other_column is not None:
+        return _columns_compared(frame, column, op, str(other_column))
     if op == "is_null":
         return series.isna()
     if op == "not_null":
@@ -743,17 +908,81 @@ def condition_mask(frame: pd.DataFrame, cond: Mapping[str, Any]) -> pd.Series:
         "<=": operator.le,
     }
     if base is series and op not in {"==", "!="}:
+        if isinstance(value, str) and value in frame.columns:
+            raise ValueError(
+                f"{value!r} is a column; value is a literal. To compare two columns use "
+                f'"value_column": "{value}" instead of "value"'
+            )
+        when = _all_dates(series)
+        if when is not None and isinstance(value, str):
+            moment = _all_dates(pd.Series([value]))
+            if moment is not None:
+                hit = cmp[op](when, moment.iloc[0])
+                return cast("pd.Series", hit).fillna(False).astype(bool) & when.notna()
         base = _numeric(series)
         try:
             value = float(cast("str | float", value))
         except (TypeError, ValueError):
-            raise ValueError(f"{op} compares numbers; {value!r} is not a number") from None
+            raise ValueError(
+                f"{op} compares numbers or dates; {value!r} is neither (a date like "
+                "'2015-01-31' works on a date column; for another column use value_column)"
+            ) from None
     if base is series:
         result = cmp[op](series.astype("string"), str(value))
     else:
         result = cmp[op](base, value)
     out = cast("pd.Series", result).fillna(False).astype(bool)
     return out & series.notna()
+
+
+def _all_dates(series: pd.Series) -> pd.Series | None:
+    """*series* as dates when every filled value is one, else None."""
+    if pd.api.types.is_datetime64_any_dtype(series):
+        return series
+    if pd.api.types.is_numeric_dtype(series):
+        return None
+    try:
+        dates = parse_dates(series)
+    except ValueError:
+        return None
+    filled = series.notna() & (series.astype("string").str.strip() != "")
+    if not bool(filled.any()) or bool((dates.isna() & filled).any()):
+        return None
+    return dates
+
+
+def _columns_compared(frame: pd.DataFrame, column: str, op: str, other: str) -> pd.Series:
+    """Rows where *column* *op* *other* (dates, numbers, or text for == !=)."""
+    if other not in frame.columns:
+        raise ValueError(
+            f"unknown value_column {other!r}; the table has: "
+            f"{', '.join(map(str, frame.columns[:40]))}"
+        )
+    if op not in {"==", "!=", ">", ">=", "<", "<="}:
+        raise ValueError(f"value_column works with == != > >= < <=, not {op!r}")
+    left, right = cast("pd.Series", frame[column]), cast("pd.Series", frame[other])
+    a, b = _all_dates(left), _all_dates(right)
+    if a is None or b is None:
+        a, b = _numeric(left), _numeric(right)
+        if op not in {"==", "!="} and (
+            bool((a.isna() & left.notna()).any()) or bool((b.isna() & right.notna()).any())
+        ):
+            raise ValueError(
+                f"{op} compares numbers or dates; {column!r} and {other!r} are not both "
+                "numbers or both dates (parse_date them first)"
+            )
+        if op in {"==", "!="} and (bool(a.isna().all()) or bool(b.isna().all())):
+            a, b = left.astype("string"), right.astype("string")
+    ops: dict[str, Callable[[Any, Any], Any]] = {
+        "==": operator.eq,
+        "!=": operator.ne,
+        ">": operator.gt,
+        ">=": operator.ge,
+        "<": operator.lt,
+        "<=": operator.le,
+    }
+    hit = cast("pd.Series", ops[op](a, b)).fillna(False).astype(bool)
+    return hit & left.notna() & right.notna()
 
 
 def conditions_mask(frame: pd.DataFrame, conds: Any) -> pd.Series:
@@ -885,7 +1114,15 @@ def _step_aggregate(frame: pd.DataFrame, step: Mapping[str, Any]) -> tuple[pd.Da
             _need_columns(frame, [str(column)], f"aggregate {name!r}")
             sub = frame.loc[mask, [*by, str(column)]]
             values = sub[str(column)]
-            if func in {"sum", "mean", "median", "min", "max"}:
+            dates = (
+                _all_dates(cast("pd.Series", values))
+                if func in {"min", "max"} and not pd.api.types.is_numeric_dtype(values)
+                else None
+            )
+            if dates is not None:
+                # Earliest / latest date stays a date (not nanoseconds since 1970).
+                values = dates
+            elif func in {"sum", "mean", "median", "min", "max"}:
                 values = pd.to_numeric(values, errors="coerce")
             sub = sub.assign(**{str(column): values})
             series = getattr(sub.groupby(by, dropna=False, sort=True)[str(column)], func)()

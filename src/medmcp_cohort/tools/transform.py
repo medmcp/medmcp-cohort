@@ -89,17 +89,22 @@ def transform_table(
 
     - ``{"op": "filter", "where": [{"column": "gene", "op": "in", "value": ["IDH1", "TP53"]}]}``
       keeps rows meeting every condition (a list: all must hold). Ops: ``== != > >= < <= in not_in
-      between contains is_null not_null``.
+      between contains is_null not_null``. ``value`` is a literal (a date like
+      ``"2015-01-31"`` works on a date column); ``"value_column": "other"``
+      compares two columns (dates as dates).
     - ``{"op": "select", "columns": [...]}``, ``{"op": "drop", "columns": [...]}``,
       ``{"op": "rename", "columns": {"old": "new"}}``.
     - ``{"op": "derive", "column": "EF", "expression": "(LV_ED - LV_ES) / LV_ED"}``
       adds a column: ``+ - * /``, parentheses, numbers, column names (in
       backticks when they hold spaces, dots or dashes: ``\`cases.submitter_id\```),
-      and the functions abs, round, log, sqrt, min, max, coalesce, number, text,
-      lower, upper, strip, substr(col, start, length), split(col, sep, index),
-      extract(col, "regex with one (group)"), concat(a, b, ...); comparisons
-      ``== != < <= > >=``, ``and or not``, ``if_else(test, a, b)`` and
-      ``is_null(col)``, e.g. ``"high_grade": "number(grade) >= 3"`` or
+      ``null``, ``true``, ``false``, and the functions abs, round, log, sqrt,
+      min, max, coalesce, number (reads ``1,5``), text, lower, upper, strip,
+      substr(col, start, length), split(col, sep, index), replace(col, old,
+      new), lpad(col, width, char), extract(col, "regex") (its one (group),
+      or the whole match), concat(a, b, ...); comparisons ``== != < <= > >=``
+      (two dates compare as dates), ``and or not``, ``if_else(test, a, b)``,
+      ``is_null(col)`` / ``not is_null(col)``, e.g. ``"high_grade":
+      "number(grade) >= 3"`` or
       ``if_else(number(frame) == number(ED), "ED", "ES")``; for dates
       ``parse_date(col[, "%Y%m%d"])``, ``days_between(start, end)``,
       ``add_days(date, n)`` and ``year(date)``, e.g. follow-up in years:
