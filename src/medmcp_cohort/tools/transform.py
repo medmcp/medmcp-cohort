@@ -4,11 +4,14 @@ from __future__ import annotations
 
 import json
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any, cast
 
 from medmcp_cohort.tools import _files
 from medmcp_cohort.tools.notice import NoticeField, announce
 from medmcp_cohort.tools.workspace import check_output_inside, data_folder_warning
+
+if TYPE_CHECKING:
+    import pandas as pd
 
 
 class TransformResult(NoticeField):
@@ -132,10 +135,13 @@ def transform_table(
       before). Rows with no match within the window stay, empty, and are
       counted (``"how": "inner"`` drops them). Number columns (weeks, days
       since baseline) are matched as numbers (``<right_date>_offset``, in
-      their unit); ``date_format`` reads e.g.
-      ``%d.%m.%Y``. To exclude rows with an event within N days before a date
-      (e.g. steroids within 30 days before the scan): join with
-      ``"direction": "before", "within_days": 30``, then ``filter``
+      their unit). ``dd.mm.yyyy`` dates are read day-first; a slashed column
+      whose order no value decides (``01/02/2020``) needs ``date_format``
+      (e.g. ``%d/%m/%Y``). A joined column named like one already in the
+      table gets ``_joined`` (``_joined_2`` ...). To exclude rows with an
+      event within N days before a date (e.g. steroids within 30 days
+      before the scan): join with ``"direction": "before", "within_days":
+      30``, then ``filter``
       ``<right_date>_days`` ``is_null``.
     - ``{"op": "concat", "tables": [...]}`` appends more tables;
       ``{"op": "sort", "by": [...]}``; ``{"op": "distinct", "columns": [...]}``.
@@ -202,7 +208,8 @@ def transform_table(
     run.inputs[:0] = [{**r, "role": "input"} for r in records]
     run.warnings[:0] = read_warnings
     out = save_table(run.frame, out)
-    empty = [str(c) for c in run.frame.columns if bool(run.frame[c].isna().all())]
+    blank = cast("pd.Series", run.frame.isna().all())
+    empty = [str(c) for c, none in blank.items() if bool(none)]
     if empty and len(run.frame):
         run.warnings.append(
             f"{len(empty)} column(s) are empty in every row: {', '.join(empty[:10])}"
