@@ -21,6 +21,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- `transform_table` join: a joined column whose suffixed name is already taken (e.g. a second join by `Patient`) is numbered (`Patient_joined_2`). Before, the table got two columns of one name and the step after the join failed with "The truth value of a Series is ambiguous".
+- `transform_table` dates (date joins, `parse_date`, `days_between`, `add_days`, `year`): a `dd.mm.yyyy` column is read day-first for every value, a column whose numbers decide the order is read in that order, and an undecidable slashed column (`01/02/2020`) asks for `date_format`. Before, pandas guessed the order from the first value, so `06.05.2012` became 5 June and every day above 12 was dropped (8 of 16 therapy starts in the rehearsal).
+- `transform_table` join with `on` naming a column the other table lacks suggests `left_on` / `right_on`. Before, it only listed the other table's columns.
 - An index whose folder is too large to check in 10 s is reported as not checked: the query, review and table tools say so in `notice` and offer the `index_dataset` call. Before, it was taken as current without a check.
 - The index fingerprint also records a digest of every file's relative path, size and modification time, so a file renamed, resized or rewritten with an older time (`cp -p`, a restore from backup) makes the index stale; an index recorded with the older fingerprint is still compared on its file count and newest time, and gets the digest at its next `index_dataset`. Before, only added or removed files and newer times were seen.
 - `ingest_table` reads a table with its own `subject_id` column and several rows per subject, such as a `select_series` manifest; the row index is then named `row`. Before, it failed with "DataFrame.index.name ('subject_id') is also used by a column whose values are different".

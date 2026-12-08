@@ -34,7 +34,7 @@ import numpy as np
 import pandas as pd
 
 from medmcp_cohort.engine.anndata_io import read_table
-from medmcp_cohort.engine.date_match import match_by_date
+from medmcp_cohort.engine.date_match import match_by_date, parse_dates, unique_name
 
 FORMATS = ("auto", "csv", "tsv", "excel", "json", "jsonl", "key_value", "commented_tsv")
 _KEY_VALUE_SUFFIXES = {".cfg", ".conf", ".ini", ".properties"}
@@ -552,12 +552,14 @@ def _fn_round(value: Any, digits: Any = 0) -> Any:
 
 def _dates(value: Any, fmt: Any = None) -> Any:
     """Dates from text, numbers or dates; anything unreadable becomes empty (NaT)."""
-    kwargs: dict[str, Any] = {"errors": "coerce"}
-    if fmt is not None:
-        kwargs["format"] = str(fmt)
+    fmt_text = None if fmt is None else str(fmt)
     if isinstance(value, pd.Series):
-        return pd.to_datetime(value, **kwargs)
-    return pd.to_datetime(pd.Series([value]), **kwargs).iloc[0]
+        if pd.api.types.is_datetime64_any_dtype(value):
+            return value
+        return parse_dates(value, fmt_text)
+    if isinstance(value, pd.Timestamp):
+        return value
+    return parse_dates(pd.Series([value]), fmt_text).iloc[0]
 
 
 def _fn_parse_date(value: Any, fmt: Any = None) -> Any:
@@ -956,8 +958,21 @@ def _step_join(
     right_on = _as_list(step.get("right_on") or on, "join.right_on/on")
     if len(left_on) != len(right_on):
         raise ValueError("join: left_on and right_on need the same number of columns")
-    _need_columns(frame, left_on, "join (this table)")
-    _need_columns(other, right_on, "join (other table)")
+    for table_frame, names, side in (
+        (frame, left_on, "this table"),
+        (other, right_on, "other table"),
+    ):
+        try:
+            _need_columns(table_frame, names, f"join ({side})")
+        except ValueError as exc:
+            if on is None or step.get("left_on") or step.get("right_on"):
+                raise
+            raise ValueError(
+                f"{exc}. 'on' needs the same key column name in both tables. When the key "
+                "is named differently, give left_on (this table's column) and right_on (the "
+                "joined table's column) instead of on, e.g. "
+                "{'left_on': 'subject', 'right_on': 'Patient'}."
+            ) from exc
     how_text = str(step.get("how", "left"))
     hows: dict[str, Literal["left", "inner", "outer", "right"]] = {
         "left": "left",
@@ -1022,15 +1037,22 @@ def _step_join(
             '("first", "last", or {"new_column": {"func": ..., "column": ...}}).'
         )
     suffix = str(step.get("suffix", "_joined"))
-    merged = left_view.merge(right_view, on=keys, how=how, suffixes=("", suffix), indicator=True)
+    # Right columns named like left ones get the suffix, numbered when an earlier
+    # join already used it ("Patient_joined_2"): duplicate names break later steps.
+    taken = set(map(str, left_view.columns))
+    clash = {
+        c: unique_name(f"{c}{suffix}", taken)
+        for c in map(str, other.columns)
+        if c in taken and c not in keys
+    }
+    right_view = right_view.rename(columns=clash)
+    merged = left_view.merge(right_view, on=keys, how=how, indicator=True)
     unmatched = int((merged["_merge"] == "left_only").sum())
     if unmatched and how in {"left", "outer"}:
         notes.append(f"{unmatched} row(s) of this table found no match in the joined table")
     merged = merged.drop(columns=[*keys, "_merge"])
     if left_on == right_on:
-        merged = merged.drop(
-            columns=[f"{c}{suffix}" for c in right_on if f"{c}{suffix}" in merged.columns]
-        )
+        merged = merged.drop(columns=[clash[c] for c in right_on if c in clash])
     return merged, notes, records
 
 

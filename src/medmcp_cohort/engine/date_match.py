@@ -16,6 +16,7 @@ its own unit.
 
 from __future__ import annotations
 
+import re
 from collections.abc import Sequence
 from dataclasses import dataclass, field
 from typing import Literal, cast
@@ -57,6 +58,60 @@ def _looks_like_yyyymmdd(values: pd.Series) -> bool:
     return bool(whole.between(18000101, 22001231).all())
 
 
+_DAY_MONTH_YEAR = re.compile(r"^(\d{1,2})([./-])(\d{1,2})\2(\d{4})(?:[ T].*)?$")
+
+
+def parse_dates(text: pd.Series, date_format: str | None = None) -> pd.Series:
+    """Dates from text; unreadable values become NaT.
+
+    Without *date_format*, ``dd.mm.yyyy`` / ``mm/dd/yyyy`` style columns are read
+    with one order for the whole column (pandas would guess it from the first
+    value and drop or swap the rest): day first when a first number is above 12
+    or the separator is a dot, month first when a second number is above 12.
+
+    Raises:
+        ValueError: The order cannot be told (only ``/`` or ``-`` and every
+            number at most 12), or the column mixes both orders: the message asks
+            for ``date_format``.
+    """
+    kwargs: dict[str, str] = {"errors": "coerce"}
+    values = text.astype("string").str.strip()
+    if date_format:
+        kwargs["format"] = date_format
+    else:
+        filled = values.dropna()
+        filled = filled[filled != ""]
+        parts = filled.str.extract(_DAY_MONTH_YEAR)
+        if len(filled) and bool(parts[0].notna().all()):
+            first = parts[0].astype(int)
+            second = parts[2].astype(int)
+            separators = set(map(str, parts[1]))
+            day_first = bool((first > 12).any())
+            month_first = bool((second > 12).any())
+            if day_first and month_first:
+                raise ValueError(
+                    "the dates mix day-first and month-first values (e.g. "
+                    f"{filled.iloc[int((first > 12).to_numpy().argmax())]!r} and "
+                    f"{filled.iloc[int((second > 12).to_numpy().argmax())]!r}); give "
+                    "date_format, e.g. '%d.%m.%Y'"
+                )
+            if not (day_first or month_first):
+                if separators != {"."}:
+                    raise ValueError(
+                        f"dates like {filled.iloc[0]!r} can be day-first or month-first; "
+                        "give date_format, e.g. '%d/%m/%Y' or '%m/%d/%Y'"
+                    )
+                day_first = True
+            day, month = (first, second) if day_first else (second, first)
+            iso = (
+                parts[3] + "-" + month.astype(str).str.zfill(2) + "-" + day.astype(str).str.zfill(2)
+            )
+            values = values.copy()
+            values.loc[filled.index] = iso
+            kwargs["format"] = "%Y-%m-%d"
+    return pd.to_datetime(values, **kwargs).astype("datetime64[ns]")  # pyright: ignore[reportCallIssue, reportArgumentType]
+
+
 def time_axis(
     series: pd.Series, *, axis: str = "auto", date_format: str | None = None
 ) -> tuple[pd.Series, str]:
@@ -90,11 +145,7 @@ def time_axis(
         return _numbers(series).astype("float64"), "number"
     if pd.api.types.is_datetime64_any_dtype(series):
         return pd.to_datetime(series), "date"
-    kwargs: dict[str, str] = {"errors": "coerce"}
-    if date_format:
-        kwargs["format"] = date_format
-    text = series.astype("string").str.strip()
-    return pd.to_datetime(text, **kwargs).astype("datetime64[ns]"), "date"  # pyright: ignore[reportCallIssue, reportArgumentType]
+    return parse_dates(series, date_format), "date"
 
 
 def _distance(later: pd.Series, earlier: pd.Series, axis: str) -> pd.Series:
@@ -111,6 +162,16 @@ def _keys(frame: pd.DataFrame, columns: Sequence[str]) -> pd.DataFrame:
         {f"__k{i}": frame[c].astype("string").str.strip() for i, c in enumerate(columns)},
         index=frame.index,
     )
+
+
+def unique_name(name: str, taken: set[str]) -> str:
+    """*name*, or *name* with ``_2``, ``_3`` ... when taken; the result is added to *taken*."""
+    candidate, number = name, 1
+    while candidate in taken:
+        number += 1
+        candidate = f"{name}_{number}"
+    taken.add(candidate)
+    return candidate
 
 
 def match_by_date(
@@ -257,7 +318,8 @@ def match_by_date(
     other = right.reset_index(drop=True).copy()
     other.columns = [str(c) for c in other.columns]
     left_cols = set(map(str, left.columns))
-    rename = {c: f"{c}{suffix}" for c in other.columns if c in left_cols}
+    taken = set(left_cols)
+    rename = {c: unique_name(f"{c}{suffix}", taken) for c in other.columns if c in left_cols}
     # The key columns are already on the left when they have the same names.
     drop = [c for c, lc in zip(right_on, left_on, strict=True) if c == lc]
     other = other.drop(columns=[c for c in drop if c != right_date])
