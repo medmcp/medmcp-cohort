@@ -1423,9 +1423,14 @@ def check_dataset(
     sessions missing a sequence most others have; missing sidecars or images,
     empty folders; missing instances, mixed orientations or irregular spacing
     inside a series; duplicate series; NIfTI headers contradicting their
-    sidecar; and, after ``identify_body_regions``, series whose header says one
-    body region while the image clearly shows another. Nothing is changed or
-    chosen; unknown values are not findings.
+    sidecar; masks whose grid (shape, spacing, orientation, origin) matches no
+    image of their session; and, after ``identify_body_regions``, series whose
+    header says one body region while the image clearly shows another. Nothing
+    is changed or chosen; unknown values are not findings.
+
+    It reads headers and metadata, not voxel content. Whether a mask or
+    segmentation fits its image (shifted content, overlap, right structure) is
+    checked by ``qc_segmentation`` of the medmcp-tptbox stack.
 
     Run ``index_dataset`` first. Offer this check to the user; on large
     datasets run it only when they agree.

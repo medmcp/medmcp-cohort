@@ -563,6 +563,33 @@ def test_nifti_header_vs_sidecar_and_affines(tmp_path: Path) -> None:
     assert "5.0 mm apart" in affines.iloc[0]["what"]
 
 
+def test_mask_on_another_grid_than_its_image(tmp_path: Path) -> None:
+    """A mask whose origin, shape or spacing matches no image of its session is a warning.
+
+    Masks on the image grid pass, even beside a second image on another grid.
+    """
+    root = tmp_path / "case"
+    root.mkdir()
+
+    def save(name: str, shape: tuple[int, ...], zooms: tuple[float, ...], shift: float) -> None:
+        affine = np.diag([*zooms, 1.0])
+        affine[:3, 3] = [shift, 0.0, 0.0]
+        data = np.zeros(shape, dtype=np.uint8)
+        nib.save(nib.Nifti1Image(data, affine), str(root / name))
+
+    save("FLAIR.nii.gz", (20, 20, 20), (1.0, 1.0, 1.0), 0.0)
+    save("T1.nii.gz", (10, 10, 10), (2.0, 2.0, 2.0), 0.0)
+    save("mask_ok.nii.gz", (20, 20, 20), (1.0, 1.0, 1.0), 0.0)
+    save("mask_t1.nii.gz", (10, 10, 10), (2.0, 2.0, 2.0), 0.0)
+    save("mask_origin.nii.gz", (20, 20, 20), (1.0, 1.0, 1.0), 30.0)
+    save("mask_shape.nii.gz", (20, 20, 18), (1.0, 1.0, 1.0), 0.0)
+    findings = _check(root, tmp_path)
+    hit = _of(findings, "mask_grid_mismatch")
+    assert sorted(hit["series"]) == ["mask_origin.nii.gz", "mask_shape.nii.gz"]
+    assert set(hit["severity"]) == {"warning"}
+    assert all(hit["action"])
+
+
 def test_unknown_values_are_not_findings(tmp_path: Path) -> None:
     """NIfTI files without any metadata produce no discrepancy at all."""
     root = tmp_path / "raw"
