@@ -44,7 +44,6 @@ EXPECTED: dict[str, tuple[Effect, bool]] = {
     "extract_lesion_volume": ("writes_new", True),
     "merge_biomarkers": ("writes_new", True),
     "transform_table": ("writes_new", True),
-    "ms_disability_events": ("writes_new", True),
 }
 
 # A plain identifier, as the core accepts it in requires_user_reply.

@@ -1,9 +1,9 @@
 """Match rows of two tables by key and by the nearest date within a window.
 
-The engine of ``transform_table``'s date join and of the baseline visit in
-``ms_disability_events``: for every row of this table (e.g. a scan), the row of
-the other table (e.g. a clinical visit) with the same key whose date is nearest,
-the last one before, or the first one after, within ``within`` days. Built on
+The engine of ``transform_table``'s date join: for every row of this table (e.g.
+a scan), the row of the other table (e.g. a clinical visit) with the same key
+whose date is nearest, the last one before, or the first one after, within
+``within`` days. Built on
 :func:`pandas.merge_asof`; ``nearest`` runs it backward and forward and keeps the
 closer side, so a tie (as far before as after) goes to the earlier date by an
 explicit rule rather than by pandas internals.

@@ -4,9 +4,7 @@ description: >
   Assemble a clinical cohort from tabular data (clinical scores, demographics):
   ingest it, merge, join, combine or pivot tables and compute new columns
   (transform_table: ratios, per-patient counts, days between dates, pairing two
-  time points, matching clinical visits to scan dates), derive per-subject EDSS
-  follow-up, time to an EDSS milestone, confirmed disability accrual and PIRA/RAW
-  (ms_disability_events), merge imaging biomarkers (e.g. lesion volumes from masks), select
+  time points, matching clinical visits to scan dates), merge imaging biomarkers (e.g. lesion volumes from masks), select
   patients by inclusion/exclusion criteria, plan a batch roll-out, and export the
   cohort as a CSV (and its imaging folders). Selecting and assembling only: every
   test, model, Table 1 or figure is a medmcp-stats tool on the exported CSV.
@@ -33,7 +31,6 @@ those calls just fail, and a tool call is recorded and replayable.
 | To filter a cohort (sex, age, …) | `define_cohort`, not pandas or `awk` |
 | To merge, join, combine, reshape or pivot tables, or compute a new column, before a merge or a test: many per-file tables (one `.cfg`/CSV/MAF per patient), long → wide (volumes per label or per time point → one row per case), a ratio or difference of two columns (e.g. an ejection fraction from two volumes), days between dates, any/count per patient (e.g. mutations per patient), a join of two tables | `transform_table`, not a script (see below). This includes the volume tables tptbox `label_statistics_cohort` writes. |
 | To match clinical visits, ratings or treatments to scan dates (nearest visit within N days, last before, first after), or to exclude scans with an event shortly before them (e.g. steroids within 30 days) | `transform_table` join with `left_date`/`right_date` (see "Longitudinal outcomes") |
-| Time to an EDSS milestone (e.g. EDSS 6.0), time to confirmed disability accrual / PIRA / RAW, baseline EDSS, visits and gaps per subject from a long EDSS table | `ms_disability_events` (`cda=True` for CDA/PIRA/RAW), then medmcp-stats `survival_analysis` |
 | To find or loop a per-subject imaging file across many subjects | `plan_batch`, not `find` or a bash loop; flagged as ambiguous across timepoint folders → re-run with `session="<timepoint>"`, do not switch to bash |
 | Any test, model, Table 1 or figure on the cohort | `export_cohort` without `scans_dir`, then the medmcp-stats tool on its `clinical_path` |
 | A sub-cohort copied into a folder | `export_cohort` with `scans_dir` |
@@ -162,7 +159,7 @@ expressions.
 
 ## Longitudinal outcomes (baseline scan → events → survival)
 
-For "does baseline lesion volume predict reaching EDSS 6.0, adjusted for age,
+For "does a baseline imaging measure predict an outcome event, adjusted for age,
 sex, …": one row per subject with the baseline scan, its covariates and the
 time to the event, then `survival_analysis`. Each step is a tool call:
 
@@ -178,30 +175,14 @@ time to the event, then `survival_analysis`. Each step is a tool call:
    nearest date (`"direction": "nearest", "within_days": 90`, or `before` for
    "last value before the scan"). Say how many found no match within the window
    (it is in the step notes) and the largest distance; ask before widening it.
-4. **Events**: `ms_disability_events` with the visits table, the baseline
-   table from step 1 (`baseline_path`, `baseline_date_column`) and the milestone
-   (`milestone_edss`, e.g. 6.0). Put the study's rules into
-   `min_followup_visits` (e.g. 2), `max_gap_days` (730 for "a visit at least
-   every two years") and `min_followup_days` (182 for six months); nobody is
-   dropped, `eligible` and `excluded_reason` say who fails which rule. The event
-   is the first visit at or above the milestone, not confirmed at a later
-   visit; say so.
-   For confirmed disability accrual (CDA), PIRA and RAW pass `cda=True` and the
-   relapses table (`relapses_path`, `relapse_date_column`): the R package msprog
-   computes them (roving baseline by default, `cda_baseline="fixed"` as an
-   option; confirmation `confirmation_days`, default 182; a visit from
-   `relapse_window_before_days` (30) before to `relapse_window_after_days` (90)
-   after a relapse onset is relapse-associated). Put the study's numbers in
-   these arguments, and "two EDSS visits six months apart" in
-   `min_visits_apart_days=182`. Report `cda_type` "undefined" (confirmation
-   visit near a relapse) as its own count; do not fold it into RAW or PIRA
-   without asking. Hand off `cda_time_days`/`cda_event` or
-   `pira_time_days`/`pira_event`.
+4. **Events**: a table with one row per subject, a time and an event flag.
+   Disease-specific event definitions come from the domain stack that provides
+   them, not from this stack; a plain "days from baseline to a dated event" is
+   a `derive` with `days_between` after a date `join`.
 5. **Join** the covariates (steps 1–3) onto the events table by subject with
-   `transform_table`, and lesion volumes with a plain `join`.
-6. **Hand off**: medmcp-stats `survival_analysis` with `duration="time_days"`
-   (or `time_years`, with `time_unit`), `event="event"`, `where=["eligible == 1"]`
-   and the covariates. Report the eligible n and events from step 4.
+   `transform_table`, and imaging measures with a plain `join`.
+6. **Hand off**: medmcp-stats `survival_analysis` with the time and event
+   columns and the covariates. Report n and events.
 
 Show the user the counts of every step (rows matched, unmatched, excluded and
 why) before the analysis; never subject identifiers or dates.
