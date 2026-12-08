@@ -133,6 +133,46 @@ def test_roles_that_overlap_or_do_not_exist_are_refused(roles: list[str]) -> Non
 # --------------------------------------------------------------------------- #
 
 
+def test_plain_mr_role_does_not_take_a_contrast_enhanced_series() -> None:
+    """A bare 'T1' takes the native T1 over a contrast-enhanced one, without a question."""
+    review = review_of(
+        [
+            series(number=1, description="T1W", contrast="unknown"),
+            series(number=2, description="T1WKS", contrast="yes"),
+            series(number=3, description="FLAIR", sequence="FLAIR"),
+        ],
+        ["T1", "FLAIR"],
+    )
+    row = only_row(review, "T1")
+    assert row.status == "ok"
+    assert row.chosen["description"] == "T1W"
+    assert "unenhanced_for_plain_role" in row.reason
+    assert "contrast-enhanced" in row.reason
+
+
+def test_plain_mr_role_with_only_enhanced_series_asks() -> None:
+    """Only a contrast-enhanced T1 for a bare 'T1' is a question, not a silent pick."""
+    review = review_of([series(description="T1 KM", contrast="yes")], ["T1"])
+    row = only_row(review)
+    assert row.status == "needs_decision"
+    assert row.chosen is None
+    assert "T1+contrast" in row.reason
+
+
+def test_contrast_roles_and_ct_keep_their_candidates() -> None:
+    """'T1+contrast' still takes the enhanced T1; a bare 'CT' still takes a contrast CT."""
+    rows = [
+        series(number=1, description="T1", contrast="no"),
+        series(number=2, description="T1 KM", contrast="yes"),
+    ]
+    review = review_of(rows, ["T1+contrast"])
+    assert only_row(review).chosen["description"] == "T1 KM"
+    ct = review_of(
+        [series(description="venous", modality="CT", sequence="CT", contrast="yes")], ["CT"]
+    )
+    assert only_row(ct).status == "ok"
+
+
 def test_derived_and_localizers_are_dropped_first() -> None:
     """Derived and localizers are dropped first."""
     review = review_of(
@@ -522,7 +562,7 @@ def test_review_writes_csv_html_and_record(tmp_path: Path) -> None:
     assert "DRAFT - NOT CONFIRMED" in page
     assert record["draft"] is True and record["confirmed"] is False
     assert record["manifest"]["sha256"] == hashlib.sha256(manifest.read_bytes()).hexdigest()
-    assert record["rule_order"][0] == "drop_localizers_derived"
+    assert record["rule_order"][:2] == ["unenhanced_for_plain_role", "drop_localizers_derived"]
     counts = review.counts()
     assert counts == {
         "ok": 7,
