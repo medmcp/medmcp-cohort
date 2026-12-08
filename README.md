@@ -62,7 +62,6 @@ survival, imputation, plots — is a tool of
 | `extract_lesion_volume` | Voxel-spacing-aware lesion volume (mL) + lesion count from NIfTI masks; longitudinal via `session_pattern`. Without `mask_glob` it finds the masks MedMCP's segmentation stacks write beside each FLAIR (`*_label-lesion_desc-<method>_mask.nii.gz`, or the older `*_seg-lst` / `*_seg-flames` names). |
 | `merge_biomarkers` | Join a biomarker table onto the cohort by auto-resolved subject (and session) id; reports coverage + unmatched ids. |
 | `transform_table` | Read one table or a glob of many (CSV/TSV/Excel, JSON, JSON Lines, `Key: value` files such as `Info.cfg`, `#`-commented TSV such as a GDC MAF, each optionally `.gz`) and reshape it with named steps: filter, select/drop/rename, derive (arithmetic and string functions over columns, no free code), pivot long → wide, aggregate per group (count/sum/mean/any …, optionally over rows meeting a condition), join (also by key and nearest date within N days: matched date, distance in days, unmatched rows counted), concat, sort, distinct → one CSV + `<name>.transform.json` (inputs with SHA-256, every step, rows before/after). Use it instead of a script; it computes no statistics. |
-| `ms_disability_events` | From a long EDSS visits table and one baseline date per subject (e.g. the baseline MRI): baseline EDSS (visit nearest the baseline within a window), visit count, follow-up span, largest gap between visits, first visit at or above an EDSS milestone (e.g. 6.0) or censoring at the last visit, eligibility flags (follow-up visits, largest gap, follow-up length, two visits N days apart); with `cda=True`, first confirmed disability accrual, first PIRA and first RAW (roving or fixed baseline, confirmation window, relapse windows) from the R package msprog run with Rscript in the image → one row per subject with times and events for medmcp-stats `survival_analysis`. |
 | `plan_batch` | Plan a per-subject (and session) pipeline roll-out over the cohort: id-resolve each subject to its imaging folder, glob each input role (not matching masks or registered images MedMCP tools wrote beside the scans unless the glob names `desc-`), write a reviewable `<cohort>_batch_plan.csv`, flag missing or ambiguous rows. |
 
 `qc_report`, `summarize_cohort`, `regress`, `survival` and `impute` moved to
@@ -608,8 +607,6 @@ scripts.
 | AnnData | the cohort file every cohort tool reads and writes | [scverse/anndata](https://github.com/scverse/anndata), package dependency | BSD-3-Clause |
 | pingouin | validation scripts (partial correlation) | [raphaelvallat/pingouin](https://github.com/raphaelvallat/pingouin), package dependency | GPL-3.0 |
 | pydicom | `index_dataset`, `check_dataset` | [pydicom](https://github.com/pydicom/pydicom), package dependency | MIT |
-| msprog 1.0.1 (R) | `ms_disability_events` (`cda=True`) | [CRAN msprog](https://cran.r-project.org/package=msprog), installed in the image, run with Rscript | MIT |
-| R (`r-base-core`) | runs msprog as a separate program | Ubuntu archive, installed in the image | GPL-2 \| GPL-3 |
 | nibabel | `index_dataset`, `extract_lesion_volume` | [nipy/nibabel](https://github.com/nipy/nibabel), package dependency | MIT |
 
 ### Citation
@@ -621,10 +618,6 @@ Results produced with these methods should cite the underlying work, not this pa
   [doi:10.1056/AIoa2400640](https://doi.org/10.1056/AIoa2400640)
 - **AnnData** — Virshup I, et al. anndata: Access and store annotated data matrices.
   *J Open Source Softw* (2024). [doi:10.21105/joss.04371](https://doi.org/10.21105/joss.04371)
-- **msprog** — Montobbio N, Bovis F, Hofer L, et al. A community-validated tool for
-  clinical outcome calculation in multiple sclerosis: Consensus development and
-  scenario-specific recommendations. *Mult Scler J* (2026).
-  [doi:10.1177/13524585261478492](https://doi.org/10.1177/13524585261478492)
 - **pingouin** — Vallat R. Pingouin: statistics in Python. *J Open Source Softw* (2018).
   [doi:10.21105/joss.01026](https://doi.org/10.21105/joss.01026)
 
@@ -739,5 +732,3 @@ This project follows the [all-contributors](https://allcontributors.org) specifi
 GPL because it builds on [pingouin](https://pingouin-stats.org) (GPL-3.0) for
 correlations. The stack runs as its own process and talks to the MedMCP core
 only over MCP, so the licence covers this stack, not the core or other stacks.
-The image also carries R and the MIT-licensed R package msprog, run as a separate
-program; see [NOTICE](NOTICE).

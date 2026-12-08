@@ -31,27 +31,8 @@ LABEL org.opencontainers.image.version="${STACK_VERSION}" \
 
 WORKDIR /app
 
-# R and the MIT-licensed R package msprog (Montobbio et al.), for the confirmed
-# disability accrual and PIRA/RAW events of ms_disability_events. R runs as a
-# separate program (Rscript); see NOTICE. Ubuntu's r-base-core and its r-cran
-# packages (both architectures, no compiler needed); msprog itself is pure R,
-# pinned by version and SHA-256 (CRAN moves the current tarball to Archive/ once
-# a newer version appears, so both places are tried).
-ARG MSPROG_VERSION=1.0.1
-ARG MSPROG_SHA256=df7b2dcfbea91406289587eaa0378e991e179d50747c27dbf82f4aabcb71454f
-RUN apt-get update \
-    && apt-get install -y --no-install-recommends r-base-core r-cran-dplyr r-cran-rlang curl ca-certificates \
-    && rm -rf /var/lib/apt/lists/* \
-    && cd /tmp \
-    && ( curl -fsSL -o msprog.tar.gz "https://cran.r-project.org/src/contrib/msprog_${MSPROG_VERSION}.tar.gz" \
-         || curl -fsSL -o msprog.tar.gz "https://cran.r-project.org/src/contrib/Archive/msprog/msprog_${MSPROG_VERSION}.tar.gz" ) \
-    && echo "${MSPROG_SHA256}  msprog.tar.gz" | sha256sum -c - \
-    && R CMD INSTALL --no-docs --no-html msprog.tar.gz \
-    && rm msprog.tar.gz \
-    && Rscript -e 'library(msprog); v <- as.character(packageVersion("msprog")); cat("msprog", v, "\n"); stopifnot(v == Sys.getenv("MSPROG_VERSION"))'
-
 # Frozen install from the committed lock (build-time network; runtime offline).
-COPY pyproject.toml uv.lock README.md LICENSE NOTICE ./
+COPY pyproject.toml uv.lock README.md LICENSE ./
 COPY src ./src
 RUN --mount=type=cache,target=/root/.cache/uv \
     uv sync --frozen --no-dev --extra pixels

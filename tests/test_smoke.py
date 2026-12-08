@@ -23,7 +23,6 @@ EXPECTED_TOOLS = {
     "extract_lesion_volume",
     "merge_biomarkers",
     "transform_table",
-    "ms_disability_events",
 }
 
 
