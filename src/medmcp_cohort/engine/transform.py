@@ -935,17 +935,26 @@ def condition_mask(frame: pd.DataFrame, cond: Mapping[str, Any]) -> pd.Series:
     return out & series.notna()
 
 
+#: A value that may be a date: digits with - . / separators (2015-01-31, 31.01.2015).
+_DATE_LIKE = re.compile(r"^\s*\d{1,4}[-./]\d{1,2}[-./]\d{1,4}(?:[ T][\d:.]+)?\s*$")
+
+
 def _all_dates(series: pd.Series) -> pd.Series | None:
     """*series* as dates when every filled value is one, else None."""
     if pd.api.types.is_datetime64_any_dtype(series):
         return series
     if pd.api.types.is_numeric_dtype(series):
         return None
+    filled = series.notna() & (series.astype("string").str.strip() != "")
+    looks = cast("pd.Series", series[filled]).astype("string").str.match(_DATE_LIKE)
+    if not bool(filled.any()) or not bool(looks.fillna(False).all()):
+        return None
     try:
-        dates = parse_dates(series)
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore", UserWarning)
+            dates = parse_dates(series)
     except ValueError:
         return None
-    filled = series.notna() & (series.astype("string").str.strip() != "")
     if not bool(filled.any()) or bool((dates.isna() & filled).any()):
         return None
     return dates

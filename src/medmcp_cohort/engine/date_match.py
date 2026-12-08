@@ -17,6 +17,7 @@ its own unit.
 from __future__ import annotations
 
 import re
+import warnings
 from collections.abc import Sequence
 from dataclasses import dataclass, field
 from typing import Literal, cast
@@ -109,7 +110,10 @@ def parse_dates(text: pd.Series, date_format: str | None = None) -> pd.Series:
             values = values.copy()
             values.loc[filled.index] = iso
             kwargs["format"] = "%Y-%m-%d"
-    return pd.to_datetime(values, **kwargs).astype("datetime64[ns]")  # pyright: ignore[reportCallIssue, reportArgumentType]
+    with warnings.catch_warnings():
+        # Other text is read value by value (pandas warns about that); unreadable → NaT.
+        warnings.simplefilter("ignore", UserWarning)
+        return pd.to_datetime(values, **kwargs).astype("datetime64[ns]")  # pyright: ignore[reportCallIssue, reportArgumentType]
 
 
 def time_axis(
