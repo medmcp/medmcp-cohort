@@ -133,7 +133,7 @@ def test_roles_that_overlap_or_do_not_exist_are_refused(roles: list[str]) -> Non
 # --------------------------------------------------------------------------- #
 
 
-def test_plain_mr_role_does_not_take_a_contrast_enhanced_series() -> None:
+def test_plain_t1_role_does_not_take_a_contrast_enhanced_series() -> None:
     """A bare 'T1' takes the native T1 over a contrast-enhanced one, without a question."""
     review = review_of(
         [
@@ -150,13 +150,45 @@ def test_plain_mr_role_does_not_take_a_contrast_enhanced_series() -> None:
     assert "contrast-enhanced" in row.reason
 
 
-def test_plain_mr_role_with_only_enhanced_series_asks() -> None:
+def test_plain_t1_role_with_only_enhanced_series_asks() -> None:
     """Only a contrast-enhanced T1 for a bare 'T1' is a question, not a silent pick."""
     review = review_of([series(description="T1 KM", contrast="yes")], ["T1"])
     row = only_row(review)
     assert row.status == "needs_decision"
     assert row.chosen is None
     assert "T1+contrast" in row.reason
+
+
+def test_plain_flair_role_ignores_an_inherited_contrast_flag() -> None:
+    """A FLAIR whose header carries the study's contrast agent stays a FLAIR candidate.
+
+    A processed FLAIR (derived) with ContrastBolusAgent from the study is still
+    only_derived, as in rules v5, not a question about contrast.
+    """
+    review = review_of(
+        [
+            series(number=1, description="T1", contrast="no"),
+            series(
+                number=2,
+                description="t2_Flair_axial: Processed",
+                sequence="FLAIR",
+                contrast="yes",
+                is_derived=True,
+            ),
+        ],
+        ["T1", "FLAIR"],
+    )
+    row = only_row(review, "FLAIR")
+    assert row.status == "only_derived"
+    assert "unenhanced_for_plain_role" not in row.reason
+    t2 = review_of(
+        [
+            series(number=1, description="T2", sequence="T2", contrast="no"),
+            series(number=2, description="T2 post", sequence="T2", contrast="yes"),
+        ],
+        ["T2"],
+    )
+    assert "unenhanced_for_plain_role" not in only_row(t2).reason
 
 
 def test_contrast_roles_and_ct_keep_their_candidates() -> None:
