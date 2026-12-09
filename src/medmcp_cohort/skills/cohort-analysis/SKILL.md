@@ -187,6 +187,17 @@ time to the event, then `survival_analysis`. Each step is a tool call:
 Show the user the counts of every step (rows matched, unmatched, excluded and
 why) before the analysis; never subject identifiers or dates.
 
+## Imaging batch and table work in one workflow
+
+When a workflow needs a long imaging batch (e.g. a lesion or segmentation batch
+tool from an imaging stack over every confirmed session) *and* table work
+(ingest, joins, derived columns, covariates), **start the long batch job first,
+then build the tables while it runs**. The table steps do not depend on the
+batch output until the final merge; do not wait for the batch before starting
+them, and do not build every table before starting the batch. Merge the batch's
+results (`extract_lesion_volume` or the stack's own table, then
+`merge_biomarkers` or a `transform_table` join) once it has finished.
+
 ## Rolling a pipeline over a whole cohort (batch)
 
 When the user wants the *same* per-subject pipeline applied to **many** subjects
@@ -269,9 +280,11 @@ and **escalate the rest to the user**.
 
 ## Gotchas
 
-- **Workspace confinement**: outputs go to `results/medmcp/cohort/` in the
-  workspace, or to the `output_dir` the user named. Never write elsewhere, and
-  never into a dataset folder.
+- **Where results go**: leave `output_dir` / `output_path` out; the tools then
+  write to `results/medmcp/cohort/` in the workspace. Give one only for a folder
+  the user named. Never write into a data folder (next to the source tables,
+  inside an indexed dataset or a fixture folder): a derived CSV there is later
+  taken for source data. Every output path must lie inside the workspace.
 - **Pass `tell_the_user` on**: say every line of a result's `tell_the_user` first.
 - **No statistics here.** Do not compute summaries, tests or models with bash or
   python on the `.h5ad` or the CSV; export and use the medmcp-stats tool, which
