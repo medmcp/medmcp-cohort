@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.4.0] - 2026-12-09
+
 ### Added
 
 - `transform_table` expressions take `contains(text, part)`: whether the text holds `part` (plain text, case-sensitive; empty values give false), e.g. `if_else(contains(dx, 'SP'), 1, 0)`; `includes`, `instr`, `like` and `str_contains` are refused with `contains`. Before, an expression had no substring test and failed with "there is no function contains()".
