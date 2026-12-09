@@ -101,7 +101,10 @@ def transform_table(
       min, max, coalesce, number (reads ``1,5``), text, lower, upper, strip,
       substr(col, start, length), split(col, sep, index), replace(col, old,
       new), lpad(col, width, char), extract(col, "regex") (its one (group),
-      or the whole match), concat(a, b, ...); comparisons ``== != < <= > >=``
+      or the whole match), concat(a, b, ...), contains(col, "text") (true when
+      the text holds it: plain text, case-sensitive; ``contains(lower(col),
+      "abc")`` ignores case, ``not is_null(extract(col, "regex"))`` tests a
+      pattern); comparisons ``== != < <= > >=``
       (two dates compare as dates), ``and or not``, ``if_else(test, a, b)``,
       ``is_null(col)`` / ``not is_null(col)``, e.g. ``"high_grade":
       "number(grade) >= 3"`` or
