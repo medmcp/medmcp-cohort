@@ -31,7 +31,7 @@ def _tables(tmp_path: Path) -> tuple[Path, Path]:
 
 
 def test_as_of_join_after_earlier_joins_then_is_null(tmp_path: Path) -> None:
-    """The rehearsal call: a 'before' join with left_on/right_on, then is_null on it."""
+    """A 'before' join with left_on/right_on, then is_null on it."""
     events, therapy = _tables(tmp_path)
     result = transform_table(
         [str(events)],
