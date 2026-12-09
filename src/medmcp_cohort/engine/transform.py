@@ -600,11 +600,23 @@ def _num(value: Any) -> pd.Series | float:
         return math.nan
 
 
+def _text_of(value: Any) -> str:
+    """One value as text; a whole number stored as a float reads ``7``, not ``7.0``."""
+    if isinstance(value, float) and value.is_integer():
+        return str(int(value))
+    return str(value)
+
+
 def _txt(value: Any) -> pd.Series | str:
     if isinstance(value, pd.Series):
         series: pd.Series = value
-        return series.where(series.isna(), series.astype(str))
-    return "" if value is None else str(value)
+        # object dtype: on a nullable numeric column, where() would cast the text back.
+        return pd.Series(
+            [None if pd.isna(v) else _text_of(v) for v in series.tolist()],
+            index=series.index,
+            dtype=object,
+        )
+    return "" if value is None else _text_of(value)
 
 
 def _fn_substr(value: Any, start: Any, length: Any = None) -> Any:

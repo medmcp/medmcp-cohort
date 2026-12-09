@@ -52,6 +52,13 @@ def test_replace_lpad_and_extract_without_group(frame: pd.DataFrame) -> None:
         _derive(frame, "lpad(Patient, 3, '00')")
 
 
+def test_text_of_a_number_column_pads(frame: pd.DataFrame) -> None:
+    """text() of a number() column is text: whole numbers read 7, not 7.0, and lpad works."""
+    padded = _derive(frame, "concat('MS', lpad(text(number(extract(Patient, '\\d+'))), 3, '0'))")
+    assert padded.tolist()[:2] == ["MS007", "MS012"]
+    assert _derive(pd.DataFrame({"v": [1.5, None]}), "text(v)").tolist()[0] == "1.5"
+
+
 def test_decimal_comma_numbers(frame: pd.DataFrame) -> None:
     """number('1,5') is 1.5; '1,234' (maybe thousands) stays unread."""
     assert _derive(frame, "number(EDSS) >= 6").tolist() == [False, True, False]

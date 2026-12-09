@@ -24,6 +24,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- `transform_table`: `text()` of a column made with `number()` is text, and whole numbers read `7`, not `7.0`. Before, `lpad(text(...))` on it failed with a pandas error.
 - `transform_table` aggregate `min` / `max` of a date column gives the earliest / latest date. Before, text dates gave empty values and parsed dates nanoseconds since 1970.
 - `transform_table` join: a joined column whose suffixed name is already taken (e.g. a second join by `Patient`) is numbered (`Patient_joined_2`). Before, the table got two columns of one name and the step after the join failed with "The truth value of a Series is ambiguous".
 - `transform_table` dates (date joins, `parse_date`, `days_between`, `add_days`, `year`): a `dd.mm.yyyy` column is read day-first for every value, a column whose numbers decide the order is read in that order, and an undecidable slashed column (`01/02/2020`) asks for `date_format`. Before, pandas guessed the order from the first value, so `06.05.2012` became 5 June and every day above 12 was dropped (8 of 16 therapy starts in the rehearsal).
