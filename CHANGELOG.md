@@ -53,6 +53,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   tools wrote beside the scans (they made `*FLAIR*` ambiguous) unless it names
   `desc-`.
 
+### Fixed
+
+- Output names: a source whose name ends in `_` or `-` (dcm2niix's `3000534_.nii.gz`) no longer gives a doubled separator (`3000534__desc-…`); `_outputs.py` from medmcp-template.
+
+
 ## [0.2.0] - 2026-12-01
 
 ### Changed
