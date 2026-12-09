@@ -4,13 +4,14 @@ from __future__ import annotations
 
 import json
 from pathlib import Path
-from typing import Any, TypedDict
+from typing import Any
 
 from medmcp_cohort.tools import _files
-from medmcp_cohort.tools.workspace import check_output_inside
+from medmcp_cohort.tools.notice import NoticeField, announce
+from medmcp_cohort.tools.workspace import check_output_inside, data_folder_warning
 
 
-class TransformResult(TypedDict):
+class TransformResult(NoticeField):
     """Result of a table transform.
 
     Attributes:
@@ -231,7 +232,7 @@ def transform_table(
         extra={"TransformLog": str(log_path.resolve())},
     )
     columns = [str(c) for c in run.frame.columns]
-    return TransformResult(
+    reply = TransformResult(
         output_path=str(out),
         log_path=str(log_path.resolve()),
         sidecar_path=sidecar,
@@ -260,3 +261,10 @@ def transform_table(
             "switch to a script."
         ),
     )
+    announce(
+        reply,
+        data_folder_warning(
+            out.parent if output_path is not None else None, [str(r["path"]) for r in records]
+        ),
+    )
+    return reply

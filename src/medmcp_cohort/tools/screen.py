@@ -4,16 +4,19 @@ from __future__ import annotations
 
 import math
 from pathlib import Path
-from typing import Literal, TypedDict
+from typing import Literal
 
-from medmcp_cohort.tools.workspace import check_output_inside
+from medmcp_cohort.tools import _files
+from medmcp_cohort.tools.notice import NoticeField, announce
+from medmcp_cohort.tools.workspace import check_output_inside, data_folder_warning
 
 
-class ScreenResult(TypedDict):
+class ScreenResult(NoticeField):
     """Result of a multi-variable correlation screen.
 
     Attributes:
         results_path: Absolute path to the results CSV.
+        sidecar_path: Its ``.json`` sidecar (the cohort, the settings).
         outcome: The outcome screened against.
         method: Correlation method used.
         n_tested: Number of variables tested.
@@ -23,6 +26,7 @@ class ScreenResult(TypedDict):
     """
 
     results_path: str
+    sidecar_path: str | None
     outcome: str
     method: str
     n_tested: int
@@ -33,12 +37,12 @@ class ScreenResult(TypedDict):
 
 def correlate_many(
     anndata_path: Path,
-    output_dir: Path,
     outcome: str,
     variables: list[str],
     method: Literal["pearson", "spearman", "kendall"] = "spearman",
     covariates: list[str] | None = None,
     alpha: float = 0.05,
+    output_dir: Path | None = None,
 ) -> ScreenResult:
     """Correlate many variables against one outcome, corrected for multiple testing.
 
@@ -48,13 +52,14 @@ def correlate_many(
 
     Args:
         anndata_path: Absolute path to the cohort ``.h5ad``.
-        output_dir: Workspace directory for the results CSV. Writing outside it is
-            not permitted.
         outcome: The variable every candidate is correlated against.
         variables: Candidate variables to screen.
         method: ``"spearman"`` (default), ``"pearson"``, or ``"kendall"``.
         covariates: Optional variables to partial out of every correlation.
         alpha: FDR level for the ``significant`` flag.
+        output_dir: Optional; leave it out. Folder for ``screen_<outcome>.csv``, by default
+            ``results/medmcp/cohort/`` in the workspace. A folder given is used as
+            it is.
 
     Returns:
         A :class:`ScreenResult` sorted by raw p-value.
@@ -73,7 +78,19 @@ def correlate_many(
         covariates=tuple(covariates) if covariates else None,
         alpha=alpha,
     )
-    dest = save_table(table, Path(output_dir) / f"screen_{outcome}.csv")
+    dest = save_table(table, _files.output_path(f"screen_{outcome}", ".csv", output_dir=output_dir))
+    sidecar = _files.sidecar(
+        dest,
+        tool="correlate_many",
+        sources=[anndata_path],
+        parameters={
+            "outcome": outcome,
+            "variables": variables,
+            "method": method,
+            "covariates": covariates,
+            "alpha": alpha,
+        },
+    )
 
     records: list[dict[str, object]] = []
     for record in table.to_dict("records"):
@@ -83,8 +100,9 @@ def correlate_many(
         }
         records.append(clean)
     n_significant = int(table["significant"].sum())
-    return ScreenResult(
+    reply = ScreenResult(
         results_path=str(dest),
+        sidecar_path=sidecar,
         outcome=outcome,
         method=method,
         n_tested=int(table.shape[0]),
@@ -101,3 +119,5 @@ def correlate_many(
             "adjusted (partial) correlation / regression."
         ),
     )
+    announce(reply, data_folder_warning(output_dir, [anndata_path]))
+    return reply

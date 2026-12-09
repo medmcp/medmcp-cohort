@@ -44,7 +44,7 @@ def test_extract_longitudinal_produces_one_row_per_session(tmp_path: Path) -> No
             )
     result = extract_lesion_volume(
         tmp_path / "masks",
-        tmp_path / "out",
+        output_dir=tmp_path / "out",
         mask_glob="*LesionSeg.nii.gz",
         session_pattern=r"study(?P<session>\d+)",
     )
@@ -77,7 +77,7 @@ def test_longitudinal_merge_bridges_subject_and_session_conventions(tmp_path: Pa
             )
     volumes = extract_lesion_volume(
         tmp_path / "masks",
-        tmp_path / "w",
+        output_dir=tmp_path / "w",
         mask_glob="*LesionSeg.nii.gz",
         session_pattern=r"study(?P<session>\d+)",
     )

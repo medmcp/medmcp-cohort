@@ -113,3 +113,50 @@ def test_workspace_mount_is_the_one_bind_mount(tmp_path: Path) -> None:
     assert detect_workspace_mount(info) == workspace
     info.write_text("\n".join(rows[:3]) + "\n", encoding="utf-8")
     assert detect_workspace_mount(info) is None
+
+
+def test_explicit_output_in_a_data_folder_is_written_with_a_warning(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Next to the input, or inside an indexed dataset: written as asked, and said."""
+    workspace = tmp_path / "ws"
+    data = workspace / "data"
+    data.mkdir(parents=True)
+    table = data / "base.csv"
+    table.write_text("id,age\n1,40\n2,50\n", encoding="utf-8")
+    monkeypatch.setenv("MEDMCP_WORKSPACE", str(workspace))
+
+    beside = transform_table([str(table)], output_path=data / "derived.csv")
+    assert (data / "derived.csv").is_file()
+    assert "written into a data folder (next to the input base.csv)" in str(beside.get("notice"))
+    assert "data folder" in beside["_render"]
+
+    dataset = workspace / "bids"
+    (dataset / ".medmcp").mkdir(parents=True)
+    (dataset / ".medmcp" / "series_index.csv").write_text("subject_id\n", encoding="utf-8")
+    inside = ingest_table(table, output_dir=dataset / "derivatives")
+    assert Path(inside["anndata_path"]).parent == dataset / "derivatives"
+    assert "inside the indexed dataset" in str(inside.get("notice"))
+
+    cohort = ingest_table(table)
+    assert not cohort.get("notice")
+    filtered = define_cohort(Path(cohort["anndata_path"]), filters=[])
+    assert Path(filtered["anndata_path"]).parent == workspace / "results" / "medmcp" / "cohort"
+    assert not filtered.get("notice")
+    elsewhere = define_cohort(
+        Path(cohort["anndata_path"]), filters=[], output_dir=workspace / "mine"
+    )
+    assert not elsewhere.get("notice")
+
+
+def test_data_folder_warning_rules(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Input folders count, the stack's own .medmcp folders and other folders do not."""
+    from medmcp_cohort.tools.workspace import data_folder_warning
+
+    monkeypatch.setenv("MEDMCP_WORKSPACE", str(tmp_path))
+    masks = tmp_path / "masks"
+    (masks / "sub-1").mkdir(parents=True)
+    assert "inside the input folder" in data_folder_warning(masks / "sub-1", [masks])
+    assert data_folder_warning(masks / ".medmcp", [masks]) == ""
+    assert data_folder_warning(tmp_path / "results", [masks]) == ""
+    assert data_folder_warning(None, [masks]) == ""

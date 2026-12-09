@@ -6,7 +6,8 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Literal, NotRequired, TypedDict, cast
 
 from medmcp_cohort.tools import _files
-from medmcp_cohort.tools.workspace import check_output_inside
+from medmcp_cohort.tools.notice import NoticeField, announce
+from medmcp_cohort.tools.workspace import check_output_inside, data_folder_warning
 
 if TYPE_CHECKING:
     import pandas as pd
@@ -63,7 +64,7 @@ class FlowStepCounts(TypedDict):
     shown: bool
 
 
-class FlowDiagramResult(TypedDict):
+class FlowDiagramResult(NoticeField):
     """The flow diagram and its counts.
 
     Attributes:
@@ -241,7 +242,7 @@ def flow_diagram(
         f"from {len(files)} source file(s)."
     )
     sources_text = "; ".join(f"{tag[path]} {path}" for path in files)
-    return FlowDiagramResult(
+    reply = FlowDiagramResult(
         summary=sentence,
         units=list(flow.units),
         steps=steps,
@@ -269,3 +270,10 @@ def flow_diagram(
             "steps to show), then continue with the analysis."
         ),
     )
+    announce(
+        reply,
+        data_folder_warning(
+            output_dir, [str(source.get("path")) for source in sources if source.get("path")]
+        ),
+    )
+    return reply

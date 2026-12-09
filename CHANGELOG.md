@@ -14,6 +14,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Changed
 
 - The `cohort-analysis` skill says to start a long imaging batch first and build the tables while it runs. Before, it did not say.
+- `compare_groups`, `correlate_many` and `plot` (script-only) take `output_dir` as an optional keyword after the required arguments, default `<workspace>/results/medmcp/cohort/`, and write a `.json` sidecar like the other tools. Before, it was the second, required argument.
+- Every table tool says in `notice` when an explicitly given output folder is a data folder (the input's folder, inside an input folder, or inside a dataset with a `.medmcp` index) and writes there as asked. Before, nothing was said.
 - `review_selection` rules v6: a T1 role without a contrast state (`"T1"`) skips contrast-enhanced series when the session has another (`unenhanced_for_plain_role`); a session with only an enhanced one is `needs_decision`; other roles are unchanged. Before, `T1W` and `T1WKS` tied as "differ only in contrast certainty" and every such session needed a decision.
 - `transform_table` join: `left_date`/`right_date` match each row to the other table's row with the same key and the nearest (or last before, first after) date within `within_days`, with the matched date and the distance in days. Before, scan dates and visit dates could only be joined on equal values.
 
