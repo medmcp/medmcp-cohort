@@ -6,6 +6,8 @@ import json
 from pathlib import Path
 from typing import Any, TypedDict
 
+from medmcp_cohort.tools import _files
+
 
 class TransformResult(TypedDict):
     """Result of a table transform.
@@ -14,6 +16,8 @@ class TransformResult(TypedDict):
         output_path: The written ``.csv``.
         log_path: The JSON record next to it: inputs (with SHA-256), every step,
             rows before and after each step.
+        sidecar_path: The ``.json`` sidecar of the CSV (MedMCP's provenance
+            keys; the log holds the detail).
         rows: Rows in the result.
         columns: Column names of the result (the first 60).
         n_columns: Number of columns.
@@ -25,6 +29,7 @@ class TransformResult(TypedDict):
 
     output_path: str
     log_path: str
+    sidecar_path: str | None
     rows: int
     columns: list[str]
     n_columns: int
@@ -36,7 +41,7 @@ class TransformResult(TypedDict):
 
 def transform_table(
     inputs: list[str],
-    output_path: Path,
+    output_path: Path | None = None,
     steps: list[dict[str, Any]] | None = None,
     format: str = "auto",
     header_row: int = 0,
@@ -119,7 +124,9 @@ def transform_table(
 
     Args:
         inputs: Absolute paths or glob patterns of the tables to read.
-        output_path: Absolute path of the ``.csv`` to write.
+        output_path: Optional; leave it out for
+            ``results/medmcp/cohort/<first input name>_transformed.csv`` in the
+            workspace. A path given is used exactly (it must end in ``.csv``).
         steps: The steps, in order; none just stacks the inputs.
         format: Reader for every input: ``auto`` (by suffix) or one of the listed.
         header_row: Zero-based header row for CSV/TSV/Excel.
@@ -143,7 +150,12 @@ def transform_table(
     from medmcp_cohort.engine.drafts import refuse_draft
     from medmcp_cohort.engine.transform import apply_steps, expand_inputs, read_inputs
 
-    out = Path(output_path)
+    if output_path is None:
+        first = expand_inputs(inputs)
+        name = f"{_files.stem(first[0])}_transformed" if first else "transformed"
+        out = _files.output_path(name, ".csv")
+    else:
+        out = Path(output_path)
     if out.suffix.lower() != ".csv":
         raise ValueError(f"output_path must end in .csv: {out}")
     log_path = out.with_name(out.name[: -len(".csv")] + ".transform.json")
@@ -166,7 +178,7 @@ def transform_table(
     run = apply_steps(frame, list(steps or []))
     run.inputs[:0] = [{**r, "role": "input"} for r in records]
     run.warnings[:0] = read_warnings
-    save_table(run.frame, out)
+    out = save_table(run.frame, out)
     empty = [str(c) for c in run.frame.columns if bool(run.frame[c].isna().all())]
     if empty and len(run.frame):
         run.warnings.append(
@@ -174,27 +186,37 @@ def transform_table(
         )
     if len(run.frame) == 0:
         run.warnings.append("the result has no rows: check the filter values and join keys")
+    options: dict[str, object] = {
+        "format": format,
+        "header_row": header_row,
+        "sheet": sheet,
+        "record_path": record_path,
+        "source_columns": source_columns,
+    }
     log = {
         "tool": "medmcp-cohort transform_table",
         "output": str(out),
         "rows": len(run.frame),
         "columns": [str(c) for c in run.frame.columns],
         "inputs": run.inputs,
-        "options": {
-            "format": format,
-            "header_row": header_row,
-            "sheet": sheet,
-            "record_path": record_path,
-            "source_columns": source_columns,
-        },
+        "options": options,
         "steps": run.steps,
         "warnings": run.warnings,
     }
     log_path.write_text(json.dumps(log, indent=1, default=str))
+    # The log is this CSV's detailed record; it gets no sidecar of its own.
+    sidecar = _files.sidecar(
+        out,
+        tool="transform_table",
+        sources=list(dict.fromkeys(str(r["path"]) for r in run.inputs if r.get("path"))),
+        parameters={**options, "steps": list(steps or [])},
+        extra={"TransformLog": str(log_path.resolve())},
+    )
     columns = [str(c) for c in run.frame.columns]
     return TransformResult(
         output_path=str(out),
-        log_path=str(log_path),
+        log_path=str(log_path.resolve()),
+        sidecar_path=sidecar,
         rows=len(run.frame),
         columns=columns[:60],
         n_columns=len(columns),

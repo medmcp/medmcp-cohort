@@ -41,7 +41,9 @@ def test_export_filters_csv_and_copies_matching_scans(tmp_path: Path) -> None:
     """Filtered CSV has only the sub-cohort; only matched scan folders are copied."""
     h5ad, scans = _setup(tmp_path)
     sub = define_cohort(
-        Path(h5ad), tmp_path / "w", filters=[{"variable": "Sex", "op": "==", "value": "F"}]
+        Path(h5ad),
+        output_dir=tmp_path / "w",
+        filters=[{"variable": "Sex", "op": "==", "value": "F"}],
     )
     out = tmp_path / "export"
     result = export_cohort(Path(sub["anndata_path"]), out, scans_dir=scans)

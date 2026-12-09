@@ -57,10 +57,24 @@ The canonical object is an AnnData `.h5ad` file (patients = observations,
 variables = clinical/demographic/biomarker columns) written to the workspace.
 Each tool reads an `.h5ad`, performs one operation, and writes a new `.h5ad`
 (plus any figure/CSV). Pass the output path of one step as the input of the next.
+
+**Where files go** (MedMCP's file convention): leave `output_dir` out and every
+tool writes to `results/medmcp/cohort/` in the workspace, each file with a
+`.json` sidecar saying what made it: `<table>.h5ad` (ingest),
+`<cohort>_merged.h5ad`, `<cohort>_filtered.h5ad` with `_flow.json` and
+`_flow-figure.png`, `<cohort>_clinical.csv` (export without scans),
+`<cohort>_export/` (export with scans: `clinical.csv` + the scan folders),
+`<cohort>_batch_plan.csv`, `<masks folder>_lesion_volumes.csv`,
+`<first input>_transformed.csv`. A folder the user names (`output_dir`) or a file
+(`transform_table`'s `output_path`) is used as given. Always pass on the paths a
+result returns; never guess them.
 The `.h5ad` is for this stack only; medmcp-stats reads the exported CSV.
 
 1. **Ingest** the clinical CSV (EDSS, age, sex, demographics) into an `.h5ad`.
-2. **Merge biomarkers** (e.g. lesion volumes from `extract_lesion_volume` or a
+2. **Merge biomarkers** (e.g. lesion volumes from `extract_lesion_volume`, which
+   by default finds the masks MedMCP's segmentation stacks wrote beside each FLAIR,
+   `*_label-lesion_desc-<method>_mask.nii.gz`; with two methods per patient pass
+   `mask_glob` naming one, e.g. `"*_label-lesion_desc-lstai_mask.nii.gz"`; or a
    segmentation stack) onto the patient rows by the subject/session ID key.
 3. **Define / subset the cohort** — to restrict it (e.g. "females aged 40-50"),
    call `define_cohort` with structured criteria; do **not** hand-write pandas. It
@@ -166,11 +180,14 @@ images from an unconfirmed selection.
    `scans_dir`, and an `inputs` map of role → glob (e.g. `{"flair":
    "*FLAIR*.nii.gz", "mask": "*MASK*.nii.gz"}`). It id-resolves every subject
    (and session) to its imaging folder, globs each role, and writes a reviewable
-   `batch_plan.csv` — the input→output manifest, one row per map unit.
+   `<cohort>_batch_plan.csv` (`plan_path`) — the input→output manifest, one row
+   per map unit. Masks and registered images MedMCP tools wrote beside the scans
+   (`*_desc-<method>*`) are not matched unless the glob names `desc-`
+   (e.g. `{"mask": "*_label-lesion_desc-lstai_mask.nii.gz"}`).
 2. **Escalate before executing.** Naming can differ between subjects, and the
    deterministic roll-out has no LLM to adapt. If `needs_confirmation` is true,
    **stop**: show the flagged rows (`missing`/`ambiguous`) and their reasons, and
-   ask the user to supply an `id_pattern`/`session_pattern`, edit `batch_plan.csv`,
+   ask the user to supply an `id_pattern`/`session_pattern`, edit the plan CSV,
    or exclude those rows. Never roll out over a cohort with unresolved items.
    - **Longitudinal imaging (the common flag):** if reasons say a role matches
      files across several sub-folders (e.g. `T1`, `T2` timepoints), the imaging is
@@ -221,8 +238,9 @@ and **escalate the rest to the user**.
 
 ## Gotchas
 
-- **Workspace confinement**: every output path must be within the `output_dir`
-  passed by the agent. Never write outside it.
+- **Workspace confinement**: outputs go to `results/medmcp/cohort/` in the
+  workspace, or to the `output_dir` the user named. Never write elsewhere, and
+  never into a dataset folder.
 - **Pass `tell_the_user` on**: say every line of a result's `tell_the_user` first.
 - **No statistics here.** Do not compute summaries, tests or models with bash or
   python on the `.h5ad` or the CSV; export and use the medmcp-stats tool, which

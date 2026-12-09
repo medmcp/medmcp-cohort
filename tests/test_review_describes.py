@@ -267,7 +267,7 @@ def _merge(draft: Path, out: Path) -> object:
 
 
 def _define(draft: Path, out: Path) -> object:
-    return define_cohort(draft, out, [])
+    return define_cohort(draft, [], output_dir=out)
 
 
 def _export(draft: Path, out: Path) -> object:

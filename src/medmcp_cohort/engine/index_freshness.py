@@ -8,9 +8,10 @@ fingerprints in ``dataset_summary.json``:
 - ``engine``: a hash of the source code that decides what an index row says
   (classification, layout, geometry, header readers). Another hash means the
   index was written by other rules.
-- ``fingerprint``: the number of files below the dataset folder and the newest
-  modification time among them (dot folders such as ``.medmcp`` and the index's
-  own folder are skipped). A file added, removed or rewritten changes it.
+- ``fingerprint``: the number of files below the dataset folder, the newest
+  modification time among them and a hash of their names (dot folders such as
+  ``.medmcp``, the index's own folder and what MedMCP tools wrote beside their
+  sources are skipped). A file added, removed, renamed or rewritten changes it.
 
 :func:`index_staleness` compares both with the current stack and folder.
 """
@@ -25,9 +26,12 @@ from functools import cache
 from pathlib import Path
 from typing import Any, Final, cast
 
+from medmcp_cohort.engine.derivatives import derived_names
+
 #: Modules whose code decides the content of an index row.
 _ENGINE_MODULES: Final = (
     "dataset_index",
+    "derivatives",
     "geometry",
     "laterality",
     "layout",
@@ -55,10 +59,16 @@ def engine_id() -> str:
 def folder_fingerprint(
     root: Path, *, skip: Path | None = None, budget_s: float | None = None
 ) -> dict[str, Any] | None:
-    """Count the files below *root* and find the newest modification time.
+    """Count the files below *root*, find the newest modification time, hash their names.
+
+    Only files count: a folder's own modification time changes whenever a file
+    is written into it (a mask beside a scan), which is not a change to the
+    data; a renamed or moved file changes the hash of the names instead.
 
     Entries whose name starts with a dot are skipped (``.medmcp``, ``.git``),
-    as is *skip* (an index written into a sub-folder of the dataset).
+    as is *skip* (an index written into a sub-folder of the dataset), and what
+    MedMCP tools wrote beside their sources (:mod:`.derivatives`), so that a
+    mask written next to a scan does not make the index out of date.
 
     Args:
         root: The indexed folder.
@@ -66,7 +76,7 @@ def folder_fingerprint(
         budget_s: Give up after this many seconds and return None.
 
     Returns:
-        ``{"n_files", "newest_mtime"}``, or None when the folder is missing or
+        ``{"n_files", "newest_mtime", "names"}``, or None when the folder is missing or
         the budget ran out.
     """
     if not root.is_dir():
@@ -74,34 +84,36 @@ def folder_fingerprint(
     start = time.monotonic()
     skipped = None if skip is None else os.path.realpath(skip)
     n_files, newest = 0, 0.0
+    names: list[str] = []
     stack = [str(root)]
     while stack:
         if budget_s is not None and time.monotonic() - start > budget_s:
             return None
         folder = stack.pop()
         try:
-            with os.scandir(folder) as entries:
-                for entry in entries:
-                    if entry.name.startswith("."):
+            with os.scandir(folder) as scan:
+                entries = list(scan)
+            derived = derived_names(Path(folder), [entry.name for entry in entries])
+            for entry in entries:
+                if entry.name.startswith(".") or entry.name in derived:
+                    continue
+                try:
+                    is_dir = entry.is_dir(follow_symlinks=False)
+                    if is_dir and skipped is not None and os.path.realpath(entry.path) == skipped:
                         continue
-                    try:
-                        is_dir = entry.is_dir(follow_symlinks=False)
-                        if (
-                            is_dir
-                            and skipped is not None
-                            and os.path.realpath(entry.path) == skipped
-                        ):
-                            continue
+                    if not is_dir:
                         newest = max(newest, entry.stat(follow_symlinks=False).st_mtime)
-                    except OSError:
-                        continue
-                    if is_dir:
-                        stack.append(entry.path)
-                    else:
-                        n_files += 1
+                except OSError:
+                    continue
+                if is_dir:
+                    stack.append(entry.path)
+                else:
+                    n_files += 1
+                    names.append(os.path.relpath(entry.path, root))
         except OSError:
             continue
-    return {"n_files": n_files, "newest_mtime": newest}
+    digest = hashlib.sha256("\n".join(sorted(names)).encode("utf-8", "surrogateescape"))
+    return {"n_files": n_files, "newest_mtime": newest, "names": digest.hexdigest()[:16]}
 
 
 def _inside(path: Path, root: Path) -> bool:
@@ -161,4 +173,6 @@ def index_staleness(index_csv: Path, summary_name: str, schema_version: int) -> 
         return f"the folder held {before} files when it was indexed and holds {now} now"
     if float(current["newest_mtime"]) > float(recorded.get("newest_mtime", 0)) + _MTIME_TOLERANCE_S:
         return "files in the folder changed after it was indexed"
+    if recorded.get("names", current["names"]) != current["names"]:
+        return "files in the folder were renamed or moved after it was indexed"
     return ""

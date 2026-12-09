@@ -261,7 +261,11 @@ def index_dataset(
     also given per collection. Clinical tables (CSV/TSV/XLSX) found in the folder
     are listed with their columns, not analysed. Every derived label has an evidence
     column; what cannot be derived is ``unknown``, never guessed. Unreadable
-    files are recorded, not fatal.
+    files are recorded, not fatal. Masks, label maps and registered images other
+    MedMCP tools wrote beside the scans (``<stem>…_desc-<method>…``, set folders
+    ``<stem>_desc-<method>/``) are not series and are only counted. The index
+    stays in the dataset's own ``.medmcp/`` (MedMCP's file convention), not in
+    ``results/medmcp/``.
 
     Args:
         dataset_dir: Absolute path of the dataset folder.

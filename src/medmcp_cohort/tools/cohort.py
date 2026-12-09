@@ -6,6 +6,8 @@ import os
 from pathlib import Path
 from typing import Literal, TypedDict
 
+from medmcp_cohort.tools import _files
+
 _MIN_USEFUL_N = 3
 
 
@@ -29,16 +31,20 @@ class DefineCohortResult(TypedDict):
 
     Attributes:
         anndata_path: Absolute path to the filtered cohort ``.h5ad``.
+        sidecar_paths: The ``.json`` sidecars of the files written (sources,
+            tool, criteria).
         n_in: Observations before filtering.
         n_out: Observations after filtering.
         flow: Inclusion/exclusion flow — surviving count after each criterion.
-        flow_figure_path: Absolute path to the CONSORT-style flow PNG.
+        flow_figure_path: Absolute path to the CONSORT-style flow PNG
+            (``<name>_flow-figure.png``).
         flow_path: JSON with each criterion's count and the ids it excluded, the
             input ``flow_diagram`` reads.
         _render: Mandatory display instructions for this result.
     """
 
     anndata_path: str
+    sidecar_paths: list[str]
     n_in: int
     n_out: int
     flow: list[str]
@@ -59,8 +65,8 @@ def _same_file(a: Path, b: Path) -> bool:
 
 def define_cohort(
     anndata_path: Path,
-    output_dir: Path,
     filters: list[Filter],
+    output_dir: Path | None = None,
     name: str | None = None,
 ) -> DefineCohortResult:
     """Select a sub-cohort by inclusion/exclusion criteria, written as a new .h5ad.
@@ -72,11 +78,13 @@ def define_cohort(
 
     Args:
         anndata_path: Absolute path to the cohort ``.h5ad``.
-        output_dir: Workspace directory for the filtered ``.h5ad``. Writing outside
-            it is not permitted.
         filters: A list of criteria, e.g.
             ``[{"variable": "Age", "op": "between", "value": [40, 50]},
             {"variable": "Sex", "op": "==", "value": "F"}]``.
+        output_dir: Optional; leave it out. Folder for ``<name>.h5ad``,
+            ``<name>_flow.json`` and ``<name>_flow-figure.png``, by default
+            ``results/medmcp/cohort/`` in the workspace. A folder given is used as
+            it is.
         name: Optional; leave it out. Base name of the output files, by default
             ``<input name>_filtered``, so the input is never overwritten; a name
             whose ``.h5ad`` would be the input itself is refused.
@@ -102,8 +110,8 @@ def define_cohort(
     )
 
     source = Path(anndata_path)
-    name = name or f"{source.stem}_filtered"
-    target = Path(output_dir) / f"{name}.h5ad"
+    name = name or f"{_files.stem(source)}_filtered"
+    target = _files.output_path(name, ".h5ad", output_dir=output_dir)
     if _same_file(target, source):
         raise ValueError(
             f"refusing to write {target.resolve()}: it is the input cohort, and the "
@@ -114,16 +122,24 @@ def define_cohort(
     filtered, steps = filter_cohort(adata, [dict(f) for f in filters])
     dest = save_anndata(filtered, target)
     flow = [f"{step.description}: {step.n_remaining}" for step in steps]
-    figure = Path(output_dir) / f"{name}_flow.png"
+    # The figure is <name>_flow-figure.png, not <name>_flow.png: the sidecar of
+    # that would be <name>_flow.json, the flow record itself.
+    figure = target.with_name(f"{target.stem}_flow-figure.png")
     render_cohort_flow([(step.description, step.n_remaining) for step in steps], figure)
-    flow_path = Path(output_dir) / f"{name}_flow.json"
+    flow_path = target.with_name(f"{target.stem}_flow.json")
     flow_path.write_text(json.dumps(cohort_flow_record(adata, steps), indent=1) + "\n", "utf-8")
+    parameters: dict[str, object] = {"filters": [dict(f) for f in filters], "name": name}
+    sidecars = [
+        _files.sidecar(path, tool="define_cohort", sources=[source], parameters=parameters)
+        for path in (dest, flow_path, figure)
+    ]
     return DefineCohortResult(
         anndata_path=str(dest),
+        sidecar_paths=[path for path in sidecars if path],
         n_in=int(adata.n_obs),
         n_out=int(filtered.n_obs),
         flow=flow,
-        flow_figure_path=str(figure),
+        flow_figure_path=str(figure.resolve()),
         flow_path=str(flow_path.resolve()),
         _render=(
             "DISPLAY RULES — follow exactly:\n"

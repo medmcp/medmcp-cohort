@@ -5,6 +5,8 @@ from __future__ import annotations
 from pathlib import Path
 from typing import TypedDict
 
+from medmcp_cohort.tools import _files
+
 _MAX_REPORTED_IDS = 20
 
 
@@ -13,6 +15,8 @@ class MergeResult(TypedDict):
 
     Attributes:
         anndata_path: Absolute path to the written merged ``.h5ad``.
+        sidecar_path: Its ``.json`` sidecar (the cohort and the biomarker table,
+            id settings).
         added_columns: Biomarker columns added to the cohort.
         id_strategy: The id-resolution strategy chosen automatically.
         coverage: Fraction of cohort subjects that received biomarker values.
@@ -24,6 +28,7 @@ class MergeResult(TypedDict):
     """
 
     anndata_path: str
+    sidecar_path: str | None
     added_columns: list[str]
     id_strategy: str
     coverage: float
@@ -40,7 +45,7 @@ def merge_biomarkers(
     cohort_path: Path,
     biomarker_table: Path,
     id_column: str,
-    output_dir: Path,
+    output_dir: Path | None = None,
     value_columns: list[str] | None = None,
     header_row: int = 0,
     id_pattern: str | None = None,
@@ -60,8 +65,9 @@ def merge_biomarkers(
         biomarker_table: Absolute path to a ``.csv``/``.tsv``/``.xlsx``/``.xls`` of
             biomarkers, one row per subject.
         id_column: Column in the biomarker table holding the subject identifier.
-        output_dir: Workspace directory for the merged ``.h5ad``. Writing outside
-            it is not permitted.
+        output_dir: Optional; leave it out. Folder for
+            ``<cohort name>_merged.h5ad``, by default ``results/medmcp/cohort/`` in
+            the workspace. A folder given is used as it is.
         value_columns: Biomarker columns to merge (default: all but ``id_column``).
         header_row: Zero-based header row for the biomarker table (default 0).
         id_pattern: Optional regex override for id extraction, supplied after the
@@ -97,13 +103,30 @@ def merge_biomarkers(
         id_pattern=id_pattern,
         session_column=session_column,
     )
-    dest = save_anndata(merged, Path(output_dir) / f"{Path(cohort_path).stem}_merged.h5ad")
+    dest = save_anndata(
+        merged,
+        _files.output_path(f"{_files.stem(cohort_path)}_merged", ".h5ad", output_dir=output_dir),
+    )
+    sidecar = _files.sidecar(
+        dest,
+        tool="merge_biomarkers",
+        sources=[cohort_path, biomarker_table],
+        parameters={
+            "id_column": id_column,
+            "value_columns": value_columns,
+            "header_row": header_row,
+            "id_pattern": id_pattern,
+            "session_column": session_column,
+            "sheet": sheet,
+        },
+    )
 
     match = report.match
     needs_confirmation = match.coverage < 1.0 or match.ambiguous
     sample_mapping = dict(list(match.mapping.items())[:_MAX_REPORTED_IDS])
     return MergeResult(
         anndata_path=str(dest),
+        sidecar_path=sidecar,
         added_columns=report.added_columns,
         id_strategy=match.strategy,
         coverage=round(match.coverage, 4),

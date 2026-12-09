@@ -24,6 +24,7 @@ from typing import Literal, cast
 import anndata as ad
 import pandas as pd
 
+from medmcp_cohort.engine.derivatives import is_derived
 from medmcp_cohort.engine.identifiers import resolve_id_mapping
 
 Status = Literal["ok", "missing", "ambiguous"]
@@ -80,6 +81,11 @@ def _resolve_roles(item_dir: Path, inputs: Mapping[str, str]) -> tuple[dict[str,
     ambiguous: list[tuple[str, list[str]]] = []
     for role, pattern in inputs.items():
         matches = sorted(item_dir.rglob(pattern))
+        if "desc-" not in pattern:
+            # A mask or registered image a MedMCP tool wrote beside the scan
+            # (FLAIR_label-lesion_desc-lstai_mask.nii.gz next to FLAIR.nii.gz) would
+            # make "*FLAIR*" ambiguous; only a glob that names desc- asks for one.
+            matches = [m for m in matches if not is_derived(m, below=item_dir)]
         if not matches:
             paths[role] = ""
             missing.append(role)

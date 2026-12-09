@@ -132,7 +132,7 @@ def test_define_cohort_default_output_is_never_its_input(tmp_path: Path) -> None
 
     source = _ingested(tmp_path)
     before = source.read_bytes()
-    result = define_cohort(source, tmp_path, _OVER_55)  # type: ignore[list-item]
+    result = define_cohort(source, _OVER_55, output_dir=tmp_path)  # type: ignore[list-item]
     assert Path(result["anndata_path"]) == tmp_path / "cohort_filtered.h5ad"
     assert (result["n_in"], result["n_out"]) == (6, 3)
     assert source.read_bytes() == before
@@ -151,6 +151,6 @@ def test_define_cohort_refuses_an_output_that_is_its_input(tmp_path: Path, via: 
         out.mkdir()
         (out / "cohort.h5ad").symlink_to(source)
     with pytest.raises(ValueError, match="it is the input cohort"):
-        define_cohort(source, out, _OVER_55, name="cohort")  # type: ignore[list-item]
+        define_cohort(source, _OVER_55, output_dir=out, name="cohort")  # type: ignore[list-item]
     assert source.read_bytes() == before
     assert not (out / "cohort_flow.json").exists()

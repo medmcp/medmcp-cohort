@@ -7,6 +7,52 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+
+- MedMCP's file convention (`_outputs.py`, copied unchanged from medmcp-template).
+  The cohort tools write to `<workspace>/results/medmcp/cohort/` when `output_dir`
+  is left out (it was required), each file with a `.json` sidecar (sources, tool,
+  version, settings; `<name>_provenance.json` for a JSON result), and return the
+  sidecar paths. A folder the user names is used as it is, with the names below
+  inside it; `transform_table`'s `output_path` (now optional) is used exactly.
+  The dataset index, summaries, selections, reviews and findings stay in
+  `<dataset>/.medmcp/`, as before.
+
+  | Tool | Before (in the required `output_dir`) | Now (default `results/medmcp/cohort/`) |
+  |---|---|---|
+  | `ingest_table` | `<table>.h5ad` | `<table>.h5ad` |
+  | `define_cohort` | `<name>.h5ad`, `<name>_flow.png`, `<name>_flow.json` | `<name>.h5ad`, `<name>_flow-figure.png`, `<name>_flow.json` |
+  | `merge_biomarkers` | `<cohort>_merged.h5ad` | `<cohort>_merged.h5ad` |
+  | `export_cohort` (no scans) | `clinical.csv` | `<cohort>_clinical.csv` |
+  | `export_cohort` (scans) | `clinical.csv` + scan folders | folder `<cohort>_export/` (or `output_dir`): `clinical.csv` + scan folders |
+  | `flow_diagram` | `<name>.png/.svg/.pdf`, `<name>_counts.csv` | same names |
+  | `plan_batch` | `batch_plan.csv` | `<cohort>_batch_plan.csv` |
+  | `extract_lesion_volume` | `lesion_volumes.csv` | `<masks folder>_lesion_volumes.csv` |
+  | `transform_table` | `output_path` (required) | `output_path`, default `<first input>_transformed.csv` |
+
+  `define_cohort` takes `filters` before `output_dir` now (`output_dir` became
+  optional); callers passing arguments by name are unaffected.
+- The dataset index no longer counts what MedMCP tools write beside the scans:
+  an image or folder with a `desc-<method>` part in its name whose source lies
+  beside it or whose sidecar carries `MedMCPConvention`
+  (`FLAIR_label-lesion_desc-lstai_mask.nii.gz`, `T1w_desc-hdbet.nii.gz`, set
+  folders `CT_desc-totalseg/`), with its sidecar and `_dseg.tsv` table. The index
+  problems count them once (`medmcp_derivatives_skipped`). BIDS derivatives
+  (fMRIPrep's `desc-preproc` without its source beside it) and converted scans
+  are still indexed.
+- The index freshness check counts files only (and a hash of their names): a
+  mask written into a subject folder changed that folder's time and made the
+  index out of date; a renamed file now does.
+- `extract_lesion_volume`: `mask_glob` is optional; left out, it finds the lesion
+  masks the segmentation stacks write beside each FLAIR
+  (`*_label-lesion_desc-<method>_mask.nii.gz`, else the older `*_seg-lst` /
+  `*_seg-flames` names). A glob that also matches sidecars reads only the
+  `.nii`/`.nii.gz` files; `id_from="stem"` takes the source's stem from a
+  convention name (`sub-01` for `sub-01_label-lesion_desc-lstai_mask.nii.gz`).
+- `plan_batch`: a role glob no longer matches masks or registered images MedMCP
+  tools wrote beside the scans (they made `*FLAIR*` ambiguous) unless it names
+  `desc-`.
+
 ## [0.2.0] - 2026-12-01
 
 ### Changed

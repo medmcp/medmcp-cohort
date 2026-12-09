@@ -5,6 +5,8 @@ from __future__ import annotations
 from pathlib import Path
 from typing import TypedDict
 
+from medmcp_cohort.tools import _files
+
 _MAX_FLAGGED = 20
 
 
@@ -12,7 +14,9 @@ class PlanResult(TypedDict):
     """Result of planning a batch roll-out over a cohort.
 
     Attributes:
-        plan_path: Absolute path to the written ``batch_plan.csv`` manifest.
+        plan_path: Absolute path to the written ``<cohort name>_batch_plan.csv``
+            manifest.
+        sidecar_path: Its ``.json`` sidecar (sources, tool, input globs).
         n_units: Map units planned (subjects, or subject-sessions when longitudinal).
         n_ok: Units whose every input role resolved to exactly one file.
         n_flagged: Units needing attention before roll-out (missing/ambiguous).
@@ -27,6 +31,7 @@ class PlanResult(TypedDict):
     """
 
     plan_path: str
+    sidecar_path: str | None
     n_units: int
     n_ok: int
     n_flagged: int
@@ -44,7 +49,7 @@ def plan_batch(
     cohort_path: Path,
     scans_dir: Path,
     inputs: dict[str, str],
-    output_dir: Path,
+    output_dir: Path | None = None,
     id_pattern: str | None = None,
     session_pattern: str | None = None,
     session: str | None = None,
@@ -53,7 +58,8 @@ def plan_batch(
     r"""Build a reviewable input->output manifest before rolling a workflow over a cohort.
 
     For every subject (or subject-session) this id-resolves the imaging folder and
-    globs each required input role, writing a ``batch_plan.csv`` the user reviews
+    globs each required input role, writing a ``<cohort name>_batch_plan.csv``
+    (in ``results/medmcp/cohort/``) the user reviews
     and edits. Confident items are ``ok``; items whose files are missing or
     ambiguously named are **flagged** rather than guessed — so the deterministic
     roll-out (which has no LLM to adapt per subject) never feeds a tool the wrong
@@ -65,7 +71,12 @@ def plan_batch(
             folders.
         inputs: Mapping of input-role name to a recursive glob resolved inside each
             item's folder, e.g. ``{"flair": "*FLAIR*.nii.gz", "mask": "*MASK*.nii.gz"}``.
-        output_dir: Workspace directory the manifest CSV is written to.
+            Files MedMCP tools wrote beside the scans (``*_desc-<method>*`` masks,
+            registered images, their sidecars) are not matched unless the glob
+            asks for them with ``desc-`` (e.g. ``"*_label-lesion_desc-lstai_mask.nii.gz"``).
+        output_dir: Optional; leave it out. Folder for the manifest CSV, by
+            default ``results/medmcp/cohort/`` in the workspace. A folder given is
+            used as it is.
         id_pattern: Optional regex (named ``subject`` group) overriding subject
             id-resolution, supplied after the user confirms the convention.
         session_pattern: Optional regex (named ``session`` group) overriding
@@ -75,7 +86,8 @@ def plan_batch(
             ``T1/`` folder only). Use this when items flag ambiguous because the
             glob matches the same modality across several timepoint folders.
         output_root: Optional root for the planned per-item ``output_dir`` column
-            (the output side of the mapping).
+            (the output side of the mapping). Leave it out to let each tool write
+            where MedMCP's convention puts its outputs (masks beside the scans).
 
     Returns:
         A :class:`PlanResult` describing the manifest and any flagged items.
@@ -102,7 +114,22 @@ def plan_batch(
         output_root=output_root,
     )
     frame = plan_to_frame(plan)
-    dest = save_table(frame, Path(output_dir) / "batch_plan.csv")
+    dest = save_table(
+        frame,
+        _files.output_path(f"{_files.stem(cohort_path)}_batch_plan", ".csv", output_dir=output_dir),
+    )
+    sidecar = _files.sidecar(
+        dest,
+        tool="plan_batch",
+        sources=[cohort_path, scans_dir],
+        parameters={
+            "inputs": dict(inputs),
+            "id_pattern": id_pattern,
+            "session_pattern": session_pattern,
+            "session": session,
+            "output_root": output_root,
+        },
+    )
 
     flagged: list[dict[str, str]] = []
     for row in plan.rows:
@@ -119,6 +146,7 @@ def plan_batch(
 
     return PlanResult(
         plan_path=str(dest),
+        sidecar_path=sidecar,
         n_units=len(plan.rows),
         n_ok=plan.n_ok,
         n_flagged=plan.n_flagged,
@@ -135,7 +163,7 @@ def plan_batch(
             "(and session_strategy) used to match subjects to imaging folders.\n"
             "If needs_confirmation is true, STOP and escalate: list the flagged "
             "subjects (study ids, not PHI) with their reason, and ask the user to "
-            "either supply an id_pattern/session_pattern, edit batch_plan.csv, or "
+            "either supply an id_pattern/session_pattern, edit the plan CSV, or "
             "exclude those rows — do NOT roll out over a cohort with unresolved items.\n"
             "If reasons mention matches across several sub-folders (longitudinal "
             "imaging), do NOT keep guessing globs with bash — re-run plan_batch with "

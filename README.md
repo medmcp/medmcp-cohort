@@ -59,14 +59,44 @@ survival, imputation, plots — is a tool of
 | `define_cohort` | Select a sub-cohort by inclusion/exclusion criteria (e.g. females 40–50) → filtered cohort + a CONSORT-style flow. |
 | `flow_diagram` | Participant flow diagram (CONSORT-style: main boxes down, exclusion boxes to the side) for CONSORT / STARD / STROBE / CLAIM, chained from the files the selection tools wrote: the `select_series` flow, the `confirm_selection` record (sessions left out at review, series not chosen for a role), exclusion lists (subject / session / series + reason, e.g. failed QC or failed segmentation), chosen `check_dataset` findings and a `define_cohort` flow. Counts per box in subjects, sessions and series, all computed from those files → PNG + SVG + PDF + `<name>_counts.csv` (per step and reason). |
 | `export_cohort` | Materialize a cohort as a directory: filtered clinical CSV + the matching imaging folders (id-resolved). The CSV alone is the hand-off to medmcp-stats. |
-| `extract_lesion_volume` | Voxel-spacing-aware lesion volume (mL) + lesion count from NIfTI masks; longitudinal via `session_pattern`. |
+| `extract_lesion_volume` | Voxel-spacing-aware lesion volume (mL) + lesion count from NIfTI masks; longitudinal via `session_pattern`. Without `mask_glob` it finds the masks MedMCP's segmentation stacks write beside each FLAIR (`*_label-lesion_desc-<method>_mask.nii.gz`, or the older `*_seg-lst` / `*_seg-flames` names). |
 | `merge_biomarkers` | Join a biomarker table onto the cohort by auto-resolved subject (and session) id; reports coverage + unmatched ids. |
 | `transform_table` | Read one table or a glob of many (CSV/TSV/Excel, JSON, JSON Lines, `Key: value` files such as `Info.cfg`, `#`-commented TSV such as a GDC MAF, each optionally `.gz`) and reshape it with named steps: filter, select/drop/rename, derive (arithmetic and string functions over columns, no free code), pivot long → wide, aggregate per group (count/sum/mean/any …, optionally over rows meeting a condition), join, concat, sort, distinct → one CSV + `<name>.transform.json` (inputs with SHA-256, every step, rows before/after). Use it instead of a script; it computes no statistics. |
-| `plan_batch` | Plan a per-subject (and session) pipeline roll-out over the cohort: id-resolve each subject to its imaging folder, glob each input role, write a reviewable `batch_plan.csv`, flag missing or ambiguous rows. |
+| `plan_batch` | Plan a per-subject (and session) pipeline roll-out over the cohort: id-resolve each subject to its imaging folder, glob each input role (not matching masks or registered images MedMCP tools wrote beside the scans unless the glob names `desc-`), write a reviewable `<cohort>_batch_plan.csv`, flag missing or ambiguous rows. |
 
 `qc_report`, `summarize_cohort`, `regress`, `survival` and `impute` moved to
 medmcp-stats as `describe_table`, `table_one`, `regress`, `survival_analysis`
 (Cox with `covariates`) and `impute`, working on the exported CSV.
+
+### Where outputs go
+
+This stack follows MedMCP's file convention (`src/medmcp_cohort/_outputs.py`,
+copied from medmcp-template; NAMING.md there):
+
+- The **dataset index** and everything the dataset tools write next to it
+  (summaries, selections, reviews, confirmations, findings, pixel hints) stays
+  in the data folder's `.medmcp/` (or the `output_dir` given), as before.
+- **Everything else** goes to `<workspace>/results/medmcp/cohort/` when
+  `output_dir` is left out, each file with a `.json` sidecar (`Sources`,
+  `GeneratedBy`, `Parameters`, `Created`; a JSON result gets
+  `<name>_provenance.json`). A folder the user names (`output_dir`) is used as it
+  is, and a file name the user gives (`transform_table`'s `output_path`) exactly.
+
+| Tool | Writes (default folder `results/medmcp/cohort/`) |
+|---|---|
+| `ingest_table` | `<table>.h5ad` |
+| `define_cohort` | `<cohort>_filtered.h5ad`, `<cohort>_filtered_flow.json`, `<cohort>_filtered_flow-figure.png` (or `<name>…` with `name`) |
+| `merge_biomarkers` | `<cohort>_merged.h5ad` |
+| `export_cohort` | without `scans_dir`: `<cohort>_clinical.csv`; with `scans_dir`: the folder `<cohort>_export/` holding `clinical.csv` and the copied or linked scan folders (its sidecar `clinical.json` lists them) |
+| `flow_diagram` | `<name>.png/.svg/.pdf` (one sidecar `<name>.json`), `<name>_counts.csv` |
+| `plan_batch` | `<cohort>_batch_plan.csv` |
+| `extract_lesion_volume` | `<masks folder>_lesion_volumes.csv` |
+| `transform_table` | `<first input>_transformed.csv` + `.transform.json` (the step log) |
+
+Masks, label maps, registered images and set folders that other stacks write
+beside the scans (`<stem>…_desc-<method>[_<suffix>]`, `<stem>_desc-<method>/`)
+are not indexed as series, nor are their sidecars and `_dseg.tsv` tables; see
+`engine/derivatives.py` for the rule.
 
 ### Dataset index
 
@@ -76,7 +106,7 @@ medmcp-stats as `describe_table`, `table_one`, `regress`, `survival_analysis`
 |---|---|
 | `series_index.csv` | One row per DICOM series or NIfTI image. |
 | `dataset_summary.json` | The compact summary the tool returns. The MedMCP core quotes its `description` when a chat names the folder (see `dataset_index` in the image label). |
-| `index_problems.csv` | Unreadable or damaged files (`unreadable_dicom`, `damaged_dicom`, `unreadable_nifti`, `damaged_nifti`), zero-byte or unrecognised files without extension next to DICOM (`empty_file`, `unrecognised_file`), folder symlinks (`symlink_loop`, `symlink_not_followed`; never followed), BIDS folders and files left out (`bids_folder_skipped`, `bidsignored`), empty folders, sidecars without image, session folders without images (only when there are any). |
+| `index_problems.csv` | Unreadable or damaged files (`unreadable_dicom`, `damaged_dicom`, `unreadable_nifti`, `damaged_nifti`), zero-byte or unrecognised files without extension next to DICOM (`empty_file`, `unrecognised_file`), folder symlinks (`symlink_loop`, `symlink_not_followed`; never followed), BIDS folders and files left out (`bids_folder_skipped`, `bidsignored`), what MedMCP tools wrote beside the scans (`medmcp_derivatives_skipped`: one line with the count), empty folders, sidecars without image, session folders without images (only when there are any). |
 | `tables.csv` | Tabular files (CSV/TSV/XLSX) found in the folder: path, rows, column names and which columns look like a subject id, a date, a time span or a visit label. Header rows only; nothing is computed from them. |
 
 `check_dataset` adds `discrepancies.csv` (see below). `summarize_dataset` adds `sessions.csv`, `availability.csv`,
@@ -549,11 +579,12 @@ flow_diagram        selection + confirmed ────▶ flow_diagram.png/.svg/
 ```
 
 ```text
-ingest_table        clinical.csv ─────────────▶ cohort.h5ad
-extract_lesion_volume  masks/    ─────────────▶ lesion_volumes.csv
+ingest_table        cohort.csv ───────────────▶ cohort.h5ad
+extract_lesion_volume  masks/    ─────────────▶ masks_lesion_volumes.csv
 merge_biomarkers    cohort + volumes ─────────▶ cohort_merged.h5ad  (shows id mapping)
 define_cohort       cohort_merged + criteria ─▶ cohort_merged_filtered.h5ad + CONSORT flow (+ _flow.json)
-export_cohort       cohort ───────────────────▶ clinical.csv
+export_cohort       cohort ───────────────────▶ cohort_merged_filtered_clinical.csv
+                    (all in results/medmcp/cohort/, each with a .json sidecar)
                     → medmcp-stats: describe_table, table_one, compare_groups,
                       correlate, regress, survival_analysis, make_figure
 ```

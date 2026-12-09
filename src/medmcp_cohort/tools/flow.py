@@ -5,6 +5,8 @@ from __future__ import annotations
 from pathlib import Path
 from typing import TYPE_CHECKING, Literal, NotRequired, TypedDict, cast
 
+from medmcp_cohort.tools import _files
+
 if TYPE_CHECKING:
     import pandas as pd
 
@@ -72,6 +74,8 @@ class FlowDiagramResult(TypedDict):
         png_path: The diagram as PNG.
         svg_path: The diagram as SVG.
         pdf_path: The diagram as PDF.
+        sidecar_paths: The ``.json`` sidecars: ``<name>.json`` for the figure (all
+            three formats) and ``<name>_counts.json`` for the counts.
         warnings: Exclusion rows that matched nothing still in the flow.
         _render: Mandatory display instructions for this result.
     """
@@ -84,13 +88,14 @@ class FlowDiagramResult(TypedDict):
     png_path: str
     svg_path: str
     pdf_path: str
+    sidecar_paths: list[str]
     warnings: list[str]
     _render: str
 
 
 def flow_diagram(
     sources: list[FlowSource],
-    output_dir: Path,
+    output_dir: Path | None = None,
     title: str = "",
     layout: Literal["consort"] = "consort",
     start_label: str | None = None,
@@ -114,8 +119,9 @@ def flow_diagram(
         sources: The step sources in order, e.g.
             ``[{"kind": "selection", "path": "<criteria_path>"},
             {"kind": "exclusions", "path": "/work/qc_fail.csv"}]``.
-        output_dir: Workspace folder for the figure and the counts CSV. Never a
-            dataset folder.
+        output_dir: Optional; leave it out. Folder for the figure and the
+            counts CSV, by default ``results/medmcp/cohort/`` in the workspace. A
+            folder given is used as it is; never a dataset folder.
         title: Optional figure title.
         layout: ``"consort"``: vertical main boxes, exclusions in boxes to the
             side. (The STARD index-test branches need test results, which no
@@ -125,7 +131,8 @@ def flow_diagram(
         final_label: Text of the last box.
         show_empty_steps: Also draw steps that removed nothing.
         show_sources: Print the source files under the figure.
-        name: Base name of the output files.
+        name: Base name of the output files (``<name>.png/.svg/.pdf``,
+            ``<name>_counts.csv``).
 
     Returns:
         A :class:`FlowDiagramResult` with the counts and the figure paths.
@@ -151,9 +158,8 @@ def flow_diagram(
     if layout != "consort":
         raise ValueError("layout must be 'consort'")
     flow = build_flow([dict(source) for source in sources])
-    out_dir = Path(output_dir)
-    out_dir.mkdir(parents=True, exist_ok=True)
     stem = re.sub(r"[^A-Za-z0-9_-]+", "_", name).strip("_") or "flow_diagram"
+    out_dir = _files.output_path(stem, ".png", output_dir=output_dir).parent
 
     files = list(dict.fromkeys(step.source_path for step in flow.steps))
     tag = {path: f"[{number}]" for number, path in enumerate(files, start=1)}
@@ -181,6 +187,28 @@ def flow_diagram(
     counts = counts_frame(flow)
     counts_path = out_dir / f"{stem}_counts.csv"
     counts.to_csv(counts_path, index=False)
+    inputs = list(dict.fromkeys(str(source["path"]) for source in sources))
+    parameters: dict[str, object] = {
+        "sources": [dict(source) for source in sources],
+        "title": title,
+        "layout": layout,
+        "start_label": start_label,
+        "final_label": final_label,
+        "show_empty_steps": show_empty_steps,
+        "show_sources": show_sources,
+    }
+    formats = {suffix: str(path.resolve()) for suffix, path in figures.items()}
+    sidecars = [
+        # One sidecar for the figure in its three formats (<name>.json).
+        _files.sidecar(
+            figures["png"],
+            tool="flow_diagram",
+            sources=inputs,
+            parameters=parameters,
+            extra={"Formats": formats},
+        ),
+        _files.sidecar(counts_path, tool="flow_diagram", sources=inputs, parameters=parameters),
+    ]
 
     shown = set(visible_steps(flow, show_empty_steps=show_empty_steps))
     steps = [
@@ -220,6 +248,7 @@ def flow_diagram(
         png_path=str(figures["png"].resolve()),
         svg_path=str(figures["svg"].resolve()),
         pdf_path=str(figures["pdf"].resolve()),
+        sidecar_paths=[path for path in sidecars if path],
         warnings=flow.warnings[:_MAX_WARNINGS],
         _render=(
             "DISPLAY RULES — follow exactly. Every count comes from the source files; never "

@@ -5,6 +5,8 @@ from __future__ import annotations
 from pathlib import Path
 from typing import TYPE_CHECKING, TypedDict, cast
 
+from medmcp_cohort.tools import _files
+
 if TYPE_CHECKING:
     import pandas as pd
 
@@ -14,6 +16,8 @@ class IngestResult(TypedDict):
 
     Attributes:
         anndata_path: Absolute path to the written ``.h5ad`` cohort.
+        sidecar_path: Its ``.json`` sidecar (sources, tool, settings); null when a
+            file of that name that is not a sidecar was left alone.
         n_subjects: Number of observations (patients/visits).
         numeric_features: Column names placed in the feature matrix ``X``.
         categorical_features: Non-numeric column names (kept in ``.obs``).
@@ -21,6 +25,7 @@ class IngestResult(TypedDict):
     """
 
     anndata_path: str
+    sidecar_path: str | None
     n_subjects: int
     numeric_features: list[str]
     categorical_features: list[str]
@@ -57,7 +62,7 @@ _MISSING_TOKENS = frozenset({"'--", "--"})
 
 def ingest_table(
     table_path: Path,
-    output_dir: Path,
+    output_dir: Path | None = None,
     index_col: str | None = None,
     header_row: int = 0,
     session_col: str | None = None,
@@ -80,8 +85,9 @@ def ingest_table(
 
     Args:
         table_path: Absolute path to the input table (any format above).
-        output_dir: Workspace directory for the output ``.h5ad``. Writing
-            outside this directory is not permitted.
+        output_dir: Optional; leave it out. Folder for the ``<table name>.h5ad``,
+            by default ``results/medmcp/cohort/`` in the workspace. A folder given
+            is used as it is.
         index_col: Optional column to use as the subject identifier/index.
         header_row: Zero-based row holding the column names (default 0; use when a
             sheet has a title row above the header).
@@ -116,12 +122,28 @@ def ingest_table(
     frame.columns = [str(c) for c in frame.columns]
     frame = _numbers_from_text(frame, keep={c for c in (index_col, session_col) if c})
     adata = dataframe_to_anndata(frame, index_col=index_col, session_col=session_col)
-    dest = save_anndata(adata, Path(output_dir) / f"{Path(table_path).stem}.h5ad")
+    dest = save_anndata(
+        adata, _files.output_path(_files.stem(path), ".h5ad", output_dir=output_dir)
+    )
+    sidecar = _files.sidecar(
+        dest,
+        tool="ingest_table",
+        sources=[path],
+        parameters={
+            "index_col": index_col,
+            "header_row": header_row,
+            "session_col": session_col,
+            "sheet": sheet,
+            "record_path": record_path,
+            "format": format,
+        },
+    )
 
     numeric = [str(name) for name in adata.var_names]
     categorical = [col for col in map(str, adata.obs.columns) if col not in numeric]
     return IngestResult(
         anndata_path=str(dest),
+        sidecar_path=sidecar,
         n_subjects=int(adata.n_obs),
         numeric_features=numeric,
         categorical_features=categorical,
