@@ -52,6 +52,19 @@ def test_replace_lpad_and_extract_without_group(frame: pd.DataFrame) -> None:
         _derive(frame, "lpad(Patient, 3, '00')")
 
 
+def test_contains_is_a_case_sensitive_substring_test(frame: pd.DataFrame) -> None:
+    """contains(text, part): plain text, case-sensitive, false on an empty value."""
+    table = pd.DataFrame({"dx": ["RRMS", "SPMS (a.k.a. rrms)", None], "code": ["RR", "SP", "RR"]})
+    assert _derive(table, "contains(dx, 'RRMS')").tolist() == [True, False, False]
+    assert _derive(table, "contains(lower(dx), 'rrms')").tolist() == [True, True, False]
+    assert _derive(table, "contains(dx, '.')").tolist() == [False, True, False]
+    assert _derive(table, "contains(dx, code)").tolist() == [True, True, False]
+    assert _derive(table, "if_else(contains(dx, 'SP'), 1, 0)").tolist() == [0, 1, 0]
+    assert _derive(table, "not contains(dx, 'MS')").tolist() == [False, False, True]
+    with pytest.raises(ValueError, match=r"there is no function includes\(\); use contains"):
+        _derive(table, "includes(dx, 'MS')")
+
+
 def test_text_of_a_number_column_pads(frame: pd.DataFrame) -> None:
     """text() of a number() column is text: whole numbers read 7, not 7.0, and lpad works."""
     padded = _derive(frame, "concat('MS', lpad(text(number(extract(Patient, '\\d+'))), 3, '0'))")

@@ -388,7 +388,8 @@ def parse_expression(text: str, columns: Iterable[str]) -> _Expr:
     Allowed: column names, numbers, quoted strings, ``+ - * /``, unary minus,
     parentheses, comparisons ``== != < <= > >=`` (one per pair), ``and or not``,
     and the functions ``abs, round, log, sqrt, min, max, coalesce, substr, split,
-    lower, upper, strip, extract, concat, number, text, if_else, is_null`` and,
+    lower, upper, strip, extract, concat, replace, lpad, contains, number, text,
+    if_else, is_null`` and,
     for dates, ``parse_date(value[, format]), days_between(start, end),
     add_days(date, n), year(date)``.
 
@@ -501,6 +502,11 @@ _FUNCTION_ALIASES: Final[dict[str, str]] = {
     "substring": "substr(x, start, length)",
     "regexp_extract": "extract(x, 'regex with one (group)')",
     "regexp_replace": "replace(x, old, new) (plain text, not a pattern)",
+    "includes": "contains(x, 'text')",
+    "instr": "contains(x, 'text')",
+    "str_contains": "contains(x, 'text')",
+    "like": "contains(x, 'text') (plain text, no % or _ wildcards)",
+    "regexp_like": "not is_null(extract(x, 'regex'))",
     "zfill": "lpad(x, width, '0')",
     "pad": "lpad(x, width, char)",
     "len": "the length is not available; filter or extract instead",
@@ -657,6 +663,26 @@ def _fn_replace(value: Any, old: Any, new: Any) -> Any:
     return s.replace(str(old), str(new))
 
 
+def _fn_contains(value: Any, part: Any) -> Any:
+    """Whether *value* holds *part* (plain text, not a pattern; case-sensitive); empty → false."""
+    s = _txt(value)
+    if isinstance(part, pd.Series):
+        parts = cast("pd.Series", _txt(part))
+        texts = s if isinstance(s, pd.Series) else pd.Series([s] * len(parts), index=parts.index)
+        return pd.Series(
+            [
+                t is not None and p is not None and str(p) in str(t)
+                for t, p in zip(texts.tolist(), parts.tolist(), strict=True)
+            ],
+            index=parts.index,
+            dtype=bool,
+        )
+    if isinstance(s, pd.Series):
+        found = s.astype("string").str.contains(str(part), regex=False)
+        return found.fillna(False).astype(bool)
+    return not _fn_is_null(value) and str(part) in s
+
+
 def _fn_lpad(value: Any, width: Any, char: Any = " ") -> Any:
     """*value* padded on the left with *char* to *width* characters (``lpad(7, 2, '0')`` → 07)."""
     fill = str(char)
@@ -785,6 +811,7 @@ _FUNCTIONS: dict[str, Callable[..., Any]] = {
     "concat": _fn_concat,
     "replace": _fn_replace,
     "lpad": _fn_lpad,
+    "contains": _fn_contains,
     "number": _num,
     "text": _txt,
     "if_else": _fn_if_else,

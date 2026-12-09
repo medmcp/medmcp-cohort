@@ -9,6 +9,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- `transform_table` expressions take `contains(text, part)`: whether the text holds `part` (plain text, case-sensitive; empty values give false), e.g. `if_else(contains(dx, 'SP'), 1, 0)`; `includes`, `instr`, `like` and `str_contains` are refused with `contains`. Before, an expression had no substring test and failed with "there is no function contains()".
 - `select_series` `session_index` takes `"first"` / `"last"` (e.g. `["first", "last"]`): each subject's own first and last session, ordered by date when every session has one, else by session label; `session_order` says which and how many subjects have one session only. Before, only session numbers worked, and the assistant guessed which number was each subject's last session.
 
 ### Changed
