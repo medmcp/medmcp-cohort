@@ -55,6 +55,7 @@ def export_cohort(
     *,
     scans_dir: str | Path | None = None,
     copy_mode: CopyMode = "copy",
+    clinical_name: str = "clinical.csv",
 ) -> ExportReport:
     """Write the filtered clinical CSV and copy matching imaging folders.
 
@@ -64,6 +65,7 @@ def export_cohort(
         scans_dir: Optional imaging tree (``<subject>/`` or ``<subject>/<session>/``
             folders). When given, the matching folders are placed in ``output_dir``.
         copy_mode: ``"copy"`` (portable) or ``"symlink"`` (no duplication).
+        clinical_name: File name of the clinical CSV in ``output_dir``.
 
     Returns:
         An :class:`ExportReport`.
@@ -74,7 +76,7 @@ def export_cohort(
     subject_col = adata.uns.get("subject_col")
     session_col = adata.uns.get("session_col")
 
-    clinical_path = out / "clinical.csv"
+    clinical_path = out / clinical_name
     obs.to_csv(clinical_path, index=not subject_col)  # subject lives in a column when longitudinal
     report = ExportReport(clinical_path=str(clinical_path), n_rows=int(adata.n_obs))
     if scans_dir is None:

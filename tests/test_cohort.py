@@ -36,7 +36,7 @@ def test_define_cohort_filters_and_reports_flow(tmp_path: Path) -> None:
     h5ad = _cohort(tmp_path)
     result = define_cohort(
         Path(h5ad),
-        tmp_path / "out",
+        output_dir=tmp_path / "out",
         filters=[
             {"variable": "Age", "op": "between", "value": [40, 50]},
             {"variable": "Sex", "op": "==", "value": "F"},
@@ -60,7 +60,9 @@ def test_filtered_cohort_feeds_correlation(tmp_path: Path) -> None:
     """The filtered cohort is a normal cohort that correlate can consume."""
     h5ad = _cohort(tmp_path)
     sub = define_cohort(
-        Path(h5ad), tmp_path / "out", filters=[{"variable": "Age", "op": ">=", "value": 30}]
+        Path(h5ad),
+        output_dir=tmp_path / "out",
+        filters=[{"variable": "Age", "op": ">=", "value": 30}],
     )
     result = correlate(Path(sub["anndata_path"]), x="lesion_volume_ml", y="EDSS")
     assert result["n"] == sub["n_out"]
@@ -70,11 +72,15 @@ def test_in_and_numeric_equality(tmp_path: Path) -> None:
     """'in' on a category and '==' on a numeric both work."""
     h5ad = _cohort(tmp_path)
     res_in = define_cohort(
-        Path(h5ad), tmp_path / "o1", filters=[{"variable": "Sex", "op": "in", "value": ["F", "M"]}]
+        Path(h5ad),
+        output_dir=tmp_path / "o1",
+        filters=[{"variable": "Sex", "op": "in", "value": ["F", "M"]}],
     )
     assert res_in["n_out"] == 60  # both sexes -> everyone
     res_eq = define_cohort(
-        Path(h5ad), tmp_path / "o2", filters=[{"variable": "EDSS", "op": "==", "value": 0}]
+        Path(h5ad),
+        output_dir=tmp_path / "o2",
+        filters=[{"variable": "EDSS", "op": "==", "value": 0}],
     )
     from medmcp_cohort.engine import load_anndata
 
@@ -87,5 +93,7 @@ def test_unknown_variable_raises(tmp_path: Path) -> None:
     h5ad = _cohort(tmp_path)
     with pytest.raises(KeyError):
         define_cohort(
-            Path(h5ad), tmp_path / "out", filters=[{"variable": "nope", "op": ">", "value": 1}]
+            Path(h5ad),
+            output_dir=tmp_path / "out",
+            filters=[{"variable": "nope", "op": ">", "value": 1}],
         )

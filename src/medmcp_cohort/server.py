@@ -80,7 +80,9 @@ def _writes_new(*, idempotent: bool) -> ToolEffect:
 
 # Dataset tools first: they answer the questions every session starts with (what
 # is in this folder, which series). Each reads scans only by header or pixels and
-# writes into the index folder (<dataset>/.medmcp/ by default) or output_dir.
+# writes into the index folder (<dataset>/.medmcp/ by default) or output_dir. The
+# convention keeps a data folder's index there (its DATASET_DIR), so these tools
+# write no sidecars: the index summary records what made it.
 #
 # Writes series_index.csv, dataset_summary.json and its side tables; removes its
 # own stale side tables (key_values_*, json_table_*, index_problems.csv); a
@@ -109,27 +111,32 @@ mcp.add_tool(check_dataset, **_writes_new(idempotent=True))
 # read. The model runs on CPU, deterministically.
 mcp.add_tool(identify_body_regions, **_writes_new(idempotent=True))
 mcp.add_tool(pixel_second_opinion, **_writes_new(idempotent=True))
-# Cohort tools: their own fixed output names in the caller's output_dir; the
-# input tables, cohorts, masks and scan folders are only read.
-# Writes <output_dir>/<table stem>.h5ad (the input is a CSV/TSV/XLSX).
+# Cohort tools: their own fixed output names (MedMCP's file convention, _outputs.py)
+# in <workspace>/results/medmcp/cohort/, or in the output_dir the caller names;
+# every file gets a .json sidecar (<name>.json, <name>_provenance.json for a JSON
+# result) that the same call rewrites. The input tables, cohorts, masks and scan
+# folders are only read.
+# Writes <table stem>.h5ad (the input is a CSV/TSV/XLSX/JSON).
 mcp.add_tool(ingest_table, **_writes_new(idempotent=True))
-# Writes <name>.h5ad, <name>_flow.png and <name>_flow.json; the default name is
-# <input name>_filtered, and a name whose .h5ad is the input is refused, so the
-# input cohort is never overwritten.
+# Writes <name>.h5ad, <name>_flow-figure.png and <name>_flow.json; the default
+# name is <input name>_filtered, and a name whose .h5ad is the input is refused,
+# so the input cohort is never overwritten.
 mcp.add_tool(define_cohort, **_writes_new(idempotent=True))
-# Writes <output_dir>/clinical.csv; copies or links scan folders, keeping any
-# that already exist; the source scans are only read.
+# Writes <cohort stem>_clinical.csv; with scans_dir the folder
+# <cohort stem>_export/ (or output_dir) with clinical.csv, copying or linking scan
+# folders and keeping any that already exist; the source scans are only read.
 mcp.add_tool(export_cohort, **_writes_new(idempotent=True))
 # Writes <name>.png/.svg/.pdf and <name>_counts.csv; the sources are only read.
 mcp.add_tool(flow_diagram, **_writes_new(idempotent=True))
-# Writes <output_dir>/batch_plan.csv.
+# Writes <cohort stem>_batch_plan.csv.
 mcp.add_tool(plan_batch, **_writes_new(idempotent=True))
-# Writes <output_dir>/lesion_volumes.csv; the masks are only read.
+# Writes <masks folder>_lesion_volumes.csv; the masks are only read.
 mcp.add_tool(extract_lesion_volume, **_writes_new(idempotent=True))
-# Writes <output_dir>/<cohort stem>_merged.h5ad (never the input's own name).
+# Writes <cohort stem>_merged.h5ad (never the input's own name).
 mcp.add_tool(merge_biomarkers, **_writes_new(idempotent=True))
-# Writes <output_path>.csv and <output_path>.transform.json; an existing output is
-# refused unless overwrite=True. The input tables are only read.
+# Writes <output_path>.csv (default <first input>_transformed.csv), its sidecar
+# and <output_path>.transform.json; an existing output is refused unless
+# overwrite=True. The input tables are only read.
 mcp.add_tool(transform_table, **_writes_new(idempotent=True))
 
 

@@ -40,6 +40,7 @@ from nibabel.openers import ImageOpener
 from pydicom.errors import InvalidDicomError
 from pydicom.multival import MultiValue
 
+from medmcp_cohort.engine.derivatives import derived_names
 from medmcp_cohort.engine.geometry import PlaneResult, plane_from_affine, plane_from_iop
 from medmcp_cohort.engine.index_freshness import engine_id, index_fingerprint
 from medmcp_cohort.engine.laterality import assign_laterality, header_side
@@ -607,6 +608,7 @@ class _Walk:
     session_dirs: list[Path] = field(default_factory=lambda: [])
     pictures: list[Path] = field(default_factory=lambda: [])
     problems: list[Problem] = field(default_factory=lambda: [])
+    derived: list[Path] = field(default_factory=lambda: [])
     newest: float = 0.0
     n_files: int = 0
 
@@ -1082,6 +1084,11 @@ def _walk(root: Path) -> _Walk:
     ``sourcedata/``, ``code/`` and ``stimuli/`` folders and everything its
     ``.bidsignore`` lists are not walked; each is recorded as a problem
     (``bids_folder_skipped`` / ``bidsignored``) so the summary says so.
+
+    What MedMCP tools wrote beside their sources (masks, label maps, registered
+    images, set folders ``<stem>_desc-<method>/``, their sidecars and ``_dseg.tsv``
+    tables; see :mod:`medmcp_cohort.engine.derivatives`) is not indexed either;
+    it is collected in :attr:`_Walk.derived`.
     """
     found = _Walk()
     unknown: list[Path] = []
@@ -1098,6 +1105,10 @@ def _walk(root: Path) -> _Walk:
         if folder.name.lower().startswith("ses-"):
             found.session_dirs.append(folder)
         names = {entry.name for entry in entries}
+        # Masks, label maps, registered images ... MedMCP tools wrote beside their
+        # sources, with their sidecars and label tables: not scans, not metadata.
+        # Skipped before their mtime counts, like the index's own folder.
+        derived = derived_names(folder, names)
         bids_root = "dataset_description.json" in names
         if bids_root and ".bidsignore" in names:
             try:
@@ -1113,9 +1124,15 @@ def _walk(root: Path) -> _Walk:
                 # .medmcp (our own output), .git, .datalad ... are never data, and
                 # their mtime must not count: writing the index would make it newer.
                 continue
+            if entry.name in derived:
+                found.derived.append(path)
+                continue
             try:
                 is_dir = entry.is_dir(follow_symlinks=False)
-                found.newest = max(found.newest, entry.stat(follow_symlinks=False).st_mtime)
+                if not is_dir:
+                    # Files only: writing a mask into a folder changes the folder's
+                    # mtime, not the data (index_freshness.folder_fingerprint).
+                    found.newest = max(found.newest, entry.stat(follow_symlinks=False).st_mtime)
             except OSError:
                 continue
             if not is_dir and entry.is_symlink():
@@ -4211,6 +4228,17 @@ def build_series_index(dataset_dir: str | Path) -> IndexBuild:
         raise NotADirectoryError(f"dataset folder not found: {root}")
     found = _walk(root)
     problems = found.problems
+    if found.derived:
+        example = found.derived[0].relative_to(root).as_posix()
+        problems.append(
+            Problem(
+                "medmcp_derivatives_skipped",
+                str(root),
+                f"{len(found.derived)} file(s) or folder(s) MedMCP tools wrote beside their "
+                f"sources (masks, label maps, registered images, their sidecars; e.g. "
+                f"{example}); not indexed as scans",
+            )
+        )
 
     dataset = root.name
     description = root / "dataset_description.json"

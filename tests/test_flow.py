@@ -245,7 +245,7 @@ def test_define_cohort_flow_alone_and_after_a_selection(tmp_path: Path) -> None:
     """
     h5ad = _clinical_cohort(tmp_path, ["1", "2", "3", "4"], [30, 70, 45, 50])
     result = define_cohort(
-        Path(h5ad), tmp_path / "out", [{"variable": "Age", "op": "<", "value": 60}]
+        Path(h5ad), [{"variable": "Age", "op": "<", "value": 60}], output_dir=tmp_path / "out"
     )
     record = json.loads(Path(result["flow_path"]).read_text())
     assert record["unit"] == "subjects"

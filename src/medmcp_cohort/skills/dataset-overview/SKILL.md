@@ -349,8 +349,12 @@ selection for the paper?" On yes:
 ```
 flow_diagram(sources=[{"kind": "selection", "path": "<criteria_path of select_series>"},
                       {"kind": "exclusions", "path": "/work/qc_failed.csv"}],
-             output_dir="/work/figures", title="...")
+             title="...")
 ```
+
+  The figure and its counts go to `results/medmcp/cohort/` in the workspace
+  (`flow_diagram.png/.svg/.pdf`, `flow_diagram_counts.csv`, each with a `.json`
+  sidecar); pass `output_dir` only when the user names a folder.
 
 - The `select_series` flow comes first, then the `confirm_selection` record if
   there was one (`{"kind": "confirmed", "path": "<provenance_path>"}`). Then, in
@@ -409,8 +413,14 @@ flow_diagram(sources=[{"kind": "selection", "path": "<criteria_path of select_se
 - `oblique` means the slice normal is more than 30° from every anatomical axis.
   An isotropic 3D NIfTI without sidecar has plane `unknown`. A multi-plane
   localizer has plane `mixed`.
-- Outputs go to `<dataset_dir>/.medmcp/` unless `output_dir` is given; pass
-  `output_dir` when the dataset folder is read-only.
+- The index and everything the dataset tools write next to it (summaries,
+  selections, reviews, findings) go to `<dataset_dir>/.medmcp/` unless
+  `output_dir` is given; pass `output_dir` when the dataset folder is read-only.
+- Masks, label maps, registered images and set folders `<stem>_desc-<method>/`
+  that other MedMCP stacks write beside the scans are not indexed as series
+  (nor their `.json` sidecars and `_dseg.tsv` tables); the index's problems
+  count them as `medmcp_derivatives_skipped`. Writing one does not make the
+  index out of date.
 - After selecting, hand `selection_path` (the manifest CSV) to a one-input
   pipeline, or `confirmed_path` of `confirm_selection` to a multi-input one; do
   not copy or loop over files by shell.
