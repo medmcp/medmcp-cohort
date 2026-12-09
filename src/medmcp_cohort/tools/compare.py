@@ -3,16 +3,19 @@
 from __future__ import annotations
 
 from pathlib import Path
-from typing import Literal, TypedDict
+from typing import Literal
 
-from medmcp_cohort.tools.workspace import check_output_inside
+from medmcp_cohort.tools import _files
+from medmcp_cohort.tools.notice import NoticeField, announce
+from medmcp_cohort.tools.workspace import check_output_inside, data_folder_warning
 
 
-class CompareResult(TypedDict):
+class CompareResult(NoticeField):
     """Result of a between-group comparison.
 
     Attributes:
         summary_path: Absolute path to the per-group summary CSV.
+        sidecar_path: Its ``.json`` sidecar (the cohort, the settings).
         value: The variable compared.
         group: The grouping variable.
         method: The test actually run.
@@ -24,6 +27,7 @@ class CompareResult(TypedDict):
     """
 
     summary_path: str
+    sidecar_path: str | None
     value: str
     group: str
     method: str
@@ -36,11 +40,11 @@ class CompareResult(TypedDict):
 
 def compare_groups(
     anndata_path: Path,
-    output_dir: Path,
     value: str,
     group: str,
     method: Literal["auto", "mannwhitney", "ttest", "kruskal", "anova", "chi2"] = "auto",
     n_bins: int | None = None,
+    output_dir: Path | None = None,
 ) -> CompareResult:
     """Stratify the cohort by ``group`` and compare ``value`` across the groups.
 
@@ -51,12 +55,13 @@ def compare_groups(
 
     Args:
         anndata_path: Absolute path to the cohort ``.h5ad``.
-        output_dir: Workspace directory for the summary CSV. Writing outside it is
-            not permitted.
         value: The variable compared across groups.
         group: The grouping variable (binned if numeric and ``n_bins`` is set).
         method: ``"auto"`` or an explicit test (see above).
         n_bins: Quantile bins for a numeric ``group`` (2 = median split).
+        output_dir: Optional; leave it out. Folder for
+            ``compare_<value>_by_<group>.csv``, by default ``results/medmcp/cohort/``
+            in the workspace. A folder given is used as it is.
 
     Returns:
         A :class:`CompareResult`.
@@ -69,9 +74,19 @@ def compare_groups(
 
     adata = load_anndata(anndata_path)
     result = _compare_groups(adata, value=value, group=group, method=method, n_bins=n_bins)
-    dest = save_table(result.summary, Path(output_dir) / f"compare_{value}_by_{group}.csv")
-    return CompareResult(
+    dest = save_table(
+        result.summary,
+        _files.output_path(f"compare_{value}_by_{group}", ".csv", output_dir=output_dir),
+    )
+    sidecar = _files.sidecar(
+        dest,
+        tool="compare_groups",
+        sources=[anndata_path],
+        parameters={"value": value, "group": group, "method": method, "n_bins": n_bins},
+    )
+    reply = CompareResult(
         summary_path=str(dest),
+        sidecar_path=sidecar,
         value=value,
         group=group,
         method=result.method,
@@ -88,3 +103,5 @@ def compare_groups(
             "NEXT ACTION: offer a plot (box/violin of value by group) or a different test."
         ),
     )
+    announce(reply, data_folder_warning(output_dir, [anndata_path]))
+    return reply

@@ -284,7 +284,8 @@ and **escalate the rest to the user**.
   write to `results/medmcp/cohort/` in the workspace. Give one only for a folder
   the user named. Never write into a data folder (next to the source tables,
   inside an indexed dataset or a fixture folder): a derived CSV there is later
-  taken for source data. Every output path must lie inside the workspace.
+  taken for source data. If you did, the result's `notice` says so; tell the
+  user. Every output path must lie inside the workspace.
 - **Pass `tell_the_user` on**: say every line of a result's `tell_the_user` first.
 - **No statistics here.** Do not compute summaries, tests or models with bash or
   python on the `.h5ad` or the CSV; export and use the medmcp-stats tool, which

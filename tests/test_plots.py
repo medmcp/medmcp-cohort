@@ -32,7 +32,9 @@ def _cohort(tmp_path: Path) -> str:
 def test_scatter_writes_png(tmp_path: Path) -> None:
     """A scatter plot is written and has plotted points."""
     h5ad = _cohort(tmp_path)
-    result = plot(Path(h5ad), tmp_path / "out", kind="scatter", x="lesion_volume_ml", y="edss")
+    result = plot(
+        Path(h5ad), output_dir=tmp_path / "out", kind="scatter", x="lesion_volume_ml", y="edss"
+    )
     assert result["kind"] == "scatter"
     assert result["n"] == 40
     png = Path(result["figure_path"])
@@ -43,14 +45,16 @@ def test_scatter_writes_png(tmp_path: Path) -> None:
 def test_box_by_group(tmp_path: Path) -> None:
     """A box plot of a numeric variable by a categorical group renders."""
     h5ad = _cohort(tmp_path)
-    result = plot(Path(h5ad), tmp_path / "out", kind="box", x="sex", y="edss")
+    result = plot(Path(h5ad), output_dir=tmp_path / "out", kind="box", x="sex", y="edss")
     assert Path(result["figure_path"]).is_file()
 
 
 def test_hist_distribution(tmp_path: Path) -> None:
     """A histogram of a single numeric variable renders."""
     h5ad = _cohort(tmp_path)
-    result = plot(Path(h5ad), tmp_path / "out", kind="hist", x="lesion_volume_ml", log_x=True)
+    result = plot(
+        Path(h5ad), output_dir=tmp_path / "out", kind="hist", x="lesion_volume_ml", log_x=True
+    )
     assert Path(result["figure_path"]).is_file()
 
 
@@ -58,4 +62,4 @@ def test_scatter_requires_y(tmp_path: Path) -> None:
     """Scatter without y is an explicit error."""
     h5ad = _cohort(tmp_path)
     with pytest.raises(ValueError, match="requires both x and y"):
-        plot(Path(h5ad), tmp_path / "out", kind="scatter", x="lesion_volume_ml")
+        plot(Path(h5ad), output_dir=tmp_path / "out", kind="scatter", x="lesion_volume_ml")

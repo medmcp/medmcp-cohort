@@ -3,16 +3,17 @@
 from __future__ import annotations
 
 from pathlib import Path
-from typing import TYPE_CHECKING, TypedDict, cast
+from typing import TYPE_CHECKING, cast
 
 from medmcp_cohort.tools import _files
-from medmcp_cohort.tools.workspace import check_output_inside
+from medmcp_cohort.tools.notice import NoticeField, announce
+from medmcp_cohort.tools.workspace import check_output_inside, data_folder_warning
 
 if TYPE_CHECKING:
     import pandas as pd
 
 
-class IngestResult(TypedDict):
+class IngestResult(NoticeField):
     """Result of ingesting a table into an AnnData cohort.
 
     Attributes:
@@ -143,7 +144,7 @@ def ingest_table(
 
     numeric = [str(name) for name in adata.var_names]
     categorical = [col for col in map(str, adata.obs.columns) if col not in numeric]
-    return IngestResult(
+    reply = IngestResult(
         anndata_path=str(dest),
         sidecar_path=sidecar,
         n_subjects=int(adata.n_obs),
@@ -160,3 +161,5 @@ def ingest_table(
             "selection can go to medmcp-stats directly."
         ),
     )
+    announce(reply, data_folder_warning(output_dir, [table_path]))
+    return reply

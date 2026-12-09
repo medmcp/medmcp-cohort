@@ -35,7 +35,7 @@ def test_screen_applies_fdr_and_finds_real_hit(tmp_path: Path) -> None:
     h5ad = _cohort(tmp_path)
     result = correlate_many(
         Path(h5ad),
-        tmp_path / "out",
+        output_dir=tmp_path / "out",
         outcome="edss",
         variables=["real_biomarker", "noise1", "noise2", "noise3"],
     )
@@ -51,7 +51,10 @@ def test_adjusted_p_is_not_smaller_than_raw(tmp_path: Path) -> None:
     """FDR adjustment never decreases a p-value."""
     h5ad = _cohort(tmp_path)
     result = correlate_many(
-        Path(h5ad), tmp_path / "out", outcome="edss", variables=["real_biomarker", "noise1"]
+        Path(h5ad),
+        output_dir=tmp_path / "out",
+        outcome="edss",
+        variables=["real_biomarker", "noise1"],
     )
     for row in result["results"]:
         assert float(cast_float(row["p_adjusted"])) >= float(cast_float(row["p_value"]))

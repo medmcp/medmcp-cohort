@@ -3,15 +3,15 @@
 from __future__ import annotations
 
 from pathlib import Path
-from typing import TypedDict
 
 from medmcp_cohort.tools import _files
-from medmcp_cohort.tools.workspace import check_output_inside
+from medmcp_cohort.tools.notice import NoticeField, announce
+from medmcp_cohort.tools.workspace import check_output_inside, data_folder_warning
 
 _MAX_REPORTED_IDS = 20
 
 
-class MergeResult(TypedDict):
+class MergeResult(NoticeField):
     """Result of merging a biomarker table onto a cohort.
 
     Attributes:
@@ -130,7 +130,7 @@ def merge_biomarkers(
     match = report.match
     needs_confirmation = match.coverage < 1.0 or match.ambiguous
     sample_mapping = dict(list(match.mapping.items())[:_MAX_REPORTED_IDS])
-    return MergeResult(
+    reply = MergeResult(
         anndata_path=str(dest),
         sidecar_path=sidecar,
         added_columns=report.added_columns,
@@ -159,3 +159,5 @@ def merge_biomarkers(
             "adjust for confounders)."
         ),
     )
+    announce(reply, data_folder_warning(output_dir, [cohort_path, biomarker_table]))
+    return reply

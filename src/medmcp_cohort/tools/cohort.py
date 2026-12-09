@@ -7,7 +7,8 @@ from pathlib import Path
 from typing import Literal, TypedDict
 
 from medmcp_cohort.tools import _files
-from medmcp_cohort.tools.workspace import check_output_inside
+from medmcp_cohort.tools.notice import NoticeField, announce
+from medmcp_cohort.tools.workspace import check_output_inside, data_folder_warning
 
 _MIN_USEFUL_N = 3
 
@@ -27,7 +28,7 @@ class Filter(TypedDict):
     value: object
 
 
-class DefineCohortResult(TypedDict):
+class DefineCohortResult(NoticeField):
     """Result of defining a cohort by filtering.
 
     Attributes:
@@ -135,7 +136,7 @@ def define_cohort(
         _files.sidecar(path, tool="define_cohort", sources=[source], parameters=parameters)
         for path in (dest, flow_path, figure)
     ]
-    return DefineCohortResult(
+    reply = DefineCohortResult(
         anndata_path=str(dest),
         sidecar_paths=[path for path in sidecars if path],
         n_in=int(adata.n_obs),
@@ -158,3 +159,5 @@ def define_cohort(
             "make_figure)."
         ),
     )
+    announce(reply, data_folder_warning(output_dir, [anndata_path]))
+    return reply

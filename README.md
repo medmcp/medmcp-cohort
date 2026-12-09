@@ -42,7 +42,9 @@ survival, imputation, plots — is a tool of
 - **Outputs stay in the workspace.** An `output_dir` / `output_path` outside the
   workspace (`MEDMCP_WORKSPACE`, or the one bind mount of the stack container) is
   refused before anything runs; without either (a development install) nothing is
-  enforced.
+  enforced. An explicit output in a data folder (next to the input, inside an
+  indexed dataset) is written with a `notice` that later work may take it for
+  source data.
 - **Longitudinal aware.** Subject × session (timepoint) is first-class across
   ingestion, extraction, and merging.
 

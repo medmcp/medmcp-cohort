@@ -4,12 +4,13 @@ from __future__ import annotations
 
 from collections.abc import Callable
 from pathlib import Path
-from typing import Literal, TypedDict
+from typing import Literal
 
 from medmcp_cohort import _outputs
 from medmcp_cohort.engine.derivatives import derivative_source_stem
 from medmcp_cohort.tools import _files
-from medmcp_cohort.tools.workspace import check_output_inside
+from medmcp_cohort.tools.notice import NoticeField, announce
+from medmcp_cohort.tools.workspace import check_output_inside, data_folder_warning
 
 _MAX_PREVIEW = 5
 #: Lesion masks under MedMCP's file convention (any method: lstai, flames, ...),
@@ -61,7 +62,7 @@ def _mask_stem(path: Path) -> str:
     return derivative_source_stem(_outputs.split_extension(path.name)[0]) or path.stem
 
 
-class LesionVolumeResult(TypedDict):
+class LesionVolumeResult(NoticeField):
     """Result of extracting lesion volumes from a directory of masks.
 
     Attributes:
@@ -222,7 +223,7 @@ def extract_lesion_volume(
         )
         preview[label] = round(float(record["lesion_volume_ml"]), 3)
 
-    return LesionVolumeResult(
+    reply = LesionVolumeResult(
         table_path=str(dest),
         sidecar_path=sidecar,
         mask_glob=mask_glob,
@@ -242,3 +243,5 @@ def extract_lesion_volume(
             "clinical score using medmcp-stats correlate on its clinical_path."
         ),
     )
+    announce(reply, data_folder_warning(output_dir, [masks_dir]))
+    return reply

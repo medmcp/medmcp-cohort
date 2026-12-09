@@ -53,7 +53,7 @@ def test_extract_tool_builds_table_and_derives_ids(tmp_path: Path) -> None:
         _write_mask(tmp_path / "masks" / f"Patient-{i}" / f"{i}-LesionSeg-Flair.nii.gz", array)
 
     result = extract_lesion_volume(
-        tmp_path / "masks", tmp_path / "out", mask_glob="*LesionSeg-Flair.nii.gz"
+        tmp_path / "masks", output_dir=tmp_path / "out", mask_glob="*LesionSeg-Flair.nii.gz"
     )
     assert result["n_subjects"] == 3
     assert "lesion_volume_ml" in result["columns"]
@@ -67,4 +67,6 @@ def test_ambiguous_glob_is_rejected(tmp_path: Path) -> None:
     _write_mask(tmp_path / "masks" / "Patient-1" / "1-LesionSeg-Flair.nii.gz", array)
     _write_mask(tmp_path / "masks" / "Patient-1" / "1-LesionSeg-T1.nii.gz", array)
     with pytest.raises(ValueError, match="collide"):
-        extract_lesion_volume(tmp_path / "masks", tmp_path / "out", mask_glob="*LesionSeg*.nii.gz")
+        extract_lesion_volume(
+            tmp_path / "masks", output_dir=tmp_path / "out", mask_glob="*LesionSeg*.nii.gz"
+        )

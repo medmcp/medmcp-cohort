@@ -34,7 +34,7 @@ def test_stratify_numeric_biomarker_into_bins(tmp_path: Path) -> None:
     """Binning lesion load into tertiles and comparing EDSS detects the planted effect."""
     h5ad = _cohort(tmp_path)
     result = compare_groups(
-        Path(h5ad), tmp_path / "out", value="edss", group="lesion_volume_ml", n_bins=3
+        Path(h5ad), output_dir=tmp_path / "out", value="edss", group="lesion_volume_ml", n_bins=3
     )
     assert len(result["group_sizes"]) == 3
     assert result["method"] == "kruskal"  # auto, >2 groups, numeric value
@@ -45,7 +45,7 @@ def test_stratify_numeric_biomarker_into_bins(tmp_path: Path) -> None:
 def test_two_group_default_is_mannwhitney(tmp_path: Path) -> None:
     """A 2-level categorical group uses Mann-Whitney by default for a numeric value."""
     h5ad = _cohort(tmp_path)
-    result = compare_groups(Path(h5ad), tmp_path / "out", value="edss", group="sex")
+    result = compare_groups(Path(h5ad), output_dir=tmp_path / "out", value="edss", group="sex")
     assert result["method"] == "mannwhitney"
     assert set(result["group_sizes"]) == {"F", "M"}
 
@@ -54,7 +54,7 @@ def test_categorical_value_uses_chi2(tmp_path: Path) -> None:
     """Comparing a categorical value across groups uses chi-square."""
     h5ad = _cohort(tmp_path)
     result = compare_groups(
-        Path(h5ad), tmp_path / "out", value="sex", group="lesion_volume_ml", n_bins=2
+        Path(h5ad), output_dir=tmp_path / "out", value="sex", group="lesion_volume_ml", n_bins=2
     )
     assert result["method"] == "chi2"
 
@@ -62,6 +62,8 @@ def test_categorical_value_uses_chi2(tmp_path: Path) -> None:
 def test_explicit_parametric_test_carries_advisory(tmp_path: Path) -> None:
     """Choosing a t-test on ordinal EDSS yields a non-binding advisory."""
     h5ad = _cohort(tmp_path)
-    result = compare_groups(Path(h5ad), tmp_path / "out", value="edss", group="sex", method="ttest")
+    result = compare_groups(
+        Path(h5ad), output_dir=tmp_path / "out", value="edss", group="sex", method="ttest"
+    )
     assert result["method"] == "ttest"
     assert "non-parametric" in result["advisory"]

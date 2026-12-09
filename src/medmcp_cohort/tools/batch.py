@@ -3,15 +3,15 @@
 from __future__ import annotations
 
 from pathlib import Path
-from typing import TypedDict
 
 from medmcp_cohort.tools import _files
-from medmcp_cohort.tools.workspace import check_output_inside
+from medmcp_cohort.tools.notice import NoticeField, announce
+from medmcp_cohort.tools.workspace import check_output_inside, data_folder_warning
 
 _MAX_FLAGGED = 20
 
 
-class PlanResult(TypedDict):
+class PlanResult(NoticeField):
     """Result of planning a batch roll-out over a cohort.
 
     Attributes:
@@ -147,7 +147,7 @@ def plan_batch(
             entry["session"] = str(row.get("session"))
         flagged.append(entry)
 
-    return PlanResult(
+    reply = PlanResult(
         plan_path=str(dest),
         sidecar_path=sidecar,
         n_units=len(plan.rows),
@@ -177,3 +177,5 @@ def plan_batch(
             "deterministic run per row, no per-subject bash."
         ),
     )
+    announce(reply, data_folder_warning(output_dir, [cohort_path, scans_dir]))
+    return reply
